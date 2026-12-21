@@ -1,0 +1,312 @@
+"""Offline behavioral checks for review_bundle.py and local_store.py; no network writes."""
+import copy
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+
+import review_bundle as r
+
+
+@contextmanager
+def test_directory():
+    # ponytail: this Windows runtime denies mode-0700 TemporaryDirectory; explicit test root if needed.
+    base = Path(os.environ.get("MATH_REVIEW_TEST_TMP", tempfile.gettempdir())).resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    path = base / ("math-review-test-" + uuid.uuid4().hex)
+    path.mkdir()
+    try:
+        yield path
+    finally:
+        need_path = path.resolve()
+        assert need_path.parent == base and need_path.name.startswith("math-review-test-")
+        shutil.rmtree(need_path)
+
+
+def observation(day="2026-09-09", outcome="独立做对"):
+    return {"attempt_at": day + "", "outcome": outcome,
+            "no_hints": outcome != "提示后做对", "key_steps_complete": outcome == "独立做对",
+            "verified": True, "evidence": "独立写出导数零点并完成区间符号表。" if outcome == "独立做对" else "已核对本次草稿中的实际过程。"}
+
+
+def diagnosis():
+    return {"错误类型": "方向正确但中途卡住", "深层错因": ["条件—方法映射"],
+            "核心诊断": "求出导数后没有立即画符号表。",
+            "错因机制指纹": "F1{机制族=控制关系未转为分区动作｜最早误判=求导后仍等待新公式｜决定性关系=导数零点划分区间｜缺失动作=画符号表｜失分后果=未得单调性}"}
+
+
+def fixture():
+    source = {"page_id": "source", "page_title": "导数应用", "question_label": "第 1 题", "url": "https://example.invalid/source"}
+    q = {"key": "q1", "title": "导数应用第 1 题", "module": "高等数学", "chapter": "导数应用",
+         "stem": "求函数的单调区间。", "feedback": "本次已独立完成。", "old_cause_change": "旧卡点本次未复发。",
+         "next_action": "保留先找零点再分区的顺序。", "write": True, "source": source,
+         "observation": observation(), "prior_attempts": [observation("2026-09-08")],
+         "history_complete": True, "unresolved_causes": [], "event": "new", "mastery": r.B,
+         "recurrence": "有所改善但未稳定", "history": {"coverage_complete": True,
+              "reason": "与原题完整历史比较，本次无原卡点。", "references": [source["url"]]}}
+    key = r.stable_key(source)
+    props = {"题目": q["title"], "题目标识": key, "模块": "高等数学", "章节": "导数应用", "题号": "第 1 题",
+             "来源页": source["url"], **diagnosis(), "掌握等级": r.B, "重复状态": "仍在重复", "高价值题": True,
+             "首次复盘": "2026-08-01", "最近复盘": "2026-09-08", "复盘次数": 3,
+             "最近报告": "https://example.invalid/legacy-report", "用户额外属性": "保留"}
+    snap = {"page_id": "row1", "url": "https://example.invalid/row1", "parent_id": "database",
+            "title": q["title"], "properties": props, "body": "我的笔记：不能删除。\n\n### 早期复盘\n\n先找零点。"}
+    batch = {"protocol": r.BUNDLE_PROTOCOL, "batch_id": "offline-test", "questions": [q], "summaries": [], "transfers": []}
+    live = {"schema_signature": "schema-preserved", "database_page_id": "database", "rows": {key: [snap]}, "pages": {}, "readonly_page_ids": ["readonly-history"]}
+    return batch, live, key
+
+
+def summary():
+    return {"page_id": "paper", "kind": "paper", "user_designated": True, "body": "### 考法\n\n第 1 题：从导数零点进入符号分析。",
+            "coverage_note": "仅覆盖 2026 数学二第 1 题；其余未提供。", "source_refs": ["https://example.invalid/source"],
+            "covered_questions": ["2026数学二-1"], "submitted_questions": ["2026数学二-1"], "personal_questions": ["2026数学二-1"], "complete_paper": False}
+
+
+def readback(manifest, expected=True):
+    targets = {}
+    for op in manifest["operations"]:
+        value = copy.deepcopy(op["expected"] if expected else op["before"])
+        if value and value["page_id"] is None:
+            value.update(page_id="new-row", url="https://example.invalid/new-row")
+        targets[op["key"]] = [] if value is None else [value]
+    return {"schema_signature": manifest["schema_signature"], "targets": targets, "mutation_page_ids": []}
+
+
+def run():
+    checks = []
+
+    def reject(fn):
+        try:
+            fn()
+        except (r.ValidationError, ValueError):
+            return
+        raise AssertionError("unsafe input was accepted")
+
+    batch, live, key = fixture()
+    q = batch["questions"][0]
+    manifest = r.build_manifest(batch, live)
+    op = manifest["operations"][0]
+    assert op["expected"]["properties"]["掌握等级"] == r.A
+    assert op["expected"]["properties"]["重复状态"] != r.NEW_VALIDATED
+    assert op["expected"]["properties"]["复盘次数"] == 4
+    assert op["expected"]["properties"]["最近报告"] == live["rows"][key][0]["properties"]["最近报告"]
+    assert op["expected"]["body"].startswith(live["rows"][key][0]["body"])
+    assert op["expected"]["properties"]["用户额外属性"] == "保留"
+    assert "F1{" not in r.preview(manifest) and key not in r.preview(manifest)
+    checks.append("no PDF/report; two-day A; legacy link, schema fields and user content preserved")
+
+    for change in (lambda x: x.update(observation=observation(outcome="提示后做对")),
+                   lambda x: x.update(observation=observation(outcome="蒙对")),
+                   lambda x: x.update(history_complete=False),
+                   lambda x: x.update(unresolved_causes=["尚未解决的另一个错因"]),
+                   lambda x: x.update(prior_attempts=[{**observation(), "attempt_at": "2026-09-09"}])):
+        changed = copy.deepcopy(q)
+        change(changed)
+        assert r.mastery(changed) != r.A
+    gap = copy.deepcopy(batch)
+    gap["questions"][0]["observation"] = observation(outcome="证据不足")
+    reject(lambda: r.gate(gap))
+    checks.append("hints/guess/same-day/incomplete history/remaining cause cannot manufacture A")
+
+    failed = copy.deepcopy(batch)
+    failed["questions"][0].update(observation=observation(outcome="做错"), mastery=r.C,
+                                 diagnosis=diagnosis(), diagnosis_confirmed=True, recurrence="仍在重复")
+    failed["questions"][0]["diagnosis"]["核心诊断"] = "旧因已消失，本次新错为忽略端点。"
+    failed_live = copy.deepcopy(live)
+    failed_live["rows"][key][0]["properties"]["掌握等级"] = r.A
+    failure = r.build_manifest(failed, failed_live)["operations"][0]
+    assert failure["property_patch"]["掌握等级"] == r.C
+    assert "历史原诊断" in failure["entry"]
+    assert "求出导数后没有立即画符号表" in failure["entry"]
+    checks.append("A regresses after failure; new cause preserves historical diagnosis")
+
+    corrected = copy.deepcopy(batch)
+    corrected["questions"][0].update(event="correction", old_entry=op["entry"], prior_attempts=q["prior_attempts"] + [q["observation"]])
+    current_live = copy.deepcopy(live)
+    current_live["rows"][key] = [op["expected"]]
+    corrected["questions"][0]["feedback"] = "补充说明，同一次作答。"
+    correction = r.build_manifest(corrected, current_live)["operations"][0]
+    assert correction["expected"]["properties"]["复盘次数"] == 4
+    assert correction["expected"]["body"].count("### 作答记录｜2026-09-09") == 1
+    assert correction["expected"]["properties"]["最近复盘"] == "2026-09-09"
+    reject(lambda: r.build_manifest(batch, current_live))
+    reject(lambda: r.replace_entry(op["expected"]["body"], op["entry"], op["entry"].splitlines()[0], key))
+    checks.append("correction/retry do not add counts; partial section replacement rejected")
+    retro = copy.deepcopy(batch)
+    retro["questions"][0]["prior_attempts"].append(observation("2026-09-10", "做错"))
+    reject(lambda: r.gate(retro))
+
+    assert r.reconcile(manifest, readback(manifest))["mismatch_count"] == 0
+    assert r.reconcile(manifest, readback(manifest, False))["retry"] == [key]
+    partial = readback(manifest)
+    partial["targets"][key][0]["body"] = live["rows"][key][0]["body"]
+    assert r.reconcile(manifest, partial)["conflicts"] == [key]
+    duplicate = readback(manifest)
+    duplicate["targets"][key] *= 2
+    assert r.reconcile(manifest, duplicate)["conflicts"] == [key]
+    polluted = readback(manifest)
+    polluted["mutation_page_ids"] = ["readonly-history"]
+    reject(lambda: r.reconcile(manifest, polluted))
+    mutated_manifest = copy.deepcopy(manifest)
+    mutated_manifest["operations"][0]["property_patch"]["复盘次数"] = 99
+    reject(lambda: r.preview(mutated_manifest))
+    checks.append("full readback, duplicate query, partial writes, readonly targets and frozen manifest")
+
+    new_batch, new_live, new_key = fixture()
+    new_live["rows"][new_key] = []
+    reject(lambda: r.build_manifest(new_batch, new_live))
+    new_batch["questions"][0].update(observation=observation(outcome="卡住"), prior_attempts=[],
+           diagnosis=diagnosis(), diagnosis_confirmed=True, mastery=r.D, recurrence=None)
+    reject(lambda: r.build_manifest(new_batch, new_live))
+    new_batch["questions"][0]["deep_dive"] = "#### 题眼\n\n导数零点把区间分成三段。"
+    stuck_b = copy.deepcopy(new_batch)
+    stuck_b["questions"][0]["mastery"] = r.B
+    reject(lambda: r.gate(stuck_b))
+    bad_heading = copy.deepcopy(new_batch)
+    bad_heading["questions"][0]["deep_dive"] = "### 题眼\n\n越级标题。"
+    reject(lambda: r.gate(bad_heading))
+    new_manifest = r.build_manifest(new_batch, new_live)
+    assert "**深讲**" in new_manifest["operations"][0]["entry"]
+    assert new_manifest["operations"][0]["expected"]["properties"]["复盘次数"] == 1
+    assert new_manifest["operations"][0]["expected"]["properties"]["重复状态"] is None
+    assert r.reconcile(new_manifest, readback(new_manifest))["mismatch_count"] == 0
+    checks.append("ordinary correct new question excluded; new mistake needs deep dive; stuck cannot be B")
+
+    dup = copy.deepcopy(new_batch)
+    rec = "\n\n**同因强化题**\n- <mention-page url=\"https://example.invalid/p/abc?pvs=204\"/>｜共同点：代回原方程｜B"
+    dup["questions"][0]["deep_dive"] += rec
+    second = copy.deepcopy(dup["questions"][0])
+    second.update(key="q2", source={**second["source"], "question_label": "第 2 题"})
+    second["deep_dive"] = second["deep_dive"].replace("abc?pvs=204", "abc")
+    dup["questions"].append(second)
+    reject(lambda: r.gate(dup))
+    second["deep_dive"] = second["deep_dive"].replace("/p/abc", "/p/xyz")
+    r.gate(dup)
+    checks.append("same practice question cannot be recommended twice in one batch")
+
+    local_batch = copy.deepcopy(batch)
+    local_batch["questions"][0]["source"]["url"] = "sources/2024-math.md"
+    local_batch["questions"][0]["history"]["references"] = ["sources/2024-math.md"]
+    r.gate(local_batch)
+    local_dup = copy.deepcopy(new_batch)
+    local_dup["questions"][0]["deep_dive"] += "\n\n**同因强化题**\n- [题A](正文/错题/2023~4.md)｜共同点：代回原方程｜B"
+    local_second = copy.deepcopy(local_dup["questions"][0])
+    local_second.update(key="q2", source={**local_second["source"], "question_label": "第 2 题"})
+    local_dup["questions"].append(local_second)
+    reject(lambda: r.gate(local_dup))
+    checks.append("local path source.url accepted and duplicate local practice links rejected")
+
+    transfer_batch, transfer_live, target = fixture()
+    transfer_batch["questions"][0]["write"] = False
+    transfer_batch["questions"][0]["source"]["question_label"] = "第 2 题"
+    transfer_batch["transfers"] = [{"target_key": target, "question_key": "q1", "verified_at": "2026-09-09",
+        "target_history_complete": True, "target_latest_attempt_at": "2026-09-08", "tracked_mechanisms": ["符号表", "端点"], "verified_mechanisms": ["符号表"],
+        "remaining_mechanisms": ["端点"], "old_evidence": "原题作答停在导数式。", "relation_action": "零点决定符号分区，必须画表。",
+        "new_evidence": "新题独立完成符号表。", "feedback": "符号分区已验证，端点仍待验证。"}]
+    partial_transfer = r.build_manifest(transfer_batch, transfer_live)["operations"][0]
+    assert not partial_transfer["property_patch"]
+    full = copy.deepcopy(transfer_batch)
+    full["transfers"][0].update(verified_mechanisms=["符号表", "端点"], remaining_mechanisms=[], feedback="两项机制均通过新题验证。")
+    transfer = r.build_manifest(full, transfer_live)["operations"][0]
+    assert transfer["property_patch"] == {"重复状态": r.NEW_VALIDATED, "掌握等级": r.A}
+    for field in ("首次复盘", "最近复盘", "复盘次数", "核心诊断", "错因机制指纹"):
+        assert transfer["expected"]["properties"][field] == transfer["before"]["properties"][field]
+    same_question = copy.deepcopy(full)
+    same_question["questions"][0]["source"]["question_label"] = "第 1 题"
+    reject(lambda: r.gate(same_question))
+    bad_partition = copy.deepcopy(full)
+    bad_partition["transfers"][0]["verified_mechanisms"] = ["符号表"]
+    reject(lambda: r.gate(bad_partition))
+    stale = copy.deepcopy(full)
+    stale["transfers"][0]["target_latest_attempt_at"] = "2026-09-10"
+    reject(lambda: r.gate(stale))
+    combined = copy.deepcopy(full)
+    combined["questions"].append(copy.deepcopy(q))
+    combined["questions"][-1]["key"] = "current-old"
+    combined["transfers"][0]["target_latest_attempt_at"] = "2026-09-09"
+    combined["questions"][0]["observation"]["attempt_at"] = "2026-09-09"
+    combined_manifest = r.build_manifest(combined, transfer_live)
+    assert len(combined_manifest["operations"]) == 1
+    assert combined_manifest["operations"][0]["expected"]["properties"]["复盘次数"] == 4
+    checks.append("partial/full transfer, all-mechanism accounting, distinct identity and unchanged old counts/dates")
+
+    sb, sl, sk = fixture()
+    sb["questions"] = []
+    sb["summaries"] = [summary()]
+    sl["pages"]["paper"] = {"page_id": "paper", "title": "2026 数学二", "url": "https://example.invalid/paper", "parent_id": "root", "properties": {}, "body": "用户试卷和批注。"}
+    sm = r.build_manifest(sb, sl)
+    assert sm["operations"][0]["expected"]["body"].startswith("用户试卷和批注。")
+    unsubmitted = copy.deepcopy(sb)
+    unsubmitted["summaries"][0]["submitted_questions"] = []
+    reject(lambda: r.gate(unsubmitted))
+    falsely_complete = copy.deepcopy(sb)
+    falsely_complete["summaries"][0].update(complete_paper=True, inventory_verified=True, expected_questions=["2026数学二-1", "2026数学二-2"])
+    reject(lambda: r.gate(falsely_complete))
+    sb["summaries"][0].update(old_entry=sm["operations"][0]["entry"], body="### 考法\n\n保留第 1 题，新补第 2 题。", covered_questions=["2026数学二-1", "2026数学二-2"])
+    sl["pages"]["paper"] = sm["operations"][0]["expected"]
+    merged = r.build_manifest(sb, sl)
+    assert merged["operations"][0]["expected"]["body"].count("## 数学二真题归纳") == 1
+    sb["summaries"][0].update(kind="cross_year", old_entry="", coverage_note="仅归纳已提供的 2025 与 2026 数学二题目。")
+    assert "跨年归纳" in r.build_manifest(sb, sl)["operations"][0]["entry"]
+    linked, linked_live, linked_key = fixture()
+    linked["summaries"] = [summary()]
+    linked_live["pages"]["paper"] = {"page_id": "paper", "title": "2026 数学二", "url": "https://example.invalid/paper", "parent_id": "root", "properties": {}, "body": "试卷原文"}
+    linked["questions"][0]["summary_page_id"] = "paper"
+    linked_manifest = r.build_manifest(linked, linked_live)
+    assert linked_manifest["operations"][0]["property_patch"]["最近报告"] == "https://example.invalid/paper"
+    mixed_actual = readback(linked_manifest)
+    mixed_actual["targets"]["paper"] = [linked_live["pages"]["paper"]]
+    assert r.reconcile(linked_manifest, mixed_actual)["retry"] == ["paper"]
+    checks.append("summary-only, partial coverage, unsubmitted evidence, in-place additions and cross-year section")
+
+    with test_directory() as tmp:
+        path = Path(tmp) / "bundle.json"
+        path.write_text(json.dumps(batch, ensure_ascii=False), encoding="utf-8")
+        completed = subprocess.run([sys.executable, "-X", "utf8", str(Path(r.__file__)), "gate", str(path)], capture_output=True, text=True, encoding="utf-8")
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        invalid = copy.deepcopy(batch)
+        invalid["questions"][0]["observation"]["attempt_at"] = "2026-02-30"
+        path.write_text(json.dumps(invalid, ensure_ascii=False), encoding="utf-8")
+        failed_cli = subprocess.run([sys.executable, "-X", "utf8", str(Path(r.__file__)), "gate", str(path)], capture_output=True, text=True, encoding="utf-8")
+        assert failed_cli.returncode == 2 and "BLOCKED" in failed_cli.stdout
+    checks.append("UTF-8 CLI acceptance and invalid-date failure")
+
+    # Smoke-test pure-local store (local_store.py): save, BOM-free CSV, score, --check
+    with test_directory() as tmp:
+        store = tmp / "math-db"
+        rows_file = tmp / "rows.json"
+        ident = "2024-math2|第1题"
+        rows_file.write_text(json.dumps([{
+            "题目": "2024数二第1题",
+            "题号": "第1题",
+            "题目标识": ident,
+            "模块": "高等数学",
+            "章节": "极限",
+            "错误类型": "条件、概念或计算错误",
+            "掌握等级": r.C,
+            "复盘次数": "1",
+        }], ensure_ascii=False), encoding="utf-8")
+        ls = Path(r.__file__).with_name("local_store.py")
+        c1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--table", f"数学错题复盘记录={rows_file}"], capture_output=True, text=True, encoding="utf-8")
+        assert c1.returncode == 0, c1.stdout + c1.stderr
+        assert not (store / "数学错题复盘记录.csv").read_bytes().startswith(b"\xef\xbb\xbf")
+        assert (store / "索引.md").exists() and (store / "manifest.json").exists()
+        body_dir = store / "正文" / "错题"
+        body_dir.mkdir(parents=True)
+        (body_dir / "2024-math2~第1题.md").write_text("# 深讲\n\n测试正文。\n", encoding="utf-8")
+        c2 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--check"], capture_output=True, text=True, encoding="utf-8")
+        assert c2.returncode == 0, c2.stdout + c2.stderr
+        c3 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--score", "2024", "118", "126", "2026-10-11", "--basis", "测试"], capture_output=True, text=True, encoding="utf-8")
+        assert c3.returncode == 0 and (store / "真题估分.csv").exists(), c3.stdout + c3.stderr
+        assert not (store / "真题估分.csv").read_bytes().startswith(b"\xef\xbb\xbf")
+    checks.append("pure-local store save, BOM-free CSV, score, and body check")
+    return {"status": "PASS", "count": len(checks), "checks": checks}
+
+
+if __name__ == "__main__":
+    print(json.dumps(run(), ensure_ascii=False, indent=2))

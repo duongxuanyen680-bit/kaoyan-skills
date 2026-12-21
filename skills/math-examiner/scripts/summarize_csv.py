@@ -1,0 +1,154 @@
+"""Validate Math question annotations and print score-normalized summaries; no source writes.
+
+Usage:
+  python -X utf8 scripts/summarize_csv.py [csv_path] [--relaxed]
+
+Defaults to the built-in Math II index (references/presets/math2/question-index-2009-2025.csv).
+Pass --relaxed for Math I, Math III, subsets, or custom chapter schemas.
+"""
+import argparse
+import csv
+import json
+import sys
+from collections import Counter
+from pathlib import Path
+
+DEFAULT_CSV = Path(__file__).resolve().parents[1] / "references/presets/math2/question-index-2009-2025.csv"
+
+CHAPTERS = ['一 函数、极限与连续', '二 一元函数微分学', '三 微分中值定理与证明',
+            '四 一元函数积分学', '五 定积分的应用', '六 多元函数微分学', '七 二重积分',
+            '八 常微分方程', '九 行列式', '十 矩阵', '十一 向量组', '十二 线性方程组',
+            '十三 特征值、特征向量与相似', '十四 二次型']
+ANGLES = ['直接计算', '逆向求参', '概念辨析/反例', '图形与几何意义', '证明', '实际应用/建模', '多章综合']
+LINEAR_ALGEBRA = {'行列式', '矩阵', '向量组', '线性方程组', '特征值与相似', '二次型'}
+SHAPE = {'单调性、极值与最值', '凹凸性与拐点', '极值与拐点', '凹凸性与渐近线', '渐近线', '曲率', '方程根的个数'}
+MAINLINES = ['1 局部阶与可导', '2 微分方程', '3 二重积分', '4 多元微分', '5 证明', '6 线性代数',
+             '7 一元函数性态', '8 积分的几何物理应用', '其余计算工具']
+
+
+def mainline(row):
+    """Primary mainline per references/mainline-map.md, from the first two knowledge-point levels."""
+    a, b = (row['知识点'].split(' > ') + [''])[:2]
+    if a == '极限与连续' or (a == '一元微分' and b == '导数定义与可导性'):
+        return MAINLINES[0]
+    if a == '一元微分' and b in SHAPE:
+        return MAINLINES[6]
+    if a in LINEAR_ALGEBRA:
+        return MAINLINES[5]
+    return {'微分方程': MAINLINES[1], '二重积分': MAINLINES[2], '多元微分': MAINLINES[3],
+            '中值定理与证明': MAINLINES[4], '积分应用': MAINLINES[7]}.get(a, MAINLINES[8])
+
+
+FIELDS = ['年份', '题号', '题型', '分值', '主章节', '涉及章节', '知识点', '考查角度', '核心方法',
+          '难度', '计算量', '陷阱/易错', '同源题', '对应公式手册小节']
+
+
+def summarize(path, relaxed=False):
+    path = Path(path)
+    with path.open(encoding='utf-8-sig', newline='') as f:
+        reader = csv.DictReader(f)
+        if not relaxed and reader.fieldnames != FIELDS:
+            raise ValueError('CSV 表头与逐题标注口径不一致（自定义表头请加 --relaxed）')
+        rows = list(reader)
+    if not rows:
+        raise ValueError('CSV 没有题目')
+    if relaxed:
+        required = {'年份', '题号', '分值', '主章节', '知识点', '考查角度'}
+        missing = required - set(reader.fieldnames or [])
+        if missing:
+            raise ValueError(f'--relaxed 模式仍需包含字段：{sorted(missing)}')
+        years = sorted({int(r['年份']) for r in rows})
+        total = sum(float(r['分值']) for r in rows)
+        chap_pts = Counter()
+        topic_pts = Counter()
+        angle_pts = Counter()
+        by_year = Counter()
+        for r in rows:
+            pts = float(r['分值'])
+            chap_pts[r['主章节']] += pts
+            topic_pts[' > '.join(r['知识点'].split(' > ')[:2])] += pts
+            angle_pts[r['考查角度']] += pts
+            by_year[int(r['年份'])] += pts
+        return {
+            'mode': 'relaxed',
+            'questions': len(rows),
+            'points': total,
+            'observed_years': years,
+            'annual_points': {str(y): by_year[y] for y in years},
+            'chapter_points': dict(chap_pts.most_common()),
+            'topic_points': dict(topic_pts.most_common()),
+            'angle_points': dict(angle_pts.most_common()),
+            'scope_note': 'relaxed 模式按已提供行汇总，未执行数二固定章节枚举或 150 分满卷断言。',
+        }
+    indexed = {}
+    for row in rows:
+        for field in ['年份', '题号', '分值', '难度']:
+            row[field] = int(row[field])
+        key = f"{row['年份']}-{row['题号']}"
+        if key in indexed:
+            raise ValueError(f'题号重复：{key}')
+        indexed[key] = row
+        if row['主章节'] not in CHAPTERS or row['考查角度'] not in ANGLES:
+            raise ValueError(f'章节或考查角度无效：{key}')
+        if row['题型'] not in ['选择题', '填空题', '解答题'] or row['计算量'] not in ['低', '中', '高']:
+            raise ValueError(f'题型或计算量无效：{key}')
+        if row['难度'] not in range(1, 6) or row['分值'] <= 0:
+            raise ValueError(f'难度或分值无效：{key}')
+        involved = row['涉及章节'].split(';')
+        if row['主章节'] not in involved or any(c not in CHAPTERS for c in involved):
+            raise ValueError(f'涉及章节无效：{key}')
+    years = sorted({r['年份'] for r in rows})
+    annual = []
+    for year in years:
+        rr = [r for r in rows if r['年份'] == year]
+        if sorted(r['题号'] for r in rr) != list(range(1, len(rr) + 1)) or sum(r['分值'] for r in rr) != 150:
+            raise ValueError(f'题号缺失或总分不为150：{year}')
+        if 2009 <= year <= 2025:
+            count, mc, small_score = (23, 8, 4) if year <= 2020 else (22, 10, 5)
+            if len(rr) != count:
+                raise ValueError(f'基准年份题数错误：{year}')
+            for r in rr:
+                expected = '选择题' if r['题号'] <= mc else '填空题' if r['题号'] <= mc + 6 else '解答题'
+                if r['题型'] != expected or (expected != '解答题' and r['分值'] != small_score):
+                    raise ValueError(f'基准题型或短题分值错误：{year}-{r["题号"]}')
+        annual.append({'year': year, 'questions': len(rr), 'points': 150})
+    for key, row in indexed.items():
+        for ref in filter(None, row['同源题'].split(';')):
+            if ref not in indexed or indexed[ref]['年份'] >= row['年份']:
+                raise ValueError(f'同源引用不存在或非更早年份：{key} -> {ref}')
+    phases = []
+    # 保留原报告的观察窗口。未核实结构可比性的新年份单列，避免漏计或改变旧分母。
+    windows = [(2009, 2014), (2015, 2020), (2021, 2025)]
+    extra_years = [year for year in years if not 2009 <= year <= 2025]
+    windows.extend((year, year) for year in extra_years)
+    for start, end in sorted(windows):
+        rr = [r for r in rows if start <= r['年份'] <= end]
+        if not rr:
+            continue
+        denominator = sum(r['分值'] for r in rr)
+        phases.append({'years': [start, end], 'observed_years': sorted({r['年份'] for r in rr}),
+                       'points': denominator,
+                       'chapter_score_share': {c: sum(r['分值'] for r in rr if r['主章节'] == c) / denominator for c in CHAPTERS},
+                       'mainline_score_share': {m: sum(r['分值'] for r in rr if mainline(r) == m) / denominator for m in MAINLINES}})
+    total = sum(r['分值'] for r in rows)
+    topics = Counter()
+    for r in rows:
+        topics[' > '.join(r['知识点'].split(' > ')[:2])] += r['分值']
+    result = {'questions': len(rows), 'points': total, 'annual': annual, 'phases': phases,
+            'chapter_points': {c: sum(r['分值'] for r in rows if r['主章节'] == c) for c in CHAPTERS},
+            'mainline_questions': {m: sum(mainline(r) == m for r in rows) for m in MAINLINES},
+            'topic_points': dict(topics.most_common()),
+            'angle_points': {a: sum(r['分值'] for r in rows if r['考查角度'] == a) for a in ANGLES},
+            'hard_questions_subjective': sum(r['难度'] >= 4 for r in rows)}
+    if years != list(range(2009, 2026)):
+        result['scope_note'] = ('各窗口仅统计 observed_years 中的已提供年份，缺年不视为未考。'
+                                '2009—2025 以外的年份各自单列，未按历史基准校验题型结构。')
+    return result
+
+
+if __name__ == '__main__':
+    ap = argparse.ArgumentParser(description='统计考研数学真题逐题标注 CSV')
+    ap.add_argument('csv_path', nargs='?', default=str(DEFAULT_CSV), help='逐题标注 CSV 路径（默认使用内置数二预设）')
+    ap.add_argument('--relaxed', action='store_true', help='宽松模式：支持数一、数三、子集或自定义章节表')
+    args = ap.parse_args()
+    print(json.dumps(summarize(args.csv_path, relaxed=args.relaxed), ensure_ascii=False, indent=2))

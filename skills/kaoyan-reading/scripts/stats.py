@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Deterministic storage, migration, and statistics for Kaoyan English I review."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from collections import Counter
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from urllib.parse import urlparse
+
+
+ERROR_FIELDS = [
+    "attempt_id",
+    "year",
+    "module",
+    "unit",
+    "variant",
+    "item",
+    "item_type",
+    "root_cause",
+    "detail_cause",
+    "result",
+    "issue_details",
+    "lesson",
+    "date",
+    "redo_status",
+    "review_page",
+    "error_group",
+]
+ATTEMPT_FIELDS = [
+    "attempt_id",
+    "year",
+    "module",
+    "unit",
+    "variant",
+    "date",
+    "time_minutes",
+    "score_actual",
+    "score_low",
+    "score_high",
+    "review_page",
+]
+LEGACY_FIELDS = [
+    "year",
+    "text",
+    "question",
+    "qtype",
+    "cause",
+    "result",
+    "lesson",
+    "date",
+    "redo_status",
+    "review_page",
+]
+
+MODULES = ["阅读", "完型", "新题型", "翻译"]
+NEW_VARIANTS = ["7选5", "排序", "小标题匹配", "观点匹配", "多项对应", "小标题对应"]
+ROOT_CAUSES = ["词义", "定位", "句法", "推理", "选项比较", "表达"]
+RESULTS = ["做错", "蒙对", "失分"]
+REDO_STATUSES = ["未重做", "重做已对", "重做仍错"]
+READING_UNITS = ["Text 1", "Text 2", "Text 3", "Text 4"]
+
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = Path(os.environ.get("KAOYAN_READING_DATA_DIR", SKILL_ROOT / "data")).expanduser()
+ERRORS_PATH = DATA_DIR / "errors.csv"
+ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
+
+
+class DataError(ValueError):
+    """Raised when stored or incoming data violates the contract."""
+
+
+def _header(path: Path) -> list[str] | None:
+    if not path.exists():
+        return None
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        return next(csv.reader(handle), None)
+
+
+def _atomic_write(path: Path, fields: list[str], rows: list[dict[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            delete=False,
+            dir=path.parent,
+            prefix=f".{path.stem}-",
+            suffix=".tmp",
+            encoding="utf-8",
+            newline="",
+        ) as handle:
+            temporary = handle.name
+            writer = csv.DictWriter(handle, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(rows)
+        os.replace(temporary, path)
+    finally:
+        if temporary and os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _read_csv(path: Path, expected: list[str]) -> list[dict[str, str]]:
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as handle:
+        reader = csv.DictReader(handle)
+        if reader.fieldnames != expected:
+            raise DataError(
+                f"{path.name} 表头不匹配；期望 {','.join(expected)}，实际 {','.join(reader.fieldnames or [])}"
+            )
+        return [dict(row) for row in reader]
+
+
+def _clean(raw: dict[str, object], fields: list[str]) -> dict[str, str]:
+    return {name: str(raw.get(name, "")).strip() for name in fields}
+
+
+def _positive_item(value: object, *, context: str) -> str:
+    raw = str(value).strip()
+    if not re.fullmatch(r"[1-9]\d*", raw):
+        raise DataError(f"{context}: item 必须是正整数，收到 {raw!r}")
+    return str(int(raw))
+
+
+def _decimal(value: str, *, name: str, context: str) -> str:
+    if value == "":
+        return ""
+    try:
+        number = Decimal(value)
+    except InvalidOperation as exc:
+        raise DataError(f"{context}: {name} 必须是非负数字或留空") from exc
+    if not number.is_finite() or number < 0:
+        raise DataError(f"{context}: {name} 必须是非负数字或留空")
+    normalized = format(number.normalize(), "f")
+    return "0" if normalized == "-0" else normalized
+
+
+def _valid_date(value: str, *, context: str) -> str:
+    try:
+        date.fromisoformat(value)
+    except ValueError as exc:
+        raise DataError(f"{context}: date 必须是 YYYY-MM-DD") from exc
+    return value
+
+
+def _valid_url(value: str, *, context: str) -> str:
+    if not value:
+        return ""
+    if any(ch in value for ch in ("\r", "\n", "\t")):
+        raise DataError(f"{context}: review_page 不能包含换行或制表符")
+    lower = value.lower()
+    if lower.startswith(("javascript:", "data:")):
+        raise DataError(f"{context}: review_page 不支持该协议")
+    parsed = urlparse(value)
+    if parsed.scheme in {"http", "https"}:
+        if not parsed.netloc:
+            raise DataError(f"{context}: review_page URL 缺少域名")
+        return value
+    return value
+
+
+def _valid_module_shape(record: dict[str, str], *, context: str) -> None:
+    module, unit, variant = record["module"], record["unit"], record["variant"]
+    if module not in MODULES:
+        raise DataError(f"{context}: module 必须是 {MODULES}")
+    if module == "阅读":
+        if unit not in READING_UNITS or variant:
+            raise DataError(f"{context}: 阅读 unit 必须是 {READING_UNITS} 且 variant 留空")
+    elif module == "完型":
+        if unit != "完型" or variant:
+            raise DataError(f"{context}: 完型必须使用 unit=完型 且 variant 留空")
+    elif module == "新题型":
+        if unit != "新题型" or variant not in NEW_VARIANTS:
+            raise DataError(f"{context}: 新题型 unit 必须为新题型，variant 必须是 {NEW_VARIANTS}")
+    elif module == "翻译" and (unit != "翻译" or variant):
+        raise DataError(f"{context}: 翻译必须使用 unit=翻译 且 variant 留空")
+
+
+def normalize_attempt(raw: dict[str, object], *, context: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise DataError(f"{context}: 记录必须是 JSON 对象")
+    required = ["attempt_id", "year", "module", "unit", "date"]
+    missing = [name for name in required if name not in raw]
+    if missing:
+        raise DataError(f"{context}: 缺少字段 {', '.join(missing)}")
+    record = _clean(raw, ATTEMPT_FIELDS)
+    if not record["attempt_id"] or len(record["attempt_id"]) > 128 or re.search(r"\s", record["attempt_id"]):
+        raise DataError(f"{context}: attempt_id 必须为不含空白的 1-128 字符稳定标识")
+    if not re.fullmatch(r"\d{4}", record["year"]):
+        raise DataError(f"{context}: year 必须是四位年份")
+    _valid_module_shape(record, context=context)
+    record["date"] = _valid_date(record["date"], context=context)
+    record["review_page"] = _valid_url(record["review_page"], context=context)
+    for name in ["time_minutes", "score_actual", "score_low", "score_high"]:
+        record[name] = _decimal(record[name], name=name, context=context)
+    if record["score_low"] and record["score_high"]:
+        if Decimal(record["score_low"]) > Decimal(record["score_high"]):
+            raise DataError(f"{context}: score_low 不能大于 score_high")
+    if record["module"] != "翻译" and (record["score_low"] or record["score_high"]):
+        raise DataError(f"{context}: 建议分数区间仅用于翻译尝试")
+    return record
+
+
+def normalize_error(raw: dict[str, object], *, context: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise DataError(f"{context}: 记录必须是 JSON 对象")
+    optional = {"variant", "issue_details", "redo_status", "review_page", "error_group"}
+    missing = [name for name in ERROR_FIELDS if name not in raw and name not in optional]
+    if missing:
+        raise DataError(f"{context}: 缺少字段 {', '.join(missing)}")
+    record = _clean(raw, ERROR_FIELDS)
+    if not record["attempt_id"]:
+        raise DataError(f"{context}: attempt_id 不能为空")
+    if not re.fullmatch(r"\d{4}", record["year"]):
+        raise DataError(f"{context}: year 必须是四位年份")
+    _valid_module_shape(record, context=context)
+    record["item"] = _positive_item(record["item"], context=context)
+    for name in ["item_type", "root_cause", "detail_cause", "result", "lesson"]:
+        if not record[name]:
+            raise DataError(f"{context}: {name} 不能为空")
+    if record["root_cause"] not in ROOT_CAUSES:
+        raise DataError(f"{context}: root_cause 必须是 {ROOT_CAUSES}")
+    if record["result"] not in RESULTS:
+        raise DataError(f"{context}: result 必须是 {RESULTS}")
+    if record["module"] == "翻译":
+        if record["result"] != "失分" or not record["issue_details"]:
+            raise DataError(f"{context}: 翻译错误必须 result=失分 且 issue_details 非空")
+    elif record["result"] not in {"做错", "蒙对"}:
+        raise DataError(f"{context}: 客观题 result 只能是做错或蒙对")
+    record["date"] = _valid_date(record["date"], context=context)
+    record["redo_status"] = record["redo_status"] or "未重做"
+    if record["redo_status"] not in REDO_STATUSES:
+        raise DataError(f"{context}: redo_status 必须是 {REDO_STATUSES}")
+    record["review_page"] = _valid_url(record["review_page"], context=context)
+    return record
+
+
+def error_key(row: dict[str, str]) -> tuple[str, str, str, str, str]:
+    return row["year"], row["module"], row["unit"], row["variant"], row["item"]
+
+
+def _error_sort(row: dict[str, str]) -> tuple[int, int, str, str, int]:
+    module_index = MODULES.index(row["module"])
+    unit = READING_UNITS.index(row["unit"]) if row["module"] == "阅读" else 0
+    return int(row["year"]), module_index, str(unit), row["variant"], int(row["item"])
+
+
+def _assert_unique(rows: list[dict[str, str]], key_fn, *, context: str) -> None:
+    seen: set[object] = set()
+    duplicates: list[str] = []
+    for row in rows:
+        key = key_fn(row)
+        if key in seen:
+            duplicates.append("|".join(key) if isinstance(key, tuple) else str(key))
+        seen.add(key)
+    if duplicates:
+        raise DataError(f"{context}: 存在重复唯一键：{', '.join(duplicates)}")
+
+
+def ensure_storage() -> tuple[bool, bool]:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    created_errors = created_attempts = False
+    if not ERRORS_PATH.exists():
+        _atomic_write(ERRORS_PATH, ERROR_FIELDS, [])
+        created_errors = True
+    if not ATTEMPTS_PATH.exists():
+        _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, [])
+        created_attempts = True
+    return created_errors, created_attempts
+
+
+def read_attempts() -> list[dict[str, str]]:
+    ensure_storage()
+    rows = [normalize_attempt(row, context=f"attempts.csv 第{i}行") for i, row in enumerate(_read_csv(ATTEMPTS_PATH, ATTEMPT_FIELDS), 2)]
+    _assert_unique(rows, lambda row: row["attempt_id"], context="attempts.csv")
+    return rows
+
+
+def read_errors() -> list[dict[str, str]]:
+    ensure_storage()
+    if _header(ERRORS_PATH) == LEGACY_FIELDS:
+        raise DataError("errors.csv 仍是旧版结构；请先运行 migrate")
+    rows = [normalize_error(row, context=f"errors.csv 第{i}行") for i, row in enumerate(_read_csv(ERRORS_PATH, ERROR_FIELDS), 2)]
+    _assert_unique(rows, error_key, context="errors.csv")
+    return rows
+
+
+def write_attempts(rows: list[dict[str, str]]) -> None:
+    ordered = sorted(rows, key=lambda row: (row["date"], row["attempt_id"]))
+    _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, ordered)
+
+
+def write_errors(rows: list[dict[str, str]]) -> None:
+    _atomic_write(ERRORS_PATH, ERROR_FIELDS, sorted(rows, key=_error_sort))
+
+
+def _load_jsonl(path: Path, normalizer) -> list[dict[str, str]]:
+    if not path.exists():
+        raise DataError(f"输入文件不存在：{path}")
+    records: list[dict[str, str]] = []
+    with path.open("r", encoding="utf-8-sig") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if not line.strip():
+                continue
+            try:
+                raw = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise DataError(f"{path} 第{line_number}行不是有效 JSON：{exc.msg}") from exc
+            records.append(normalizer(raw, context=f"{path} 第{line_number}行"))
+    if not records:
+        raise DataError("输入 JSONL 没有记录")
+    return records
+
+
+def _backup(path: Path) -> Path:
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    target = path.with_name(f"{path.name}.pre-migration-{stamp}.bak")
+    shutil.copy2(path, target)
+    return target
+
+
+def _legacy_attempt_id(row: dict[str, str]) -> str:
+    text = row["text"].lower().replace(" ", "-")
+    return f"legacy-{row['year']}-{text}-{row['date']}"
+
+
+def cmd_init(_: argparse.Namespace) -> None:
+    created_errors, created_attempts = ensure_storage()
+    states = [
+        f"errors.csv {'已创建' if created_errors else '已存在'}",
+        f"attempts.csv {'已创建' if created_attempts else '已存在'}",
+    ]
+    print("；".join(states) + f"：{DATA_DIR}")
+
+
+def cmd_migrate(_: argparse.Namespace) -> None:
+    if not ERRORS_PATH.exists():
+        ensure_storage()
+        print("无需迁移：已创建新版空数据文件")
+        return
+    header = _header(ERRORS_PATH)
+    if header == ERROR_FIELDS:
+        ensure_storage()
+        read_errors()
+        read_attempts()
+        print("无需迁移：数据已经是新版结构")
+        return
+    if header != LEGACY_FIELDS:
+        raise DataError(f"无法迁移未知 errors.csv 表头：{header}")
+
+    legacy = _read_csv(ERRORS_PATH, LEGACY_FIELDS)
+    backup = _backup(ERRORS_PATH)
+    attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
+    errors: list[dict[str, str]] = []
+    for index, raw in enumerate(legacy, 2):
+        context = f"旧 errors.csv 第{index}行"
+        if raw["text"] not in READING_UNITS:
+            raise DataError(f"{context}: text 必须是 {READING_UNITS}")
+        if raw["cause"] not in ROOT_CAUSES[:-1]:
+            raise DataError(f"{context}: cause 无法迁移：{raw['cause']!r}")
+        attempt_id = _legacy_attempt_id(raw)
+        attempts_by_id.setdefault(
+            attempt_id,
+            normalize_attempt(
+                {
+                    "attempt_id": attempt_id,
+                    "year": raw["year"],
+                    "module": "阅读",
+                    "unit": raw["text"],
+                    "variant": "",
+                    "date": raw["date"],
+                    "time_minutes": "",
+                    "score_actual": "",
+                    "score_low": "",
+                    "score_high": "",
+                    "review_page": raw["review_page"],
+                },
+                context=context,
+            ),
+        )
+        errors.append(
+            normalize_error(
+                {
+                    "attempt_id": attempt_id,
+                    "year": raw["year"],
+                    "module": "阅读",
+                    "unit": raw["text"],
+                    "variant": "",
+                    "item": raw["question"],
+                    "item_type": raw["qtype"],
+                    "root_cause": raw["cause"],
+                    "detail_cause": raw["qtype"],
+                    "result": raw["result"],
+                    "issue_details": "",
+                    "lesson": raw["lesson"],
+                    "date": raw["date"],
+                    "redo_status": raw["redo_status"],
+                    "review_page": raw["review_page"],
+                    "error_group": "",
+                },
+                context=context,
+            )
+        )
+    _assert_unique(errors, error_key, context="迁移结果")
+    write_attempts(list(attempts_by_id.values()))
+    write_errors(errors)
+    print(f"迁移完成：错误 {len(errors)} 条，尝试 {len(attempts_by_id)} 条；备份 {backup}")
+
+
+def cmd_validate(_: argparse.Namespace) -> None:
+    attempts = read_attempts()
+    errors = read_errors()
+    attempt_ids = {row["attempt_id"] for row in attempts}
+    missing = sorted({row["attempt_id"] for row in errors} - attempt_ids)
+    if missing:
+        raise DataError(f"errors.csv 引用了不存在的 attempt_id：{', '.join(missing)}")
+    print(f"VALID: {ERRORS_PATH} {len(errors)} 条；{ATTEMPTS_PATH} {len(attempts)} 条；唯一键和引用完整")
+
+
+def _upsert(existing: list[dict[str, str]], incoming: list[dict[str, str]], key_fn) -> tuple[list[dict[str, str]], int, int, int]:
+    by_key = {key_fn(row): row for row in existing}
+    added = updated = unchanged = 0
+    for row in incoming:
+        key = key_fn(row)
+        if key not in by_key:
+            by_key[key] = row
+            added += 1
+        elif by_key[key] == row:
+            unchanged += 1
+        else:
+            by_key[key] = row
+            updated += 1
+    return list(by_key.values()), added, updated, unchanged
+
+
+def cmd_upsert_attempt(args: argparse.Namespace) -> None:
+    incoming = _load_jsonl(Path(args.input), normalize_attempt)
+    _assert_unique(incoming, lambda row: row["attempt_id"], context="输入 JSONL")
+    rows, added, updated, unchanged = _upsert(read_attempts(), incoming, lambda row: row["attempt_id"])
+    write_attempts(rows)
+    print(f"attempt upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
+
+
+def cmd_upsert(args: argparse.Namespace) -> None:
+    incoming = _load_jsonl(Path(args.input), normalize_error)
+    _assert_unique(incoming, error_key, context="输入 JSONL")
+    known_attempts = {row["attempt_id"] for row in read_attempts()}
+    missing = sorted({row["attempt_id"] for row in incoming} - known_attempts)
+    if missing:
+        raise DataError(f"请先写入对应 attempt：{', '.join(missing)}")
+    rows, added, updated, unchanged = _upsert(read_errors(), incoming, error_key)
+    write_errors(rows)
+    print(f"error upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
+
+
+def _target_from_args(args: argparse.Namespace) -> tuple[str, str, str, str, str]:
+    legacy = args.text is not None or args.question is not None
+    if legacy:
+        if args.text is None or args.question is None:
+            raise DataError("旧阅读调用必须同时提供 --text 和 --question")
+        if any(value is not None for value in [args.module, args.unit, args.item]) or args.variant:
+            raise DataError("不能混用旧版与新版定位参数")
+        return str(args.year), "阅读", args.text, "", str(args.question)
+    if args.module is None or args.unit is None or args.item is None:
+        raise DataError("新版调用必须提供 --module、--unit 和 --item")
+    return str(args.year), args.module, args.unit, args.variant or "", str(args.item)
+
+
+def cmd_update_redo(args: argparse.Namespace) -> None:
+    rows = read_errors()
+    target = _target_from_args(args)
+    matches = [row for row in rows if error_key(row) == target]
+    if len(matches) != 1:
+        raise DataError(f"目标记录数量应为 1，实际 {len(matches)}：{'|'.join(target)}")
+    old = matches[0]["redo_status"]
+    matches[0]["redo_status"] = args.status
+    write_errors(rows)
+    print(f"{'|'.join(target)}：{old} -> {args.status}")
+
+
+def _filter_module(rows: list[dict[str, str]], module: str | None) -> list[dict[str, str]]:
+    return rows if module is None else [row for row in rows if row["module"] == module]
+
+
+def _unit_key(row: dict[str, str]) -> tuple[str, str, str, str]:
+    return row["year"], row["module"], row["unit"], row["variant"]
+
+
+def _unit_name(key: tuple[str, str, str, str]) -> str:
+    year, module, unit, variant = key
+    if module == "阅读":
+        return f"{year} {unit}"
+    if module == "新题型":
+        return f"{year} 新题型（{variant}）"
+    return f"{year} {module}"
+
+
+def _distribution(rows: list[dict[str, str]], field: str) -> str:
+    counts = Counter(row[field] for row in rows)
+    order = ROOT_CAUSES if field == "root_cause" else sorted(counts)
+    return "、".join(f"{name}×{counts[name]}" for name in order if counts[name]) or "无"
+
+
+def _event_id(row: dict[str, str]) -> str:
+    if row["module"] == "新题型" and row["error_group"]:
+        return f"group:{row['error_group']}"
+    return f"item:{row['item']}"
+
+
+def _problem_score(rows: list[dict[str, str]]) -> float:
+    events: dict[str, list[dict[str, str]]] = {}
+    for row in rows:
+        events.setdefault(_event_id(row), []).append(row)
+    score = 0.0
+    for event_rows in events.values():
+        score += max(0.5 if row["result"] == "蒙对" else 1.0 for row in event_rows)
+        if any(row["redo_status"] == "重做仍错" for row in event_rows):
+            score += 1.0
+    return score
+
+
+def _group_units(rows: list[dict[str, str]]) -> dict[tuple[str, str, str, str], list[dict[str, str]]]:
+    grouped: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+    for row in rows:
+        grouped.setdefault(_unit_key(row), []).append(row)
+    return grouped
+
+
+def cmd_compare(args: argparse.Namespace) -> None:
+    grouped = _group_units(_filter_module(read_errors(), args.module))
+    ordered = sorted(grouped.items(), key=lambda pair: (max(row["date"] for row in pair[1]), pair[0]))
+    if not ordered:
+        print("暂无匹配的问题记录")
+        return
+    for key, rows in ordered[-args.count:]:
+        events = len({_event_id(row) for row in rows})
+        print(f"{_unit_name(key)}: 明细 {len(rows)}，问题事件 {events}（{_distribution(rows, 'root_cause')}）")
+        for row in sorted(rows, key=lambda value: int(value["item"])):
+            print(f"  - 第{row['item']}项 [{row['root_cause']}/{row['detail_cause']}] {row['lesson']}")
+
+
+def _translation_score_summary(attempts: list[dict[str, str]]) -> str | None:
+    ranges = [row for row in attempts if row["module"] == "翻译" and row["score_low"] and row["score_high"]]
+    if not ranges:
+        return None
+    lows = sum(Decimal(row["score_low"]) for row in ranges) / len(ranges)
+    highs = sum(Decimal(row["score_high"]) for row in ranges) / len(ranges)
+    return f"翻译建议分区间 {len(ranges)} 次，平均 {format(lows, '.2f')}–{format(highs, '.2f')}"
+
+
+def cmd_stats(args: argparse.Namespace) -> None:
+    errors = _filter_module(read_errors(), args.module)
+    attempts = _filter_module(read_attempts(), args.module)
+    if args.week:
+        today = date.today()
+        monday = today - timedelta(days=today.weekday())
+        last_monday = monday - timedelta(days=7)
+        for label, start, end in [("本周", monday, None), ("上周", last_monday, monday)]:
+            selected = [row for row in errors if date.fromisoformat(row["date"]) >= start and (end is None or date.fromisoformat(row["date"]) < end)]
+            events = len({_unit_key(row) + (_event_id(row),) for row in selected})
+            print(f"{label} {len(selected)} 条，问题事件 {events}：{_distribution(selected, 'root_cause')}")
+        return
+    events = len({_unit_key(row) + (_event_id(row),) for row in errors})
+    print(f"尝试 {len(attempts)} 次；问题明细 {len(errors)} 条；问题事件 {events}：{_distribution(errors, 'root_cause')}")
+    module_counts = Counter(row["module"] for row in attempts)
+    print("模块尝试：" + "、".join(f"{module}×{module_counts[module]}" for module in MODULES if module_counts[module]) if module_counts else "模块尝试：无")
+    score_line = _translation_score_summary(attempts)
+    if score_line:
+        print(score_line)
+
+
+def cmd_worst(args: argparse.Namespace) -> None:
+    grouped = _group_units(_filter_module(read_errors(), args.module))
+    ranked = sorted(grouped.items(), key=lambda pair: (-_problem_score(pair[1]), -max(date.fromisoformat(row["date"]).toordinal() for row in pair[1]), pair[0]))
+    if not ranked:
+        print("暂无匹配的问题记录")
+        return
+    for key, rows in ranked[:args.top]:
+        print(f"{_unit_name(key)}: 问题分 {_problem_score(rows):.1f}（{_distribution(rows, 'root_cause')}）")
+
+
+def cmd_trend(args: argparse.Namespace) -> None:
+    errors = _filter_module(read_errors(), args.module)
+    if args.module:
+        years = sorted({row["year"] for row in errors}, key=int)
+        details = sorted({row["detail_cause"] for row in errors})
+        print("年份\t" + "\t".join(details) + "\t合计")
+        for year in years:
+            counts = Counter(row["detail_cause"] for row in errors if row["year"] == year)
+            print(year + "\t" + "\t".join(str(counts[name]) for name in details) + f"\t{sum(counts.values())}")
+        return
+    print("模块\t" + "\t".join(ROOT_CAUSES) + "\t合计")
+    for module in MODULES:
+        counts = Counter(row["root_cause"] for row in errors if row["module"] == module)
+        if counts:
+            print(module + "\t" + "\t".join(str(counts[name]) for name in ROOT_CAUSES) + f"\t{sum(counts.values())}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="考研英语（英一/英二）综合复盘数据与统计工具")
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("init", help="创建新版 errors.csv 与 attempts.csv").set_defaults(func=cmd_init)
+    sub.add_parser("migrate", help="幂等迁移旧阅读 errors.csv，并先创建备份").set_defaults(func=cmd_migrate)
+    sub.add_parser("validate", help="校验两个 CSV、唯一键和引用").set_defaults(func=cmd_validate)
+
+    upsert = sub.add_parser("upsert", help="写入已确认的问题明细 JSONL")
+    upsert.add_argument("--input", required=True)
+    upsert.set_defaults(func=cmd_upsert)
+    upsert_attempt = sub.add_parser("upsert-attempt", help="写入尝试级汇总 JSONL")
+    upsert_attempt.add_argument("--input", required=True)
+    upsert_attempt.set_defaults(func=cmd_upsert_attempt)
+
+    redo = sub.add_parser("update-redo", help="更新单项重做状态")
+    redo.add_argument("--year", required=True)
+    redo.add_argument("--module", choices=MODULES)
+    redo.add_argument("--unit")
+    redo.add_argument("--variant", default="")
+    redo.add_argument("--item", type=int)
+    redo.add_argument("--text", choices=READING_UNITS, help="旧阅读兼容参数")
+    redo.add_argument("--question", type=int, help="旧阅读兼容参数")
+    redo.add_argument("--status", required=True, choices=REDO_STATUSES)
+    redo.set_defaults(func=cmd_update_redo)
+
+    for name, function, count_name, default, help_text in [
+        ("compare", cmd_compare, "count", 2, "对比最近若干复盘单元"),
+        ("worst", cmd_worst, "top", 2, "筛选问题分最高的复盘单元"),
+    ]:
+        command = sub.add_parser(name, help=help_text)
+        command.add_argument(f"--{count_name}", type=int, default=default)
+        command.add_argument("--module", choices=MODULES)
+        command.set_defaults(func=function)
+
+    stats = sub.add_parser("stats", help="输出全量或周统计")
+    stats.add_argument("--week", action="store_true")
+    stats.add_argument("--module", choices=MODULES)
+    stats.set_defaults(func=cmd_stats)
+    trend = sub.add_parser("trend", help="跨模块根因或模块内细因趋势")
+    trend.add_argument("--module", choices=MODULES)
+    trend.set_defaults(func=cmd_trend)
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    if getattr(args, "count", 1) <= 0 or getattr(args, "top", 1) <= 0:
+        parser.error("--count 和 --top 必须大于 0")
+    try:
+        args.func(args)
+    except DataError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

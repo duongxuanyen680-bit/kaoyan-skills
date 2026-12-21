@@ -1,0 +1,22 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Backup and OS junk
+*.bak
+*.bak-*
+.DS_Store
+Thumbs.db
+
+# Local workspace config, personal study data, and secrets
+config/workspace.local.json
+workspace.json
+weekly-reviews/
+skills/*/data/
+skills/*/data/*.csv
+skills/*/data/*.json
+skills/*/data/*.jsonl
+*.local.json
+.env
+.env.*
