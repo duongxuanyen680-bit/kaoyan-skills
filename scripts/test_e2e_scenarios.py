@@ -660,6 +660,19 @@ def scenario_6_issue_3_4_regressions(base: Path) -> None:
     p_keep = json.loads((q_ws / "profile.json").read_text(encoding="utf-8"))
     assert p_keep["exam_profile"]["target_year"] == 2028 and p_keep["timezone"] == "UTC"
 
+    # 5. Root dashboard wrapper + init_workspace --with-dashboard integration
+    dash_root_py = ROOT / "scripts/dashboard.py"
+    d_ws = base / "s6-dash-ws"
+    d_env = {"KAOYAN_PROFILE_POINTER": str(base / "s6-dash-ptr.json")}
+    init_d = run_py(INIT_SCRIPT, ["--dir", str(d_ws), "--subjects", "vocab,reading", "--english-exam", "en2", "--with-dashboard", "--exam-date", "2026-12-19"], d_env)
+    assert "scripts/dashboard.py build" in init_d.stdout
+    d_prof = json.loads((d_ws / "profile.json").read_text(encoding="utf-8"))
+    assert d_prof["dashboard"]["output"] == "./views/dashboard.html" and d_prof["integrations"]["notion"]["enabled"] is False
+    b1_out = run_py(dash_root_py, ["build", "--config", str(d_ws / "profile.json"), "--now", "2026-10-06"], d_env).stdout
+    b2_out = run_py(dash_root_py, ["build", "--config", str(d_ws / "profile.json"), "--if-stale", "--now", "2026-10-06"], d_env).stdout
+    assert b1_out.startswith("BUILT:") and b2_out.startswith("UP_TO_DATE:")
+    assert (d_ws / "views" / "dashboard.html").is_file()
+
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:

@@ -116,7 +116,9 @@ def main() -> int:
     ap.add_argument("--major-name", default="", help="专业课名称或代码，如 408 / 经济学 / 材料科学基础")
     ap.add_argument("--school", default="", help="目标院校（统考专业课如 408 可留空）")
     ap.add_argument("--target-year", type=int, default=None, help="目标考研年份（新建默认 2027；更新时仅在显式传入时修改）")
+    ap.add_argument("--exam-date", default=None, help="可选考试日期 YYYY-MM-DD（用于看板倒计时显示）")
     ap.add_argument("--timezone", default=None, help="时区（新建默认 Asia/Shanghai；更新时仅在显式传入时修改）")
+    ap.add_argument("--with-dashboard", action="store_true", help="补齐默认 dashboard 与可选 integrations 配置段并提示构建命令")
     ap.add_argument("--set-default", action="store_true", help="将该 profile.json 写入活动配置指针")
     args = ap.parse_args()
 
@@ -129,6 +131,12 @@ def main() -> int:
     english_exam = EN_EXAM_ALIASES.get(args.english_exam.strip(), args.english_exam.strip()) if args.english_exam else None
     if english_exam and english_exam not in {"en1", "en2"}:
         ap.error("--english-exam must be en1/en2/英语一/英语二")
+    if args.exam_date is not None:
+        from datetime import date as _dt_date
+        try:
+            _dt_date.fromisoformat(args.exam_date.strip()[:10])
+        except ValueError:
+            ap.error("--exam-date must be YYYY-MM-DD")
 
     ws = Path(args.dir).expanduser().resolve()
     ws.mkdir(parents=True, exist_ok=True)
@@ -250,6 +258,25 @@ def main() -> int:
         },
     }
 
+    dashboard_defaults: dict[str, Any] = {
+        "mode": "static",
+        "output": "./views/dashboard.html",
+        "refresh": "manual",
+        "resources": [],
+        "views": [],
+    }
+    integrations_defaults: dict[str, Any] = {
+        "notion": {"enabled": False, "mode": "mirror", "subjects": [], "target_ref": ""},
+        "obsidian": {"enabled": False, "mode": "export", "subjects": [], "target_ref": ""},
+        "anki": {"enabled": False, "mode": "export", "subjects": [], "target_ref": ""},
+    }
+
+    if args.exam_date is not None:
+        base_profile["exam_profile"]["exam_date"] = args.exam_date.strip()[:10]
+    if args.with_dashboard:
+        base_profile["dashboard"] = dashboard_defaults
+        base_profile["integrations"] = integrations_defaults
+
     if existing:
         # Preserve existing customized quotas, paths, defaults, presets, and exam_profile fields;
         # sync newly added subjects into default weekly_review.enabled_modules and refresh auto-bound presets on exam switch.
@@ -281,8 +308,13 @@ def main() -> int:
             ep["school"] = args.school
         if args.target_year is not None:
             ep["target_year"] = args.target_year
+        if args.exam_date is not None:
+            ep["exam_date"] = args.exam_date.strip()[:10]
         if args.timezone is not None:
             merged["timezone"] = args.timezone
+        if args.with_dashboard:
+            merged["dashboard"] = _deep_merge_defaults(merged.get("dashboard") or {}, dashboard_defaults)
+            merged["integrations"] = _deep_merge_defaults(merged.get("integrations") or {}, integrations_defaults)
 
         new_auto = _auto_presets(ep.get("math"), ep.get("english"), str(ep.get("school") or ""), str(ep.get("major_name") or ""), ws)
         quotas = wr.setdefault("quotas", {})
@@ -339,6 +371,8 @@ def main() -> int:
         f"target_year={ep_final.get('target_year')} timezone={cfg.get('timezone')} "
         f"math_quota_total={math_total} profile={cfg_path}{ptr_msg}"
     )
+    if args.with_dashboard:
+        print(f"NEXT: python -B scripts/dashboard.py build --config \"{cfg_path}\"")
     return 0
 
 

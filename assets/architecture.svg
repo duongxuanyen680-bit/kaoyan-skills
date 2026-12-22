@@ -121,8 +121,8 @@
   <rect class="pill" x="385" y="412" width="290" height="68" rx="20" ry="20" />
   <text class="label md" x="530" y="446">各科命题分析 · 跨年横纵分析</text>
 
-  <rect class="pill" x="715" y="412" width="320" height="68" rx="20" ry="20" />
-  <text class="label sm" x="875" y="446">图片录题 · 跨科周复盘 · 专业课背诵</text>
+  <rect class="pill" x="705" y="412" width="340" height="68" rx="20" ry="20" />
+  <text class="label sm" x="875" y="446">图片录题 · 周复盘 · 专业课背诵 · 驾驶舱</text>
 
   <!-- Row 5 Pill -->
   <rect class="pill" x="370" y="540" width="320" height="68" rx="20" ry="20" />
@@ -133,6 +133,6 @@
   <text class="label lg" x="405" y="698">本地 Markdown · CSV · JSON</text>
 
   <!-- Row 7 Pill (optional) -->
-  <rect class="pill" x="635" y="702" width="340" height="68" rx="20" ry="20" />
-  <text class="label md" x="805" y="736">离线 HTML · PDF 报告 · 可打印周练</text>
+  <rect class="pill" x="625" y="702" width="360" height="68" rx="20" ry="20" />
+  <text class="label md" x="805" y="736">离线学习库 · PDF 报告 · 可打印周练</text>
 </svg>

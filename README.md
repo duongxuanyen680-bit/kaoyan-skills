@@ -2,13 +2,13 @@
 
 # kaoyan-skills
 
-面向考研全科的 14 个本地优先 AI Agent 技能。
+面向考研全科的 15 个本地优先 AI Agent 技能。
 
 覆盖数学一/二/三、英语一/二、政治和任意专业课。所有脚本只用 Python 3.10+ 标准库，数据保存在你自己的本地目录。
 
 [![Verify](https://github.com/duongxuanyen680-bit/kaoyan-skills/actions/workflows/verify.yml/badge.svg)](https://github.com/duongxuanyen680-bit/kaoyan-skills/actions/workflows/verify.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Skills](https://img.shields.io/badge/Skills-14-2ea44f.svg)](#14-个技能一览)
+[![Skills](https://img.shields.io/badge/Skills-15-2ea44f.svg)](#15-个技能一览)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib-3776ab.svg)](#依赖说明)
 [![Storage](https://img.shields.io/badge/Storage-Local%20MD%2FCSV%2FJSON-orange.svg)](#仓库目录)
 
@@ -24,7 +24,7 @@
 - [和直接问聊天 AI 的区别](#和直接问聊天-ai-的区别)
 - [快速开始](#快速开始)
 - [纯对话用法（无终端）](#纯对话用法无终端)
-- [14 个技能一览](#14-个技能一览)
+- [15 个技能一览](#15-个技能一览)
 - [不同卷种怎么用](#不同卷种怎么用)
 - [对话示例](#对话示例)
 - [仓库目录](#仓库目录)
@@ -42,7 +42,7 @@
 
 仓库拆成三层，对应图里的不同位置：
 
-- `skills/`：14 个独立技能，分为学科复盘（6 个）、命题研究（5 个）和学习工具（3 个）。每个技能自带操作规范与 Python 标准库脚本，不写死特定卷种或私人路径。
+- `skills/`：15 个独立技能，分为学科复盘（6 个）、命题研究（5 个）和学习工具（4 个）。每个技能自带操作规范与 Python 标准库脚本，不写死特定卷种或私人路径。
 - `presets/`：可选的卷种、年份和院校预设包（数学二、英语一、英语二差异说明、英语一写作模板、政治分析题模板手册、上海交大 827 示范索引）。缺失预设时技能会自动降级为直接分析你给出的题目。
 - `profiles/`：统一配置文件 `profile.json` 及其考种模板。一次初始化后，所有有状态技能自动定位你的本地数据目录、时区、启用科目和周练配额。
 
@@ -87,10 +87,13 @@ git clone https://github.com/duongxuanyen680-bit/kaoyan-skills.git
 请把个人错题本、词库和 `profile.json` 放在克隆仓库的**外部**。这样以后运行 `git pull` 更新技能时，不会覆盖你的学习记录。
 
 ```bash
-# 数一 + 英一 + 408 统考（统考不需要填院校名）
+# 数一 + 英一 + 408 统考（统考不需要填院校名，可选 --with-dashboard 开启离线学习库）
 python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
   --subjects math,vocab,reading,writing,politics,major \
-  --math-exam 数学一 --english-exam en1 --major-name 408 --set-default
+  --math-exam 数学一 --english-exam en1 --major-name 408 --with-dashboard --set-default
+
+# 生成本地离线单文件网页版「考研驾驶舱 · 学习库」（零 CDN，内置离线 KaTeX）
+python -B kaoyan-skills/scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if-stale
 
 # 数三 + 英二 + 经济学
 python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
@@ -150,7 +153,7 @@ python -B scripts/verify_repo.py --scope all
 
 ---
 
-## 14 个技能一览
+## 15 个技能一览
 
 ### 学科复盘（6 个）
 
@@ -173,11 +176,12 @@ python -B scripts/verify_repo.py --scope all
 | [major-examiner](skills/major-examiner/SKILL.md) | 408 统考及任意院校自命题 | [presets/major/sjtu-827-mse-2015-2025/](presets/major/sjtu-827-mse-2015-2025/) | 还原条件、机制、翻转点与训练动作；统考免填院校名，单卷输入不强做趋势 |
 | [kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) | 跨年真题双轴研究 | — | 历时与共时双轴分析，默认输出 Markdown，可选导出离线 HTML 或 PDF |
 
-### 学习工具（3 个）
+### 学习工具（4 个）
 
 | 技能 | 适用范围 | 本地产物 | 接入周练 | 核心能力 |
 | --- | --- | --- | :---: | --- |
 | [study-image-capture](skills/study-image-capture/SKILL.md) | 全科拍照与扫描 PDF | 干净 Markdown + LaTeX | 否 | 去手写、拼页去重并回读核对，供 Obsidian、VS Code 或 Typora 直接打开 |
+| [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) | 全启用科目与周复盘 | 单文件离线 `views/dashboard.html` | 只读承接 | 考研驾驶舱（今日/趋势/薄弱点/资料）+ 本地类 Notion 多表检索与抽屉预览，内置离线 KaTeX 0.19.0，零 CDN 零外部 App 依赖 |
 | [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 任意已启用科目组合 | `weekly-review-*.md` + `manifest-*.json` | 调度器 | 独立纯题干白名单防剧透、锚点与 ID 集合强校验、排他 `-HHMMSS-NN` 命名防覆盖、卷种隔离冷却 |
 | [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课背诵与自评 | `recite-store.json` | 是 | 间隔重复排程、8 元结构化锚点防跨年覆盖、缺失目录安全执行只读 `inspect`/`diff`/`export-md` |
 

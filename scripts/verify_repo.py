@@ -35,7 +35,7 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("external OCR tool env leak", re.compile(r"MINERU_(?:API_)?TOKEN")),
 ]
 
-TEXT_SUFFIXES = {".md", ".py", ".json", ".csv", ".yaml", ".yml", ".txt", ".toml"}
+TEXT_SUFFIXES = {".md", ".py", ".json", ".csv", ".yaml", ".yml", ".txt", ".toml", ".html", ".css", ".js", ".svg", ".tsv", ".jsonl"}
 LINK_RE = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)]+)\)")
 FENCE_RE = re.compile(r"```.*?```", re.S)
 
@@ -295,6 +295,12 @@ def run_tests() -> list[str]:
             "kaoyan-weekly-review self-test",
             [py, "-B", str(SKILLS_DIR / "kaoyan-weekly-review/scripts/weekly_review.py"), "self-test"],
             {**base_env, "KAOYAN_WEEKLY_REVIEW_TEST_ROOT": str(weekly_tmp)},
+            None,
+        ))
+        unit_tests.append((
+            "kaoyan-dashboard",
+            [py, "-B", str(SKILLS_DIR / "kaoyan-dashboard/scripts/test_dashboard.py")],
+            base_env,
             None,
         ))
         e2e_script = ROOT / "scripts/test_e2e_scenarios.py"

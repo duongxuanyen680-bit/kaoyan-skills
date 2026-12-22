@@ -1,0 +1,1207 @@
+"""Seven strictly read-only adapters for kaoyan-skills local stores.
+
+Guarantees:
+- Never creates directories, CSVs, plans, or lock files.
+- Never opens directories belonging to disabled subjects.
+- Tracks exact content digests for every read file to power --if-stale.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import re
+from collections import defaultdict
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from .config import clean
+
+MATH_TABLES = ("数学错题复盘记录", "数学真题错题复盘记录", "数学模拟卷错题复盘记录")
+MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+MAJOR_RATINGS = {"熟练": 0, "模糊": 1, "有问题": 2, "忘记": 3}
+
+ANSWER_DIVIDER = "## 参考答案与历史诊断（作答后再核对）"
+ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
+ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
+STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
+SPOILER_PATTERNS = (
+    re.compile(r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因|参考解析|标准解析)\s*[：:]"),
+    re.compile(r"^\s*(?:[-*>]\s*)?(?:\*\*\s*)?(?:答案|解析|解答|解|思路|题眼|诊断|错因|教训)\s*(?:\*\*\s*)?[：:]", re.M),
+    re.compile(r"^\s*#{1,6}\s+(?:[\*【\[]\s*)?(?:参考答案|标准答案|正确答案|答案|参考解析|标准解析|解析|解答|题解|完整推导|深讲|作答记录|复盘记录|题眼|解题思路|核心诊断|错因分析|错因|教训|卡点|错因机制指纹)(?:\s*[\*】\]])?(?:\s*(?:$|[｜|:：\-—（(【\[与及]))", re.M),
+    re.compile(r"^\s*\*\*\s*(?:完整推导|深讲|作答记录|复盘记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|核心诊断|解析|解答|答案)\s*(?:[：:].*)?\*\*\s*$", re.M),
+)
+
+
+class SourceTracker:
+    """Collects deterministic content fingerprints for all inspected source files."""
+
+    def __init__(self) -> None:
+        self.entries: list[tuple[str, str]] = []
+
+    def record_bytes(self, logical_key: str, raw: bytes) -> None:
+        self.entries.append((logical_key, hashlib.sha256(raw).hexdigest()))
+
+    def record_missing(self, logical_key: str) -> None:
+        self.entries.append((logical_key, "__MISSING__"))
+
+    def read_text(self, path: Path, logical_key: str) -> str:
+        raw = path.read_bytes()
+        self.record_bytes(logical_key, raw)
+        return raw.decode("utf-8-sig")
+
+    def read_csv_rows(self, path: Path, logical_key: str) -> tuple[list[str], list[dict[str, str]]]:
+        txt = self.read_text(path, logical_key)
+        lines = txt.splitlines()
+        if not lines:
+            return [], []
+        reader = csv.DictReader(lines)
+        fieldnames = list(reader.fieldnames or [])
+        rows = [{k: clean(v) for k, v in r.items() if k is not None} for r in reader]
+        return fieldnames, rows
+
+    def digest_map(self) -> list[list[str]]:
+        return [[k, h] for k, h in sorted(self.entries)]
+
+
+def _has_spoiler(text: str) -> bool:
+    return any(rx.search(text) for rx in SPOILER_PATTERNS)
+
+
+def _canon_ident(ident: str) -> str:
+    return (ident or "").replace("\\|", "|").strip()
+
+
+def _legacy_body_name(ident: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "_", _canon_ident(ident).replace("|", "~")).strip() + ".md"
+
+
+def _hashed_body_name(ident: str) -> str:
+    c = _canon_ident(ident)
+    stem = re.sub(r'[\\/:*?"<>|]', "_", c.replace("|", "~")).strip()
+    h = hashlib.sha256(c.encode("utf-8")).hexdigest()[:8]
+    return f"{stem}__{h}.md"
+
+
+def _resolve_math_body(folder: Path, ident: str, all_idents: set[str]) -> tuple[Path | None, bool]:
+    hashed = folder / _hashed_body_name(ident)
+    if hashed.is_file():
+        return hashed, False
+    old_name = _legacy_body_name(ident)
+    old = folder / old_name
+    if old.is_file():
+        colliders = {x for x in all_idents if _legacy_body_name(x) == old_name}
+        if len(colliders) > 1:
+            return None, True
+        return old, False
+    return None, False
+
+
+def _extract_strict_stem(md_text: str) -> str:
+    in_stem = False
+    lines: list[str] = []
+    for line in md_text.splitlines():
+        if not in_stem:
+            if STRICT_STEM_HEADING_RE.match(line.strip()):
+                in_stem = True
+            continue
+        if re.match(r"^\s*#{1,6}\s", line) or _has_spoiler(line):
+            break
+        lines.append(line)
+    candidate = "\n".join(lines).strip()
+    return "" if (not candidate or _has_spoiler(candidate)) else candidate
+
+
+def _norm_math_module(raw: str) -> str:
+    val = clean(raw)
+    if not val:
+        return "其他数学"
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+
+
+def _parse_date(raw: str) -> date | None:
+    s = clean(raw)[:10]
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s)
+    except ValueError:
+        return None
+
+
+def _norm_word(word: str) -> str:
+    return " ".join(clean(word).split()).lower()
+
+
+def _parse_score_safe(raw: str) -> tuple[float | None, str, bool]:
+    """Return (numeric_value, display_str, is_valid_or_empty)."""
+    txt = clean(raw)
+    if not txt:
+        return None, "", True
+    if "/" in txt:
+        parts = txt.split("/")
+        if len(parts) != 2:
+            return None, txt, False
+        try:
+            num, den = float(parts[0].strip()), float(parts[1].strip())
+        except ValueError:
+            return None, txt, False
+        if not (math.isfinite(num) and math.isfinite(den)) or den <= 0 or den > 30 or num < 0 or num > den:
+            return None, txt, False
+        return num, f"{num:g}", True
+    try:
+        val = float(txt)
+    except ValueError:
+        return None, txt, False
+    if not math.isfinite(val) or val < 0 or val > 30:
+        return None, txt, False
+    return val, f"{val:g}", True
+
+
+def _empty_result(subject: str, status: str, warnings: list[str] | None = None) -> dict[str, Any]:
+    return {
+        "subject": subject,
+        "status": status,
+        "items": [],
+        "events": [],
+        "warnings": warnings or [],
+        "meta": {},
+    }
+
+
+def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_dir is None or not store_dir.is_dir():
+        tracker.record_missing("math:dir")
+        return _empty_result("math", "unavailable")
+
+    warnings: list[str] = []
+    if (store_dir / ".store.lock").exists():
+        warnings.append("数学错题库当前存在 .store.lock，可能有写入进行中；建议稍后重新构建。")
+
+    rows_raw: list[tuple[str, dict[str, Any]]] = []
+    snap_path = store_dir / "记录快照.json"
+    source_mode = "none"
+    if snap_path.is_file():
+        source_mode = "snapshot"
+        try:
+            snap = json.loads(tracker.read_text(snap_path, "math:记录快照.json"))
+            for t in snap.get("tables", []):
+                tname = clean(t.get("name")) or "数学错题复盘记录"
+                for r in t.get("rows", []):
+                    if isinstance(r, dict):
+                        rows_raw.append((tname, r))
+        except (OSError, json.JSONDecodeError) as exc:
+            warnings.append(f"数学 记录快照.json 解析失败：{exc}")
+            return _empty_result("math", "unavailable", warnings)
+    else:
+        found_csv = False
+        for tname in MATH_TABLES:
+            cp = store_dir / f"{tname}.csv"
+            if cp.is_file():
+                found_csv = True
+                try:
+                    _, c_rows = tracker.read_csv_rows(cp, f"math:{tname}.csv")
+                    for r in c_rows:
+                        rows_raw.append((tname, r))
+                except (OSError, UnicodeDecodeError) as exc:
+                    warnings.append(f"数学 {tname}.csv 读取失败：{exc}")
+        if found_csv:
+            source_mode = "csv"
+
+    # Read whole-paper estimates independently.
+    scores: list[dict[str, Any]] = []
+    score_path = store_dir / "真题估分.csv"
+    if score_path.is_file():
+        try:
+            _, s_rows = tracker.read_csv_rows(score_path, "math:真题估分.csv")
+            for r in s_rows:
+                try:
+                    lo = float(r["估分下限"])
+                    hi = float(r["估分上限"])
+                except (KeyError, ValueError):
+                    warnings.append(f"数学真题估分存在无法解析的分数行：{r.get('年份', '?')}")
+                    continue
+                scores.append(
+                    {
+                        "year": clean(r.get("年份")),
+                        "exam": MATH_EXAM_ALIASES.get(clean(r.get("卷种")), clean(r.get("卷种"))) or "数学",
+                        "low": lo,
+                        "high": hi,
+                        "mid": round((lo + hi) / 2.0, 1),
+                        "kind": clean(r.get("口径")) or "估分",
+                        "date": clean(r.get("批改日期")),
+                        "basis": clean(r.get("依据")),
+                    }
+                )
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"数学 真题估分.csv 读取失败：{exc}")
+
+    # Load optional reports list for resources view.
+    reports: list[dict[str, str]] = []
+    rep_dir = store_dir / "正文" / "报告"
+    if rep_dir.is_dir():
+        for rp in sorted(rep_dir.glob("*.md")):
+            try:
+                body = tracker.read_text(rp, f"math:report/{rp.name}")
+            except (OSError, UnicodeDecodeError):
+                continue
+            reports.append({"label": rp.stem, "rel_path": f"正文/报告/{rp.name}", "body": body})
+
+    if source_mode == "none":
+        tracker.record_missing("math:tables")
+        return _empty_result("math", "unavailable", warnings)
+    if not rows_raw:
+        return {"subject": "math", "status": "empty", "items": [], "events": [], "warnings": warnings, "meta": {"source_mode": source_mode, "scores": scores, "reports": reports}}
+
+    all_idents = {_canon_ident(clean(r.get("题目标识")) or clean(r.get("url"))) for _, r in rows_raw}
+    all_idents.discard("")
+
+    seen_keys: set[tuple[str, str]] = set()
+    dup_count = 0
+    items: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    body_dir = store_dir / "正文" / "错题"
+    stem_dir = store_dir / "正文" / "题干"
+
+    for idx, (tname, r) in enumerate(rows_raw):
+        ident = _canon_ident(clean(r.get("题目标识")) or clean(r.get("url")))
+        if not ident:
+            warnings.append(f"数学 {tname} 第 {idx + 1} 行缺少题目标识，已跳过。")
+            continue
+        exam = MATH_EXAM_ALIASES.get(clean(r.get("卷种")), clean(r.get("卷种"))) or "数学"
+        dedup_key = (exam, ident)
+        if dedup_key in seen_keys:
+            dup_count += 1
+            continue
+        seen_keys.add(dedup_key)
+
+        module = _norm_math_module(clean(r.get("模块")))
+        mastery = clean(r.get("掌握等级"))
+        recur = clean(r.get("重复状态"))
+        first_date = clean(r.get("date:首次复盘:start") or r.get("首次复盘"))[:10]
+        last_date = clean(r.get("date:最近复盘:start") or r.get("最近复盘"))[:10]
+        rev_raw = clean(r.get("复盘次数"))
+        try:
+            rev_count = int(rev_raw) if rev_raw else 0
+        except ValueError:
+            rev_count = 0
+
+        raw_causes = r.get("深层错因")
+        if isinstance(raw_causes, list):
+            deep_causes = [clean(x) for x in raw_causes if clean(x)]
+        else:
+            deep_causes = [x.strip() for x in re.split(r"[；;]", clean(raw_causes)) if x.strip()]
+
+        bpath, b_collided = _resolve_math_body(body_dir, ident, all_idents)
+        spath, s_collided = _resolve_math_body(stem_dir, ident, all_idents)
+        if b_collided or s_collided:
+            warnings.append(f"数学命名碰撞：{ident}（共享旧文件名，已跳过关联正文防串题）")
+
+        body_md = ""
+        if bpath is not None:
+            try:
+                body_md = tracker.read_text(bpath, f"math:body/{bpath.name}")
+            except (OSError, UnicodeDecodeError):
+                warnings.append(f"数学正文读取失败：{bpath.name}")
+        stem_md = ""
+        if spath is not None:
+            try:
+                stem_md = tracker.read_text(spath, f"math:stem/{spath.name}")
+            except (OSError, UnicodeDecodeError):
+                warnings.append(f"数学题干读取失败：{spath.name}")
+        if not stem_md:
+            row_stem = clean(r.get("题干"))
+            if row_stem and not _has_spoiler(row_stem):
+                stem_md = row_stem
+            elif body_md:
+                stem_md = _extract_strict_stem(body_md)
+
+        title = clean(r.get("题目")) or clean(r.get("题号")) or ident
+        qno = clean(r.get("题号"))
+        chapter = clean(r.get("章节")) or module
+        err_type = clean(r.get("错误类型"))
+        diag = clean(r.get("核心诊断"))
+        fp = clean(r.get("错因机制指纹"))
+        is_hv = str(r.get("高价值题") or "").strip().lower() in {"true", "1", "yes"}
+        needs_review = mastery.startswith(("C", "D")) or recur == "仍在重复"
+
+        uid = f"math-{len(items)}"
+        handoff = f"只复核 {exam}「{title}」（{module} · {chapter}）。先基于原题给证据和判断，暂不保存。"
+        flags: list[str] = []
+        if b_collided or s_collided:
+            flags.append("命名碰撞")
+        if not stem_md:
+            flags.append("缺独立题干")
+        if not body_md:
+            flags.append("缺复盘正文")
+        if not recur:
+            flags.append("重复状态待判定")
+
+        items.append(
+            {
+                "id": uid,
+                "subject": "math",
+                "title": title,
+                "table": tname,
+                "exam": exam,
+                "module": module,
+                "chapter": chapter,
+                "qno": qno,
+                "status": mastery or "未评级",
+                "recurrence": recur or "待判定",
+                "error_type": err_type,
+                "deep_causes": deep_causes,
+                "diagnosis": diag,
+                "fingerprint": fp,
+                "high_value": is_hv,
+                "review_count": rev_count,
+                "first_date": first_date,
+                "date": last_date or first_date,
+                "needs_review": needs_review,
+                "stem_md": stem_md,
+                "body_md": body_md,
+                "source_label": f"{tname} / {bpath.name if bpath else _hashed_body_name(ident)}",
+                "flags": flags,
+                "handoff": handoff,
+            }
+        )
+        # Snapshot date distribution only (explicitly not reconstructed full attempt history).
+        for d_val in {first_date, last_date}:
+            pd = _parse_date(d_val)
+            if pd and pd <= as_of:
+                events.append({"date": pd.isoformat(), "subject": "math", "kind": "snapshot_date"})
+
+    if dup_count:
+        warnings.append(f"数学库发现 {dup_count} 条重复 (卷种, 题目标识) 记录，统计已去重。")
+
+    return {
+        "subject": "math",
+        "status": "ok",
+        "items": items,
+        "events": events,
+        "warnings": warnings,
+        "meta": {"source_mode": source_mode, "scores": scores, "reports": reports},
+    }
+
+
+def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_dir is None or not store_dir.is_dir():
+        tracker.record_missing("reading:dir")
+        return _empty_result("reading", "unavailable")
+
+    warnings: list[str] = []
+    att_path = store_dir / "attempts.csv"
+    err_path = store_dir / "errors.csv"
+    if not att_path.is_file() and not err_path.is_file():
+        tracker.record_missing("reading:csvs")
+        return _empty_result("reading", "unavailable")
+
+    attempts: list[dict[str, str]] = []
+    errors: list[dict[str, str]] = []
+    if att_path.is_file():
+        try:
+            _, attempts = tracker.read_csv_rows(att_path, "reading:attempts.csv")
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"阅读 attempts.csv 读取失败：{exc}")
+    if err_path.is_file():
+        try:
+            _, errors = tracker.read_csv_rows(err_path, "reading:errors.csv")
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"阅读 errors.csv 读取失败：{exc}")
+
+    att_by_id = {r.get("attempt_id", ""): r for r in attempts if r.get("attempt_id")}
+    link_fields = ("exam", "year", "module", "unit", "variant")
+    mismatch_count = 0
+    items: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    event_keys: set[tuple[str, ...]] = set()
+    attempt_scores: list[dict[str, Any]] = []
+
+    for r in attempts:
+        pd = _parse_date(r.get("date", ""))
+        if pd and pd <= as_of:
+            events.append({"date": pd.isoformat(), "subject": "reading", "kind": "attempt"})
+        raw_sc = clean(r.get("score_actual"))
+        if raw_sc:
+            try:
+                sc_val = float(raw_sc)
+            except ValueError:
+                sc_val = None
+            if sc_val is not None:
+                attempt_scores.append(
+                    {
+                        "date": clean(r.get("date")),
+                        "exam": clean(r.get("exam")) or "待确认",
+                        "label": f"{clean(r.get('year'))} {clean(r.get('unit')) or clean(r.get('module'))}",
+                        "module": clean(r.get("module")),
+                        "variant": clean(r.get("variant")),
+                        "score": sc_val,
+                    }
+                )
+
+    for r in errors:
+        exam = clean(r.get("exam")) or "待确认"
+        year = clean(r.get("year"))
+        module = clean(r.get("module"))
+        unit = clean(r.get("unit")) or module
+        variant = clean(r.get("variant"))
+        item_no = clean(r.get("item"))
+        att_id = clean(r.get("attempt_id"))
+        flags: list[str] = []
+        if exam == "待确认":
+            flags.append("卷别待确认")
+        att = att_by_id.get(att_id)
+        if att is None and att_id:
+            flags.append("缺关联尝试")
+        elif att is not None:
+            for f in link_fields:
+                if clean(r.get(f)) != clean(att.get(f)):
+                    mismatch_count += 1
+                    flags.append(f"字段错配:{f}")
+                    break
+        ev_token = clean(r.get("error_group")) or item_no
+        ev_key = (exam, year, module, unit, variant, ev_token)
+        event_keys.add(ev_key)
+        redo = clean(r.get("redo_status")) or "未重做"
+        exam_label = {"en1": "英语一", "en2": "英语二"}.get(exam, exam)
+        title = f"{year} {unit}" + (f"（{variant}）" if variant else "") + f" · 第{item_no}题"
+        handoff = f"只复核 {exam_label} {year} {module} {unit} 第{item_no}题，先给原文证据和错因判断，暂不保存。"
+        body_lines = [
+            f"- **题型**：{clean(r.get('item_type')) or '未标'}",
+            f"- **结果**：{clean(r.get('result')) or '未标'}",
+            f"- **根因 / 细因**：{clean(r.get('root_cause')) or '未标'} / {clean(r.get('detail_cause')) or '未标'}",
+        ]
+        if clean(r.get("issue_details")):
+            body_lines.append(f"- **失分细节**：{clean(r.get('issue_details'))}")
+        if clean(r.get("lesson")):
+            body_lines.append(f"- **教训**：{clean(r.get('lesson'))}")
+        if clean(r.get("error_group")):
+            body_lines.append(f"- **事件组**：{clean(r.get('error_group'))}")
+        items.append(
+            {
+                "id": f"reading-{len(items)}",
+                "subject": "reading",
+                "title": title,
+                "exam": exam,
+                "exam_label": exam_label,
+                "year": year,
+                "module": module,
+                "unit": unit,
+                "variant": variant,
+                "item_no": item_no,
+                "status": redo,
+                "root_cause": clean(r.get("root_cause")),
+                "detail_cause": clean(r.get("detail_cause")),
+                "result": clean(r.get("result")),
+                "error_group": clean(r.get("error_group")),
+                "lesson": clean(r.get("lesson")),
+                "date": clean(r.get("date"))[:10],
+                "needs_review": redo != "重做已对",
+                "stem_md": "",
+                "body_md": "\n".join(body_lines),
+                "source_label": f"errors.csv / attempt:{att_id or '-'}",
+                "flags": flags,
+                "handoff": handoff,
+            }
+        )
+        pd = _parse_date(r.get("date", ""))
+        if pd and pd <= as_of:
+            events.append({"date": pd.isoformat(), "subject": "reading", "kind": "error"})
+
+    if mismatch_count:
+        warnings.append(f"阅读库发现 {mismatch_count} 条 errors.csv 与 attempts.csv 关联字段不一致，请运行 stats.py validate。")
+
+    status = "ok" if (items or attempts) else "empty"
+    return {
+        "subject": "reading",
+        "status": status,
+        "items": items,
+        "events": events,
+        "warnings": warnings,
+        "meta": {
+            "attempts_count": len(attempts),
+            "events_count": len(event_keys),
+            "attempt_scores": attempt_scores,
+            "attempts_preview": [
+                {
+                    "exam": clean(a.get("exam")) or "待确认",
+                    "year": clean(a.get("year")),
+                    "module": clean(a.get("module")),
+                    "unit": clean(a.get("unit")),
+                    "variant": clean(a.get("variant")),
+                    "date": clean(a.get("date"))[:10],
+                    "score": clean(a.get("score_actual")),
+                    "time_minutes": clean(a.get("time_minutes")),
+                }
+                for a in attempts
+            ],
+        },
+    }
+
+
+def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_dir is None or not store_dir.is_dir():
+        tracker.record_missing("vocab:dir")
+        return _empty_result("vocab", "unavailable")
+
+    warnings: list[str] = []
+    if (store_dir / ".grade-pending").exists():
+        warnings.append("难词库存在未决评分事务 .grade-pending；请先运行 review.py recover-grade 核对恢复。")
+
+    vp = store_dir / "vocab.csv"
+    lp = store_dir / "review_log.csv"
+    if not vp.is_file():
+        tracker.record_missing("vocab:vocab.csv")
+        return _empty_result("vocab", "unavailable", warnings)
+
+    try:
+        _, words = tracker.read_csv_rows(vp, "vocab:vocab.csv")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"难词 vocab.csv 读取失败：{exc}")
+        return _empty_result("vocab", "unavailable", warnings)
+
+    logs: list[dict[str, str]] = []
+    if lp.is_file():
+        try:
+            _, logs = tracker.read_csv_rows(lp, "vocab:review_log.csv")
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"难词 review_log.csv 读取失败：{exc}")
+
+    logs_by_word: dict[str, list[dict[str, str]]] = defaultdict(list)
+    events: list[dict[str, Any]] = []
+    first_total = 0
+    first_problem = 0
+    repair_total = 0
+    seen_session_keys: set[tuple[str, str, str]] = set()
+    dup_logs = 0
+
+    for lg in logs:
+        nw = _norm_word(lg.get("word", ""))
+        phase = clean(lg.get("phase")).lower() or "first"
+        if phase not in {"first", "repair"}:
+            phase = "first"
+        sess = clean(lg.get("session_id"))
+        if sess:
+            sk = (sess, nw, phase)
+            if sk in seen_session_keys:
+                dup_logs += 1
+            seen_session_keys.add(sk)
+        res = clean(lg.get("result")).lower()
+        res = {"correct": "mastered", "wrong": "missed"}.get(res, res)
+        ts = clean(lg.get("timestamp"))
+        pd = _parse_date(ts)
+        if phase == "first":
+            first_total += 1
+            if res in {"uncertain", "missed"}:
+                first_problem += 1
+            if pd and pd <= as_of:
+                events.append({"date": pd.isoformat(), "subject": "vocab", "kind": "first"})
+        else:
+            repair_total += 1
+        logs_by_word[nw].append(
+            {
+                "date": ts[:10],
+                "phase": phase,
+                "result": res,
+                "quiz_type": clean(lg.get("quiz_type")) or "meaning",
+                "error_type": clean(lg.get("error_type")),
+            }
+        )
+
+    if dup_logs:
+        warnings.append(f"难词日志检测到 {dup_logs} 条同会话重复记录，请运行 review.py validate。")
+
+    items: list[dict[str, Any]] = []
+    bad_dates = 0
+    for r in words:
+        w = clean(r.get("word"))
+        if not w:
+            continue
+        nw = _norm_word(w)
+        nxt_raw = clean(r.get("next_review"))
+        nxt_d = _parse_date(nxt_raw)
+        if nxt_raw and nxt_d is None:
+            bad_dates += 1
+            is_due = False
+            flags = ["日期格式异常"]
+        else:
+            is_due = nxt_d is None or nxt_d <= as_of
+            flags = []
+        errs = [x.strip() for x in re.split(r"[|,;]", clean(r.get("error_types"))) if x.strip()]
+        w_logs = logs_by_word.get(nw, [])
+        body_lines = [
+            f"- **释义**：{clean(r.get('meaning')) or '未填'}",
+            f"- **词性**：{clean(r.get('pos')) or '-'}",
+            f"- **熟练度**：{clean(r.get('level')) or '新词'}",
+            f"- **易错类型**：{'、'.join(errs) if errs else '无'}",
+            f"- **下次复习**：{nxt_raw or '待排（到期）'}",
+        ]
+        if clean(r.get("mnemonic")):
+            body_lines.append(f"- **助记**：{clean(r.get('mnemonic'))}")
+        if clean(r.get("example")):
+            body_lines.append(f"- **例句**：{clean(r.get('example'))}")
+        if w_logs:
+            recent_lines = [f"  - {x['date']} [{x['phase']}/{x['quiz_type']}] {x['result']}" for x in w_logs[-6:]]
+            body_lines.append("- **近期记录**：\n" + "\n".join(recent_lines))
+
+        items.append(
+            {
+                "id": f"vocab-{len(items)}",
+                "subject": "vocab",
+                "title": w,
+                "meaning": clean(r.get("meaning")),
+                "pos": clean(r.get("pos")),
+                "status": clean(r.get("level")) or "新词",
+                "error_types": errs,
+                "source": clean(r.get("source")),
+                "next_review": nxt_raw,
+                "added_date": clean(r.get("added_date"))[:10],
+                "date": clean(r.get("updated_date") or r.get("added_date"))[:10],
+                "is_due": is_due,
+                "needs_review": is_due,
+                "review_count": int(clean(r.get("review_count")) or "0") if clean(r.get("review_count")).isdigit() else 0,
+                "first_logs": [x for x in w_logs if x["phase"] == "first"],
+                "stem_md": "",
+                "body_md": "\n".join(body_lines),
+                "source_label": "vocab.csv",
+                "flags": flags,
+                "handoff": f"复习难词 `{w}`（按辨认优先方式出题，先不剧透释义）。",
+            }
+        )
+        added_d = _parse_date(r.get("added_date", ""))
+        if added_d and added_d <= as_of:
+            events.append({"date": added_d.isoformat(), "subject": "vocab", "kind": "added"})
+
+    if bad_dates:
+        warnings.append(f"难词表有 {bad_dates} 条 next_review 日期无效，未计入到期数。")
+
+    return {
+        "subject": "vocab",
+        "status": "ok" if items else "empty",
+        "items": items,
+        "events": events,
+        "warnings": warnings,
+        "meta": {
+            "first_total": first_total,
+            "first_problem": first_problem,
+            "repair_total": repair_total,
+        },
+    }
+
+
+def load_writing(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_dir is None or not store_dir.is_dir():
+        tracker.record_missing("writing:dir")
+        return _empty_result("writing", "unavailable")
+
+    rp = store_dir / "records.csv"
+    if not rp.is_file():
+        tracker.record_missing("writing:records.csv")
+        return _empty_result("writing", "unavailable")
+
+    warnings: list[str] = []
+    try:
+        _, rows = tracker.read_csv_rows(rp, "writing:records.csv")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"作文 records.csv 读取失败：{exc}")
+        return _empty_result("writing", "unavailable", warnings)
+
+    if not rows:
+        return _empty_result("writing", "empty", warnings)
+
+    items: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    bad_scores = 0
+    for idx, r in enumerate(rows, start=2):
+        score_num, score_disp, score_ok = _parse_score_safe(r.get("score", ""))
+        flags: list[str] = []
+        if not score_ok:
+            bad_scores += 1
+            flags.append("分数异常")
+        issues = [x.strip() for x in clean(r.get("issues")).split(";") if x.strip()]
+        year = clean(r.get("year"))
+        part = clean(r.get("part"))
+        tpl = clean(r.get("template"))
+        title = f"{year or '未标年份'} Part {part or '?'}" + (f"（模板 {tpl}）" if tpl and tpl != "none" else "")
+        body_lines = [
+            f"- **日期**：{clean(r.get('date')) or '-'}",
+            f"- **字数**：{clean(r.get('words')) or '-'}",
+            f"- **练习估分**：{score_disp or '未填'}（不自动推断卷别与满分）",
+            f"- **问题类型**：{'、'.join(issues) if issues else '无'}",
+            f"- **下次重点**：{clean(r.get('focus')) or '-'}",
+        ]
+        if clean(r.get("note")):
+            body_lines.append(f"- **备注**：{clean(r.get('note'))}")
+        items.append(
+            {
+                "id": f"writing-{idx - 2}",
+                "subject": "writing",
+                "title": title,
+                "year": year,
+                "part": part,
+                "template": tpl,
+                "words": int(clean(r.get("words"))) if clean(r.get("words")).isdigit() else 0,
+                "score": score_num,
+                "score_display": score_disp,
+                "status": f"Part {part}" if part else "未标",
+                "issues": issues,
+                "focus": clean(r.get("focus")),
+                "date": clean(r.get("date"))[:10],
+                "needs_review": False,
+                "stem_md": "",
+                "body_md": "\n".join(body_lines),
+                "source_label": f"records.csv 行 {idx}",
+                "flags": flags,
+                "handoff": f"回顾 {title} 作文记录（重点：{clean(r.get('focus')) or '按原题复核'}），先给分析，不改文件不记账。",
+            }
+        )
+        pd = _parse_date(r.get("date", ""))
+        if pd and pd <= as_of:
+            events.append({"date": pd.isoformat(), "subject": "writing", "kind": "essay"})
+
+    if bad_scores:
+        warnings.append(f"作文 records.csv 有 {bad_scores} 行 score 异常，已跳过其均值统计。")
+
+    return {"subject": "writing", "status": "ok", "items": items, "events": events, "warnings": warnings, "meta": {}}
+
+
+def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_dir is None or not store_dir.is_dir():
+        tracker.record_missing("politics:dir")
+        return _empty_result("politics", "unavailable")
+
+    warnings: list[str] = []
+    # Pick either data/ layout or flat legacy layout as a single coherent unit.
+    sub_dir = store_dir / "data"
+    if (sub_dir / "questions.csv").is_file():
+        data_dir = sub_dir
+        prefix = "politics:data"
+    elif (store_dir / "questions.csv").is_file():
+        data_dir = store_dir
+        prefix = "politics:flat"
+    else:
+        tracker.record_missing("politics:questions.csv")
+        return _empty_result("politics", "unavailable")
+
+    try:
+        _, q_rows = tracker.read_csv_rows(data_dir / "questions.csv", f"{prefix}/questions.csv")
+    except (OSError, UnicodeDecodeError) as exc:
+        warnings.append(f"政治 questions.csv 读取失败：{exc}")
+        return _empty_result("politics", "unavailable", warnings)
+
+    a_rows: list[dict[str, str]] = []
+    ap = data_dir / "attempts.csv"
+    if ap.is_file():
+        try:
+            _, a_rows = tracker.read_csv_rows(ap, f"{prefix}/attempts.csv")
+        except (OSError, UnicodeDecodeError) as exc:
+            warnings.append(f"政治 attempts.csv 读取失败：{exc}")
+
+    summary_md = ""
+    sp = data_dir / "summary.md"
+    if sp.is_file():
+        try:
+            summary_md = tracker.read_text(sp, f"{prefix}/summary.md")
+        except (OSError, UnicodeDecodeError):
+            pass
+
+    wrong_redo_qids = {
+        clean(a.get("question_id"))
+        for a in a_rows
+        if clean(a.get("attempt_type")) == "redo"
+        and clean(a.get("performance")) in {"单选误选", "多选漏选", "多选错选", "多选漏且错"}
+    }
+    events: list[dict[str, Any]] = []
+    for a in a_rows:
+        pd = _parse_date(clean(a.get("timestamp")))
+        if pd and pd <= as_of:
+            events.append({"date": pd.isoformat(), "subject": "politics", "kind": clean(a.get("attempt_type")) or "attempt"})
+
+    items: list[dict[str, Any]] = []
+    status_only_cnt = 0
+    for r in q_rows:
+        qid = clean(r.get("question_id"))
+        if not qid:
+            continue
+        skind = clean(r.get("source_kind")) or ("模拟题" if clean(r.get("paper_no")) else "习题集")
+        is_mock = skind == "模拟题"
+        redo = clean(r.get("redo_status")) or "未重做"
+        flags: list[str] = []
+        if not is_mock and redo == "重做仍错" and qid not in wrong_redo_qids:
+            status_only_cnt += 1
+            flags.append("待补重做证据")
+        if is_mock:
+            title = f"{clean(r.get('source_version'))} {clean(r.get('source'))} {clean(r.get('paper_no'))} {clean(r.get('qtype'))}第{clean(r.get('question_no'))}题"
+        else:
+            title = f"{clean(r.get('source'))} {clean(r.get('subject'))} {clean(r.get('source_chapter'))} {clean(r.get('qtype'))}第{clean(r.get('question_no'))}题"
+        body_lines = [
+            f"- **来源类型**：{skind}（{clean(r.get('source'))}）",
+            f"- **考点**：{clean(r.get('confirmed_concept')) or '-'}",
+            f"- **根因 / 表现**：{clean(r.get('root_cause')) or '-'} / {clean(r.get('performance')) or '-'}",
+            f"- **我的答案 / 正确答案**：{clean(r.get('my_answer')) or '-'} / {clean(r.get('correct_answer')) or '-'}",
+            f"- **教训**：{clean(r.get('lesson')) or '-'}",
+        ]
+        if clean(r.get("analysis")):
+            body_lines.append("\n**依据与辨析**\n\n" + clean(r.get("analysis")))
+        if clean(r.get("event_context")):
+            body_lines.append("\n**时政事件**\n\n" + clean(r.get("event_context")))
+        items.append(
+            {
+                "id": f"politics-{len(items)}",
+                "subject": "politics",
+                "title": title,
+                "pol_subject": clean(r.get("subject")),
+                "source_kind": skind,
+                "source": clean(r.get("source")),
+                "qtype": clean(r.get("qtype")),
+                "concept": clean(r.get("confirmed_concept")),
+                "root_cause": clean(r.get("root_cause")),
+                "performance": clean(r.get("performance")),
+                "status": redo,
+                "wrong_count": int(clean(r.get("wrong_count"))) if clean(r.get("wrong_count")).isdigit() else 0,
+                "attempt_count": int(clean(r.get("attempt_count"))) if clean(r.get("attempt_count")).isdigit() else 0,
+                "date": clean(r.get("last_seen") or r.get("first_seen"))[:10],
+                "needs_review": redo in {"未重做", "重做仍错"} or clean(r.get("performance")) in {"蒙对", "犹豫后对"},
+                "stem_md": clean(r.get("question_text")),
+                "body_md": "\n".join(body_lines),
+                "source_label": f"{prefix.split(':')[1]}/questions.csv",
+                "flags": flags,
+                "handoff": f"只复核政治题「{title}」（ID：{qid}），先辨析选项和依据，暂不入库。",
+            }
+        )
+
+    if status_only_cnt:
+        warnings.append(f"政治库有 {status_only_cnt} 道习题集题目仅改状态为「重做仍错」，缺少 redo 作答证据，未计入正式总结。")
+
+    return {
+        "subject": "politics",
+        "status": "ok" if items else "empty",
+        "items": items,
+        "events": events,
+        "warnings": warnings,
+        "meta": {"attempts_count": len(a_rows), "summary_md": summary_md, "status_only_redo": status_only_cnt},
+    }
+
+
+def _summarize_major_question(q: dict[str, Any], evs: list[dict[str, Any]], intervals: list[int]) -> dict[str, Any]:
+    by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for e in evs:
+        by_day[str(e.get("date", ""))[:10]].append(e)
+    history = []
+    for when, entries in sorted(by_day.items()):
+        worst = max(entries, key=lambda e: MAJOR_RATINGS.get(clean(e.get("rating")), 0))
+        history.append(
+            {
+                "date": when,
+                "rating": clean(worst.get("rating")),
+                "complete": any(bool(e.get("complete")) for e in entries),
+                "issue": "；".join(dict.fromkeys(clean(e.get("issue")) for e in entries if clean(e.get("issue")))),
+            }
+        )
+    cur_ver = q.get("version", 1)
+    current: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for e in evs:
+        if e.get("version", cur_ver) == cur_ver:
+            current[str(e.get("date", ""))[:10]].append(e)
+    level = -1
+    completed = 0
+    due = clean(q.get("changed_on"))[:10]
+    recent = ""
+    for when, entries in sorted(current.items()):
+        rating = max((clean(e.get("rating")) for e in entries), key=lambda x: MAJOR_RATINGS.get(x, 0))
+        full = any(bool(e.get("complete")) for e in entries)
+        if not full and rating == "熟练":
+            continue
+        recent = rating
+        if rating == "忘记":
+            level = -1
+        if full:
+            completed += 1
+            if rating == "熟练":
+                level = min(level + 1, len(intervals) - 1)
+        interval = intervals[max(level, 0)] if rating == "熟练" else 1
+        pd = _parse_date(when)
+        if pd is not None:
+            due = (pd + timedelta(days=interval)).isoformat()
+    state = clean(q.get("state")) or "未开始"
+    if state not in {"暂停", "待核对"}:
+        state = "待复习" if current else "未开始"
+    return {
+        "state": state,
+        "rating": recent,
+        "next_review": due,
+        "review_count": sum(1 for h in history if h["complete"]),
+        "problem_count": sum(1 for h in history if h["rating"] != "熟练"),
+        "version_reviews": completed,
+        "history": history[-6:],
+    }
+
+
+def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> dict[str, Any]:
+    if store_path is None or not store_path.is_file():
+        tracker.record_missing("major:recite-store.json")
+        return _empty_result("major", "unavailable")
+
+    warnings: list[str] = []
+    if store_path.with_suffix(".json.lock").exists():
+        warnings.append("专业课背诵台账存在 .lock 文件，可能有写入进行中；建议稍后重新构建。")
+    try:
+        store = json.loads(tracker.read_text(store_path, "major:recite-store.json"))
+    except (OSError, json.JSONDecodeError) as exc:
+        warnings.append(f"专业课台账解析失败：{exc}")
+        return _empty_result("major", "unavailable", warnings)
+
+    questions = store.get("questions") if isinstance(store.get("questions"), dict) else {}
+    raw_events = store.get("events") if isinstance(store.get("events"), list) else []
+    replaced = {e.get("supersedes") for e in raw_events if isinstance(e, dict) and e.get("supersedes")}
+    effective = [e for e in raw_events if isinstance(e, dict) and e.get("id") not in replaced]
+    intervals = store.get("intervals")
+    if not (isinstance(intervals, list) and intervals and all(type(x) is int and x > 0 for x in intervals)):
+        intervals = [1, 3, 7, 14, 30]
+
+    ev_by_q: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    events: list[dict[str, Any]] = []
+    for e in effective:
+        qid = clean(e.get("qid"))
+        if qid:
+            ev_by_q[qid].append(e)
+        pd = _parse_date(str(e.get("date", "")))
+        if pd and pd <= as_of:
+            events.append({"date": pd.isoformat(), "subject": "major", "kind": clean(e.get("rating")) or "event"})
+
+    if not questions:
+        return _empty_result("major", "empty", warnings)
+
+    items: list[dict[str, Any]] = []
+    qid_to_item_id: dict[str, str] = {}
+    for qid, q in sorted(questions.items()):
+        if not isinstance(q, dict):
+            continue
+        s = _summarize_major_question(q, ev_by_q.get(qid, []), intervals)
+        next_d = _parse_date(s["next_review"])
+        is_active = s["state"] not in {"暂停", "待核对"}
+        is_due = is_active and s["state"] == "待复习" and next_d is not None and next_d <= as_of
+        body_lines = [
+            f"- **章节 / 题型**：{clean(q.get('chapter')) or '-'} / {clean(q.get('kind')) or '-'}",
+            f"- **状态 / 当前版本**：{s['state']} / v{q.get('version', 1)}",
+            f"- **历史复习日 / 本版完成**：{s['review_count']} / {s['version_reviews']}",
+            f"- **历史问题日**：{s['problem_count']}",
+            f"- **下次复习**：{s['next_review'] if is_active else '-'}",
+        ]
+        if clean(q.get("answer")):
+            body_lines.append("\n**参考答案**\n\n" + clean(q.get("answer")))
+        if s["history"]:
+            body_lines.append("\n**近期自评**\n" + "\n".join(f"- {h['date']}：{h['rating']}" + ("（半题）" if not h["complete"] else "") + (f"｜{h['issue']}" if h["issue"] else "") for h in s["history"]))
+        uid = f"major-{len(items)}"
+        qid_to_item_id[qid] = uid
+        items.append(
+            {
+                "id": uid,
+                "qid": qid,
+                "subject": "major",
+                "title": clean(q.get("title")) or qid,
+                "chapter": clean(q.get("chapter")) or "未分章",
+                "kind": clean(q.get("kind")) or "其他",
+                "version": q.get("version", 1),
+                "status": s["state"],
+                "rating": s["rating"],
+                "next_review": s["next_review"] if is_active else "",
+                "review_count": s["review_count"],
+                "version_reviews": s["version_reviews"],
+                "problem_count": s["problem_count"],
+                "date": (s["history"][-1]["date"] if s["history"] else clean(q.get("changed_on"))[:10]),
+                "is_due": is_due,
+                "needs_review": is_due or (is_active and s["problem_count"] > 0),
+                "stem_md": clean(q.get("question")),
+                "body_md": "\n".join(body_lines),
+                "source_label": f"recite-store.json / {qid}",
+                "flags": ["待核对"] if s["state"] == "待核对" else (["暂停"] if s["state"] == "暂停" else []),
+                "handoff": f"抽查专业课「{clean(q.get('title')) or qid}」（ID：{qid}，基线 v{q.get('version', 1)}），闭卷提问先不剧透答案。",
+            }
+        )
+
+    # Read ONLY already saved plans matching as_of (never generates a new plan).
+    plans = store.get("plans") if isinstance(store.get("plans"), dict) else {}
+    today_plan = None
+    today_candidates = [
+        p for p in plans.values()
+        if isinstance(p, dict) and clean(p.get("date"))[:10] == as_of.isoformat()
+    ]
+    if today_candidates:
+        latest = sorted(today_candidates, key=lambda p: clean(p.get("plan_id")))[-1]
+        done_qids = {clean(e.get("qid")) for e in effective if clean(e.get("date"))[:10] >= as_of.isoformat()}
+        today_plan = {
+            "plan_id": clean(latest.get("plan_id")),
+            "date": clean(latest.get("date"))[:10],
+            "minutes": latest.get("minutes", 0),
+            "tasks": [
+                {
+                    "item_id": qid_to_item_id.get(clean(t.get("id")), ""),
+                    "qid": clean(t.get("id")),
+                    "title": clean(t.get("title")),
+                    "minutes": t.get("minutes", 0),
+                    "whole": bool(t.get("whole", True)),
+                    "done": clean(t.get("id")) in done_qids,
+                }
+                for t in (latest.get("tasks") or [])
+                if isinstance(t, dict)
+            ],
+        }
+
+    return {
+        "subject": "major",
+        "status": "ok",
+        "items": items,
+        "events": events,
+        "warnings": warnings,
+        "meta": {"today_plan": today_plan, "intervals": intervals},
+    }
+
+
+def _norm_block(text: str) -> str:
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _validate_weekly_page(manifest: dict[str, Any], page_text: str) -> list[str]:
+    errs: list[str] = []
+    norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
+    if ANSWER_DIVIDER not in norm_page:
+        return [f"缺少答案分隔标题：{ANSWER_DIVIDER}"]
+    q_part, _, _ = norm_page.partition(ANSWER_DIVIDER)
+    if _has_spoiler(q_part):
+        errs.append("题面区检测到答案或诊断标记")
+    expected_uids: list[str] = []
+    expected_prompts: list[str] = []
+    for bucket in manifest.get("sections", {}):
+        for it in manifest["sections"].get(bucket, []):
+            expected_uids.append(clean(it.get("uid")))
+            expected_prompts.append(_norm_block(str(it.get("prompt") or "")))
+    anchors = list(ITEM_ANCHOR_RE.finditer(q_part))
+    found_uids = [m.group(1).replace("--&gt;", "-->") for m in anchors]
+    if found_uids != expected_uids:
+        errs.append("题面锚点与清单不一致")
+    else:
+        for idx, (m, exp_p) in enumerate(zip(anchors, expected_prompts), 1):
+            tail = q_part[m.end():]
+            b = re.search(r"^(?:##\s|###\s|---\s*$)", tail, re.M)
+            body = _norm_block(tail[: b.start()] if b else tail)
+            if not body:
+                errs.append(f"第 {idx} 题正文为空")
+            elif body != exp_p:
+                errs.append(f"第 {idx} 题正文与清单不符")
+    return errs
+
+
+def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_days: int) -> dict[str, Any]:
+    if not output_dir.is_dir():
+        tracker.record_missing("weekly:dir")
+        return {"status": "unavailable", "sheets": [], "cooldown": [], "warnings": [], "events": []}
+
+    manifests = {p.name.removeprefix("manifest-").removesuffix(".json"): p for p in sorted(output_dir.glob("manifest-*.json"))}
+    pages = {p.name.removeprefix("weekly-review-").removesuffix(".md"): p for p in sorted(output_dir.glob("weekly-review-*.md"))}
+    suffixes = sorted(set(manifests) | set(pages))
+    if not suffixes:
+        return {"status": "empty", "sheets": [], "cooldown": [], "warnings": [], "events": []}
+
+    warnings: list[str] = []
+    sheets: list[dict[str, Any]] = []
+    events: list[dict[str, Any]] = []
+    cooldown_latest: dict[str, str] = {}
+    cutoff = as_of - timedelta(days=cooldown_days) if cooldown_days > 0 else None
+
+    for suf in reversed(suffixes):
+        mp = manifests.get(suf)
+        pp = pages.get(suf)
+        m_data = None
+        p_text = ""
+        if mp is not None:
+            try:
+                m_data = json.loads(tracker.read_text(mp, f"weekly:manifest-{suf}.json"))
+            except (OSError, json.JSONDecodeError) as exc:
+                warnings.append(f"周练清单解析失败：manifest-{suf}.json（{exc}）")
+        if pp is not None:
+            try:
+                p_text = tracker.read_text(pp, f"weekly:weekly-review-{suf}.md")
+            except (OSError, UnicodeDecodeError) as exc:
+                warnings.append(f"周练卷读取失败：weekly-review-{suf}.md（{exc}）")
+
+        gen_date = clean(m_data.get("generated_date"))[:10] if m_data else suf[:10]
+        pd = _parse_date(gen_date)
+        if pd and pd <= as_of and m_data is not None:
+            events.append({"date": pd.isoformat(), "subject": "weekly", "kind": "sheet"})
+            if cutoff is not None and pd >= cutoff:
+                for uid in m_data.get("selected_ids", []):
+                    us = clean(uid)
+                    if us and (us not in cooldown_latest or pd.isoformat() > cooldown_latest[us]):
+                        cooldown_latest[us] = pd.isoformat()
+
+        val_errs: list[str] = []
+        if m_data is not None and pp is not None:
+            val_errs = _validate_weekly_page(m_data, p_text)
+        elif m_data is not None and pp is None:
+            val_errs = ["卷页缺失（清单仍按规则计入冷却）"]
+        elif m_data is None and pp is not None:
+            val_errs = ["清单缺失（无法确认冷却状态）"]
+
+        practice_items: list[dict[str, Any]] = []
+        if m_data is not None and not val_errs:
+            labels = m_data.get("section_labels") or {}
+            for bkey, arr in (m_data.get("sections") or {}).items():
+                sec_label = clean(labels.get(bkey)) or bkey
+                for it in arr or []:
+                    practice_items.append(
+                        {
+                            "uid": clean(it.get("uid")),
+                            "section": sec_label,
+                            "title": clean(it.get("title")),
+                            "prompt": str(it.get("prompt") or ""),
+                            "answer_note": str(it.get("answer_note") or ""),
+                            "answer_version": it.get("answer_version"),
+                        }
+                    )
+
+        sheets.append(
+            {
+                "id": f"weekly-{suf}",
+                "suffix": suf,
+                "date": gen_date,
+                "total": int(m_data.get("total_selected", 0)) if m_data else 0,
+                "cooldown_days": m_data.get("cooldown_days", cooldown_days) if m_data else cooldown_days,
+                "skipped_in_cooldown": m_data.get("skipped_in_cooldown", 0) if m_data else 0,
+                "includes_other_exams": bool(m_data.get("includes_other_exams", False)) if m_data else False,
+                "status": "valid" if (m_data is not None and pp is not None and not val_errs) else "warning",
+                "issues": val_errs,
+                "has_manifest": mp is not None,
+                "has_page": pp is not None,
+                "practice_items": practice_items,
+            }
+        )
+
+    cooldown_rows: list[dict[str, Any]] = []
+    if cooldown_days > 0:
+        for uid, gdate in sorted(cooldown_latest.items(), key=lambda kv: (-_parse_date(kv[1]).toordinal(), kv[0])):
+            gd = _parse_date(gdate)
+            rel = (gd + timedelta(days=cooldown_days + 1)).isoformat() if gd else ""
+            cooldown_rows.append({"uid": uid, "generated_date": gdate, "release_date": rel, "cooldown_days": cooldown_days})
+
+    return {
+        "status": "ok",
+        "sheets": sheets,
+        "cooldown": cooldown_rows,
+        "warnings": warnings,
+        "events": events,
+    }
