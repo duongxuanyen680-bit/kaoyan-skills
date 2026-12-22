@@ -24,6 +24,7 @@
 - [和直接问聊天 AI 的区别](#和直接问聊天-ai-的区别)
 - [快速开始](#快速开始)
 - [纯对话用法（无终端）](#纯对话用法无终端)
+- [离线考研驾驶舱与本地学习库](#离线考研驾驶舱与本地学习库)
 - [15 个技能一览](#15-个技能一览)
 - [不同卷种怎么用](#不同卷种怎么用)
 - [对话示例](#对话示例)
@@ -54,10 +55,11 @@
 
 | 环节 | 直接问聊天 AI | 使用 kaoyan-skills |
 | --- | --- | --- |
-| 错题与排程 | 无法跨会话追踪二刷与复发 | 写入本地 CSV/JSON 台账，支持原子替换、幂等重试、答案改动后重排与可配置冷却期 |
+| 错题与排程 | 无法跨会话追踪二刷与复发 | 写入本地 CSV/JSON 台账，支持排他文件锁、旧清单冲突拦截、重放保护、答案改动后重排与可配置冷却期 |
 | 跨卷防覆盖 | 同一年英语一/二或跨年 408 容易相互覆盖 | 英语按 `exam` 隔离，数学估分按 `(年份, 卷种)` 共存，专业课用 8 元结构化锚点并拒绝静默覆盖 |
-| 周练防剧透 | 练习题面容易夹带解析或答案 | 只从独立纯题干白名单取题面，校验 `答案：B`、`#### 完整推导` 等泄露并核对题号与锚点序列 |
-| 配置与切换 | 每次新会话都要重新说明路径和考种 | 活动 `profile.json` 指针自动发现路径与时区；切卷时只刷新自动绑定预设，保留自定义路径 |
+| 周练防剧透 | 练习题面容易夹带解析或答案 | 只从独立纯题干白名单取题面，校验 `答案：B`、`#### 完整推导` 等泄露并核对题号、锚点与逐题正文 |
+| 配置与切换 | 每次新会话都要重新说明路径和考种 | 活动 `profile.json` 指针自动发现路径与时区；显式 `KAOYAN_PROFILE`/`--config` 无效即停，不静默串库 |
+| 本地可视化与检索 | 只能在聊天记录里翻找，或被迫依赖 Notion | `kaoyan-dashboard` 生成零 CDN 单文件离线网页，内置 KaTeX 0.19.0、多表筛选、详情抽屉与一键交接指令 |
 | 环境要求 | 常绑定某款笔记软件或付费接口 | 核心脚本只依赖 Python 3.10+ 标准库，离线可用 |
 
 ---
@@ -108,7 +110,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
 
 加上 `--set-default` 后，脚本会把该 `profile.json` 写入活动配置指针，后续新会话不用再逐科设置环境变量。
 
-对已有目录再次运行 `init_workspace.py` 时，它会保留你修改过的配额、路径和手动停用的科目，同时把新增加的非写作科目同步进 `weekly_review.enabled_modules`。显式切换 `--math-exam` 等参数时，只刷新仓库自动绑定的预设；自定义预设路径会保留并打印 `[WARN]` 提醒。
+对已有目录再次运行 `init_workspace.py` 时，它会保留你修改过的配额、路径和手动停用的科目，同时把新增加的非写作科目同步进 `weekly_review.enabled_modules`。显式切换 `--math-exam` 等参数时，只刷新仓库自动绑定的预设，并按 `数学二 ↔ 数学一/三` 切换默认数学配额（手动自定义配额保留）；`--target-year`、`--exam-date`（用于看板倒计时）和 `--timezone` 仅在显式传入时更新；附加 `--with-dashboard` 会补齐默认 `dashboard` 与禁用态 `integrations` 配置段。
 
 现成的配置模板放在 [profiles/](profiles/)。
 
@@ -118,7 +120,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
 
 1. 命令行参数（如 `--store-dir`、`--config`）
 2. 对应科目的环境变量
-3. 活动 `profile.json`（依次查找 `KAOYAN_PROFILE`、`./profile.json` 和指针文件 `~/.config/kaoyan-skills/active-profile.json`）
+3. 活动 `profile.json`（依次查找 `KAOYAN_PROFILE`、`./profile.json` 和指针文件 `~/.config/kaoyan-skills/active-profile.json`；显式指定 `KAOYAN_PROFILE` 或 `--config` 但文件缺失或无效时立即报错停止，绝不回退默认库）
 4. 技能目录自身的 `data/`
 
 常用环境变量如下：
@@ -139,7 +141,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
 python -B scripts/verify_repo.py --scope all
 ```
 
-脚本会检查目录清洁度、BOM-free UTF-8 编码、通用隐私路径、YAML frontmatter、Markdown 相对链接，并执行 6 套单元测试、冒烟检查与 **6 场景端到端回归测试**（覆盖 `数一+英一+408`、`数三+英二+经济学`、`无数学文科组合`、`仅安装写作与词汇`、跨卷索引与增开科目回归，以及 Issue #3/#4 并发防覆盖、跨库隔离、配额切换与评分校验回归）。
+脚本会检查目录清洁度、BOM-free UTF-8 编码、通用隐私路径、YAML frontmatter、Markdown 相对链接，并执行 7 套单元测试（含 `kaoyan-dashboard` 的 64 种科目启用子集只读与离线校验）、冒烟检查与 **6 场景端到端回归测试**（覆盖 `数一+英一+408`、`数三+英二+经济学`、`无数学文科组合`、`仅安装写作与词汇`、跨卷索引与增开科目回归，以及 Issue #3/#4 并发防覆盖、跨库隔离、配额切换与评分校验回归）。
 
 ---
 
@@ -153,17 +155,36 @@ python -B scripts/verify_repo.py --scope all
 
 ---
 
+## 离线考研驾驶舱与本地学习库
+
+不装 Notion 或任何笔记软件时，用 [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) 可以把各科本地 CSV/JSON/Markdown 只读汇总成单个离线 HTML（默认 `<工作区>/views/dashboard.html`，双击即开，零 CDN 请求）：
+
+```bash
+# 查看当前启用科目状态、数量、数据提醒与输入哈希
+python -B scripts/dashboard.py inspect --config ./my-kaoyan-data/profile.json
+
+# 生成或按内容摘要增量刷新（跨午夜或任一正文变更才重建）
+python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if-stale
+```
+
+- **五个视图**：**今日（`J`）**（已排计划 / 确实到期 / 建议复盘 + 复习雷达 + 动态启用科目卡片）、**学习库（`L`）**（类 Notion 表/卡切换、多条件筛选排序、关键词与「搜正文」、分页、详情抽屉、周复盘无剧透练习与冷却释放日）、**趋势（`Q`）**（20 周学习足迹热力图与近 14 天变化）、**薄弱点（`W`）**（带分母口径的构成条形图，点击直达对应明细）、**资料（`Z`）**（已登记相对资料、报告预览、技能指令与可选外部接入状态）。
+- **内置离线 KaTeX 0.19.0**：构建时将 20 个 `.woff2` 字体内联进页面，数学题干与推导离线直接排版，详情抽屉支持一键切换「渲染 / 源码」，单式出错自动回退原文；全局支持深浅色切换、`/` 或 `Ctrl+K` 搜索、`prefers-reduced-motion` 和移动端窄屏排版。
+- **只读与安全护栏**：未在 `enabled_subjects` 中启用的目录永不打开；不写学习库、不建锁文件、不触发冷却；输出路径若存在不含生成器标记的同名文件则拒绝覆盖。
+- **外部 App 保持可选**：`profile.json` 的 `integrations` 预留了 `notion` / `obsidian` / `anki` 槽位（默认全部关闭），本地文件始终作为唯一权威源。
+
+---
+
 ## 15 个技能一览
 
 ### 学科复盘（6 个）
 
 | 技能 | 适用范围 | 存储 / 预设 | 接入周练 | 核心能力 |
 | --- | --- | --- | :---: | --- |
-| [kaoyan-math-review](skills/kaoyan-math-review/SKILL.md) | 数学一 / 二 / 三 | CSV + JSON + `正文/错题`、`题干`、`报告` | 是（按模块分桶，含概率） | 独立验算、错因确认、跨日二刷；`--manifest` 原子落盘，估分按 `(年份, 卷种)` 共存 |
-| [kaoyan-reading](skills/kaoyan-reading/SKILL.md) | 英语一 / 二阅读、完形、新题型、翻译 | `attempts.csv` + `errors.csv` | 是（按 `exam` 隔离冷却） | 唯一键包含 `exam`（`en1`/`en2`/`待确认`），覆盖 6 种新题型与旧表自动备份迁移 |
-| [kaoyan-vocab](skills/kaoyan-vocab/SKILL.md) | 英语难词辨认 | `vocab.csv` + `review_log.csv` | 是 | 首轮加回炉状态机、双表原子写入与崩溃恢复，默认批大小读 `profile.json` |
-| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `records.csv` + 可选英一 6 套模板 | 仅状态展示 | 区分 `--exam en1/en2` 字数范围，查残留标签与句式重复，缺预设自动降级通用批改 |
-| [kaoyan-politics](skills/kaoyan-politics/SKILL.md) | 政治第 1–33 题单选/多选 | `questions.csv` + `attempts.csv` + `summary.md` | 是 | 支持任意习题集与模拟卷照片冻结归档，导出错题教训汇总 |
+| [kaoyan-math-review](skills/kaoyan-math-review/SKILL.md) | 数学一 / 二 / 三 | CSV + JSON + `正文/错题`、`题干`、`报告` | 是（按模块分桶，含概率） | 独立验算、跨日二刷；`.store.lock` 并发冲突拦截、哈希防撞命名、`--export-live` 与 `(年份, 卷种)` 双卷估分 |
+| [kaoyan-reading](skills/kaoyan-reading/SKILL.md) | 英语一 / 二阅读、完形、新题型、翻译 | `attempts.csv` + `errors.csv` | 是（按 `exam` 隔离冷却） | 唯一键含 `exam`，同键重放保留既有重做状态，强制五字段关联校验与旧表自动备份迁移 |
+| [kaoyan-vocab](skills/kaoyan-vocab/SKILL.md) | 英语难词辨认 | `vocab.csv` + `review_log.csv` | 是 | 首轮加回炉状态机、`--count 0` 全量到期选词、`--dry-run` 零落盘、双表原子写入与崩溃恢复 |
+| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `records.csv` + 可选英一 6 套模板 | 仅状态展示 | 区分 `--exam en1/en2` 字数范围，落盘前校验分数（支持 `X/Y` 规范化），统计跳过异常行并打印行号警告 |
+| [kaoyan-politics](skills/kaoyan-politics/SKILL.md) | 政治第 1–33 题单选/多选 | `questions.csv` + `attempts.csv` + `summary.md` | 是 | 支持任意自定义习题集书名与模拟卷归档，导出教训汇总并提示待补证据的重做记录 |
 | [kaoyan-politics-essay](skills/kaoyan-politics-essay/SKILL.md) | 政治第 34–38 题分析题 | 可选 34 套模板手册 | 否 | 检索模板原文，拆解设问四要素、材料脱抄与四层示范答案，支持草稿六项诊断 |
 
 ### 命题研究（5 个）
@@ -182,8 +203,8 @@ python -B scripts/verify_repo.py --scope all
 | --- | --- | --- | :---: | --- |
 | [study-image-capture](skills/study-image-capture/SKILL.md) | 全科拍照与扫描 PDF | 干净 Markdown + LaTeX | 否 | 去手写、拼页去重并回读核对，供 Obsidian、VS Code 或 Typora 直接打开 |
 | [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) | 全启用科目与周复盘 | 单文件离线 `views/dashboard.html` | 只读承接 | 考研驾驶舱（今日/趋势/薄弱点/资料）+ 本地类 Notion 多表检索与抽屉预览，内置离线 KaTeX 0.19.0，零 CDN 零外部 App 依赖 |
-| [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 任意已启用科目组合 | `weekly-review-*.md` + `manifest-*.json` | 调度器 | 独立纯题干白名单防剧透、锚点与 ID 集合强校验、排他 `-HHMMSS-NN` 命名防覆盖、卷种隔离冷却 |
-| [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课背诵与自评 | `recite-store.json` | 是 | 间隔重复排程、8 元结构化锚点防跨年覆盖、缺失目录安全执行只读 `inspect`/`diff`/`export-md` |
+| [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 任意已启用科目组合 | `weekly-review-*.md` + `manifest-*.json` | 调度器 | 独立纯题干白名单防剧透、逐题正文与锚点校验、排他 `-HHMMSS-NN` 命名、独立 `filter_current_exam` 与卷种隔离冷却 |
+| [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课背诵与自评 | `recite-store.json` | 是 | 间隔重复排程、8 元结构化锚点、`expected_version` 跨版本保护、`extra: true` 计划外加练与缺失目录安全只读查询 |
 
 ---
 
@@ -206,6 +227,8 @@ python -B scripts/verify_repo.py --scope all
    「按 34–38 题分析题流程拆解这两张图，调用手册原文并给出四层示范答案与易错边界。」
 4. **生成防剧透周练卷（`kaoyan-weekly-review`）**
    「按我的默认配置生成本周周练卷，高数 4、线代 3、概率 3、单词 20、阅读 1、政治 10、408 两题，并校验题面区没有泄露解析或答案。」
+5. **刷新本地学习库看板（`kaoyan-dashboard`）**
+   「刷新我的本地学习库，生成离线考研驾驶舱网页，方便我在浏览器里筛选数学和阅读的待重做记录。」
 
 ---
 
@@ -230,10 +253,11 @@ kaoyan-skills/
 │   ├── politics/essay-2027/
 │   └── major/sjtu-827-mse-2015-2025/
 ├── scripts/
-│   ├── init_workspace.py              # 初始化/安全合并 profile.json 与 --set-default
+│   ├── dashboard.py                   # kaoyan-dashboard 根目录转发入口
+│   ├── init_workspace.py              # 初始化/安全合并 profile.json（含 --with-dashboard、--set-default）
 │   ├── verify_repo.py                 # 动态发现 + 隐私/格式/链接门禁 + 全量测试
-│   └── test_e2e_scenarios.py          # 5 场景空目录端到端回归测试
-├── skills/                            # 14 个独立通用技能
+│   └── test_e2e_scenarios.py          # 6 场景空目录端到端回归测试
+├── skills/                            # 15 个独立通用技能
 ├── CONTRIBUTING.md
 ├── CHANGELOG.md
 ├── LICENSE
@@ -247,6 +271,7 @@ kaoyan-skills/
 | 功能 | 依赖 | 说明 |
 | --- | --- | --- |
 | 全部复盘、排程、统计、周练与校验脚本 | Python 3.10+ 标准库 | 零第三方 pip 包，离线可用 |
+| `kaoyan-dashboard` 离线学习库网页 | Python 3.10+ 标准库 + 随技能内置 KaTeX 0.19.0 | 生成单文件离线 HTML（字体 base64 内联），零 CDN、零 Node 依赖 |
 | `md_to_pdf.py --html-only --offline` | Python 标准库 | 零 CDN 外部请求，公式保留 LaTeX 原文 |
 | `md_to_pdf.py --html-only`（默认） | 联网访问 jsDelivr CDN | 在浏览器打开时渲染 KaTeX 公式与 marked 排版 |
 | `md_to_pdf.py`（PDF 导出） | 本地 Edge / Chrome / Chromium | 支持 `CHROME_PATH` 或 `--browser` 指定 |
@@ -268,6 +293,9 @@ kaoyan-skills/
 **Windows 上缺少 `tzdata` 会报错吗？**
 不会。时区优先读取 `profile.json` 的 `timezone`；`Asia/Shanghai` 缺少 `tzdata` 时自动回退到 `UTC+8`。
 
+**不装 Notion 怎么直观浏览和筛选自己的学习数据库？**
+初始化时加 `--with-dashboard`，再运行 `python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if-stale`，用浏览器直接打开生成的 `<工作区>/views/dashboard.html` 即可完成多表筛选、公式预览和任务交接；后续如需 Notion / Obsidian / Anki，可通过 `profile.json` 的可选 `integrations` 槽位扩展。
+
 ---
 
 ## 贡献与许可
@@ -276,4 +304,5 @@ kaoyan-skills/
 - 近期修复与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 本仓库采用 [MIT License](LICENSE)。
 - [skills/kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) 改编自数字生命卡兹克（Khazix）的 [hv-analysis](https://github.com/KKKKhazix/khazix-skills/tree/main/hv-analysis)，原始 MIT 许可保留在 [skills/kaoyan-hv-analysis/LICENSE](skills/kaoyan-hv-analysis/LICENSE)。
+- `kaoyan-dashboard` 内置离线 **KaTeX 0.19.0**（JS/CSS 及 20 个 WOFF2 字体），原始 MIT 许可保留在 [skills/kaoyan-dashboard/assets/katex/LICENSE](skills/kaoyan-dashboard/assets/katex/LICENSE)。
 - 预设包中的索引、机制总结和模板基于公开大纲与原创归纳编写，不含完整原卷 PDF 或商业解析。正式考试大纲、真题题面、政策表述与评分细则以官方发布为准。
