@@ -63,17 +63,41 @@ LEGACY_MATH_QUOTA_KEYS = {
 }
 
 ANSWER_DIVIDER = "## 参考答案与历史诊断（作答后再核对）"
-SPOILER_MARKERS = re.compile(
+SPOILER_NAMED_FIELD_RE = re.compile(
     r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因|参考解析|标准解析)\s*[：:]"
-    r"|^\s*#{1,6}\s*.*?(?:完整推导|深讲|作答记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|解析|解答|核心诊断|错因|教训|卡点|复盘记录|掌握|指纹|总结)"
-    r"|^\s*\*\*\s*(?:完整推导|深讲|作答记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|解析|解答|核心诊断|答案)\s*\*\*"
-    r"|^\s*解\s*[：:]",
+)
+SPOILER_LINE_FIELD_RE = re.compile(
+    r"^\s*(?:[-*>]\s*)?(?:\*\*\s*)?(?:答案|解析|解答|解|思路|题眼|诊断|错因|教训)\s*(?:\*\*\s*)?[：:]",
+    re.M,
+)
+SPOILER_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s+(?:[\*【\[]\s*)?(?:参考答案|标准答案|正确答案|答案|参考解析|标准解析|解析|解答|题解|完整推导|深讲|作答记录|复盘记录|题眼|解题思路|核心诊断|错因分析|错因|教训|卡点|错因机制指纹)(?:\s*[\*】\]])?(?:\s*(?:$|[｜|:：\-—（(【\[与及]))",
+    re.M,
+)
+SPOILER_BOLD_RE = re.compile(
+    r"^\s*\*\*\s*(?:完整推导|深讲|作答记录|复盘记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|核心诊断|解析|解答|答案)\s*(?:[：:].*)?\*\*\s*$",
     re.M,
 )
 STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
-STOP_LINE_RE = re.compile(
-    r"^\s*(?:#{1,6}\s|\*\*\s*(?:深讲|完整推导|解析|答案|解答|核心诊断|题眼|解题思路|作答记录|参考解析)\s*\*\*|解\s*[：:])"
-)
+ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
+ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
+
+
+def find_spoilers(text: str) -> list[str]:
+    hits: list[str] = []
+    for rx in (SPOILER_NAMED_FIELD_RE, SPOILER_LINE_FIELD_RE, SPOILER_HEADING_RE, SPOILER_BOLD_RE):
+        for m in rx.finditer(text):
+            val = m.group(0).strip()
+            if val:
+                hits.append(val)
+    return hits
+
+
+def has_spoiler(text: str) -> bool:
+    return any(
+        rx.search(text)
+        for rx in (SPOILER_NAMED_FIELD_RE, SPOILER_LINE_FIELD_RE, SPOILER_HEADING_RE, SPOILER_BOLD_RE)
+    )
 
 MASTERY_RANK = {
     "D｜结构缺失": 0,
@@ -174,11 +198,11 @@ def extract_strict_stem_block(md_text: str) -> str:
             if STRICT_STEM_HEADING_RE.match(stripped):
                 in_stem = True
             continue
-        if STOP_LINE_RE.match(line) or SPOILER_MARKERS.search(line):
+        if re.match(r"^\s*#{1,6}\s", line) or has_spoiler(line):
             break
         lines.append(line)
     candidate = "\n".join(lines).strip()
-    if candidate and SPOILER_MARKERS.search(candidate):
+    if candidate and has_spoiler(candidate):
         return ""
     return candidate
 
@@ -189,10 +213,10 @@ def extract_math_stem(store_dir: Path, ident: str, row: dict[str, Any]) -> str:
     stem_file = store_dir / "正文" / "题干" / bname
     if stem_file.is_file():
         txt = stem_file.read_text(encoding="utf-8-sig").strip()
-        if txt and not SPOILER_MARKERS.search(txt):
+        if txt and not has_spoiler(txt):
             return txt
     row_stem = clean(row.get("题干"))
-    if row_stem and not SPOILER_MARKERS.search(row_stem):
+    if row_stem and not has_spoiler(row_stem):
         return row_stem
     body_path = store_dir / "正文" / "错题" / bname
     if body_path.is_file():
@@ -241,10 +265,12 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     paths_cfg = cfg.get("paths") or {}
     weekly_cfg = cfg.get("weekly_review") or {}
 
-    enabled_raw = weekly_cfg.get("enabled_modules")
-    if not (isinstance(enabled_raw, list) and enabled_raw):
+    if "enabled_modules" in weekly_cfg and isinstance(weekly_cfg["enabled_modules"], list):
+        enabled_raw = weekly_cfg["enabled_modules"]
+        enabled = set(enabled_raw)
+    else:
         enabled_raw = cfg.get("enabled_subjects")
-    enabled = set(enabled_raw) if isinstance(enabled_raw, list) and enabled_raw else set(DEFAULT_ENABLED)
+        enabled = set(enabled_raw) if isinstance(enabled_raw, list) and enabled_raw else set(DEFAULT_ENABLED)
     # writing is tracked as informational in inspect-local unless explicitly pulled
     enabled_for_quiz = enabled - {"writing"}
 
@@ -584,7 +610,9 @@ def render_page(plan: dict[str, Any]) -> str:
         lines.append(f"## {section_idx}. {heading}（{len(items)} 项）")
         lines.append("")
         for idx, item in enumerate(items, 1):
+            safe_uid = clean(item.get("uid")).replace("-->", "--&gt;")
             lines.append(f"### {idx}. {item['title']}")
+            lines.append(f"<!-- kaoyan-item: {safe_uid} -->")
             lines.append("")
             lines.append(item["prompt"])
             lines.append("")
@@ -614,18 +642,100 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
         errs.append(f"缺少答案分隔标题：{ANSWER_DIVIDER}")
         return errs
     question_part, _, _ = page_text.partition(ANSWER_DIVIDER)
-    for m in SPOILER_MARKERS.finditer(question_part):
-        errs.append(f"题面区泄露答案/诊断字段：{m.group(0).strip()}")
-    expected_total = sum(len(v) for v in manifest.get("sections", {}).values())
-    if expected_total != manifest.get("total_selected"):
-        errs.append("manifest selected 总数与各模块之和不一致")
-    if len(manifest.get("selected_ids", [])) != len(set(manifest.get("selected_ids", []))):
-        errs.append("manifest selected_ids 存在重复")
+    for hit in find_spoilers(question_part):
+        errs.append(f"题面区泄露答案/诊断字段：{hit}")
+
+    section_uids: list[str] = []
+    expected_headings: list[tuple[str, str]] = []
     for bucket, _ in _ordered_buckets(manifest):
-        for item in manifest.get("sections", {}).get(bucket, []):
-            if item["title"] not in question_part:
-                errs.append(f"题面区缺失条目：{item['title']}")
+        items = manifest.get("sections", {}).get(bucket, [])
+        for idx, item in enumerate(items, 1):
+            uid = clean(item.get("uid"))
+            if not uid:
+                errs.append(f"清单条目缺少 uid：{bucket} #{idx} {item.get('title', '')}")
+            else:
+                section_uids.append(uid)
+            expected_headings.append((str(idx), clean(item.get("title"))))
+
+    if len(section_uids) != len(set(section_uids)):
+        errs.append("manifest sections 中存在重复 uid")
+
+    total_items = sum(len(manifest.get("sections", {}).get(b, [])) for b, _ in _ordered_buckets(manifest))
+    if total_items != manifest.get("total_selected"):
+        errs.append("manifest selected 总数与各模块之和不一致")
+
+    raw_selected = manifest.get("selected_ids")
+    if not isinstance(raw_selected, list):
+        errs.append("manifest selected_ids 必须是列表")
+    else:
+        selected_ids = [str(x) for x in raw_selected]
+        if len(selected_ids) != len(set(selected_ids)):
+            errs.append("manifest selected_ids 存在重复")
+        missing_in_selected = sorted(set(section_uids) - set(selected_ids))
+        extra_in_selected = sorted(set(selected_ids) - set(section_uids))
+        if missing_in_selected:
+            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing_in_selected)}")
+        if extra_in_selected:
+            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra_in_selected)}")
+
+    found_uids = [m.group(1).replace("--&gt;", "-->") for m in ITEM_ANCHOR_RE.finditer(question_part)]
+    if found_uids or manifest.get("schema") == "kaoyan-weekly-review-v3":
+        if found_uids != section_uids:
+            missing_on_page = sorted(set(section_uids) - set(found_uids))
+            extra_on_page = sorted(set(found_uids) - set(section_uids))
+            if missing_on_page:
+                errs.append(f"题面区缺失锚点条目：{', '.join(missing_on_page)}")
+            if extra_on_page:
+                errs.append(f"题面区存在多余锚点条目：{', '.join(extra_on_page)}")
+            if len(found_uids) != len(set(found_uids)):
+                errs.append("题面区存在重复锚点条目")
+            if not missing_on_page and not extra_on_page and len(found_uids) == len(set(found_uids)):
+                errs.append("题面区锚点顺序与 manifest 不一致")
+
+    found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
+    if found_headings != expected_headings:
+        errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+
     return errs
+
+
+def write_build_pair(
+    out_dir: Path,
+    day_str: str,
+    page_text: str,
+    plan: dict[str, Any],
+    tz_name: str = "Asia/Shanghai",
+    stamp_override: str | None = None,
+) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = stamp_override if stamp_override is not None else now_hhmmss(tz_name)
+    suffixes = ["", f"-{stamp}"] + [f"-{stamp}-{n:02d}" for n in range(1, 10000)]
+    for suffix in suffixes:
+        page_path = out_dir / f"weekly-review-{day_str}{suffix}.md"
+        manifest_path = out_dir / f"manifest-{day_str}{suffix}.json"
+        created: list[Path] = []
+        try:
+            try:
+                page_fh = page_path.open("x", encoding="utf-8", newline="")
+                created.append(page_path)
+            except FileExistsError:
+                continue
+            try:
+                manifest_fh = manifest_path.open("x", encoding="utf-8", newline="")
+                created.append(manifest_path)
+            except FileExistsError:
+                page_fh.close()
+                page_path.unlink(missing_ok=True)
+                continue
+            with page_fh, manifest_fh:
+                page_fh.write(page_text)
+                manifest_fh.write(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+            return page_path, manifest_path
+        except BaseException:
+            for p in created:
+                p.unlink(missing_ok=True)
+            raise
+    raise RuntimeError(f"无法为 {day_str} 分配唯一周练文件名")
 
 
 def write_json(path: Path, data: Any) -> None:
@@ -782,7 +892,95 @@ def run_self_test() -> int:
         assert len(plan3["sections"]["vocab"]) == 1
         assert plan3["status_by_module"]["reading"]["status"] == "unavailable"
 
-    print("PASS: kaoyan-weekly-review self-test (allowlist stem/P0-4 spoiler guard, Math I/III prob bucket, en1/en2 coexistence, 14-day cooldown)")
+        # Item 02 regression: catch "答案：B" / "答案: B", allow "求函数的解析式" / "空间解析几何" / "解答题"
+        def _single_plan(uid: str, title: str, prompt: str, answer_note: str = "参考答案：B") -> dict[str, Any]:
+            return {
+                "schema": "kaoyan-weekly-review-v3",
+                "generated_date": "2026-10-06",
+                "cooldown_days": 14,
+                "skipped_in_cooldown": 0,
+                "section_labels": {"math:高等数学": "高等数学"},
+                "sections": {"math:高等数学": [{"uid": uid, "subject": "math:高等数学", "title": title, "prompt": prompt, "answer_note": answer_note}]},
+                "selected_ids": [uid],
+                "total_selected": 1,
+            }
+
+        assert validate_pair(_single_plan("m:1", "求函数的解析式", "已知 $f(x+1)=x^2$，求 $f(x)$。"), render_page(_single_plan("m:1", "求函数的解析式", "已知 $f(x+1)=x^2$，求 $f(x)$。"))) == []
+        for ok_title in ("空间解析几何", "2024数二解答题第17题"):
+            ok_p = _single_plan("m:ok", ok_title, "计算该题。")
+            assert validate_pair(ok_p, render_page(ok_p)) == [], ok_title
+        for leaked_line in ("答案：B", "答案: B", "- 答案：B", "**答案**：B", "参考答案：B", "解：x=1"):
+            lp = _single_plan("m:leak", "测试题", f"请选择。\n{leaked_line}")
+            assert validate_pair(lp, render_page(lp)), f"missed spoiler: {leaked_line}"
+        # Independent stem file and CSV stem with "答案：B" must fall back cleanly
+        sp_dir = root / "math-spoiler-stem"
+        (sp_dir / "正文" / "题干").mkdir(parents=True)
+        (sp_dir / "正文" / "题干" / "s1.md").write_text("请选择正确项。\n答案：B", encoding="utf-8")
+        assert "答案：B" not in extract_math_stem(sp_dir, "s1", {"题目": "题1", "题干": "另一题\n答案：C"})
+        assert "答案：C" not in extract_math_stem(sp_dir, "s2", {"题目": "题2", "题干": "另一题\n答案：C"})
+        # build --plan with leaked "答案：B" must reject with rc=1
+        import subprocess
+        bad_plan_file = root / "bad-plan.json"
+        write_json(bad_plan_file, _single_plan("m:planleak", "测试题", "请选择。\n答案：B"))
+        bp = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "build", "--plan", str(bad_plan_file), "--output-dir", str(root / "bad-out")], capture_output=True, text=True, encoding="utf-8")
+        assert bp.returncode == 1 and not (root / "bad-out").exists(), bp.stdout + bp.stderr
+
+        # Item 04 regression: missing/mismatched/duplicate selected_ids & dropped duplicate-title block
+        base_p = _single_plan("m:A", "极限计算", "求极限。")
+        base_page = render_page(base_p)
+        p_empty = {**base_p, "selected_ids": []}
+        assert validate_pair(p_empty, base_page), "empty selected_ids passed"
+        p_wrong = {**base_p, "selected_ids": ["m:B"]}
+        assert validate_pair(p_wrong, base_page), "mismatched selected_ids passed"
+        p_dup = {**base_p, "selected_ids": ["m:A", "m:A"]}
+        assert validate_pair(p_dup, base_page), "duplicate selected_ids passed"
+        dup_title_p = {
+            "schema": "kaoyan-weekly-review-v3",
+            "generated_date": "2026-10-06",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"math:高等数学": "高等数学"},
+            "sections": {"math:高等数学": [
+                {"uid": "m:A", "subject": "math:高等数学", "title": "同名题", "prompt": "题干A", "answer_note": "答A"},
+                {"uid": "m:B", "subject": "math:高等数学", "title": "同名题", "prompt": "题干B", "answer_note": "答B"},
+            ]},
+            "selected_ids": ["m:A", "m:B"],
+            "total_selected": 2,
+        }
+        dup_title_page = render_page(dup_title_p)
+        assert validate_pair(dup_title_p, dup_title_page) == []
+        dropped_page = dup_title_page.replace("### 2. 同名题\n<!-- kaoyan-item: m:B -->\n\n题干B\n\n", "", 1)
+        assert validate_pair(dup_title_p, dropped_page), "dropped duplicate-title item passed"
+
+        # Item 05 regression: same-second exclusive naming, cooldown retention, pre-existing protection, error cleanup
+        seq_dir = root / "seq-out"
+        pa, pb, pc = _single_plan("m:seqA", "题A", "内容A"), _single_plan("m:seqB", "题B", "内容B"), _single_plan("m:seqC", "题C", "内容C")
+        pairs = [write_build_pair(seq_dir, "2026-10-06", render_page(p), p, stamp_override="090000") for p in (pa, pb, pc)]
+        assert len({p[0].name for p in pairs}) == 3 and len({p[1].name for p in pairs}) == 3
+        for p_obj, (md_p, js_p) in zip((pa, pb, pc), pairs):
+            assert validate_pair(p_obj, md_p.read_text(encoding="utf-8")) == []
+            assert json.loads(js_p.read_text(encoding="utf-8"))["selected_ids"] == p_obj["selected_ids"]
+        assert load_cooldown_ids(seq_dir, date(2026, 10, 7), 14) == {"m:seqA", "m:seqB", "m:seqC"}
+        # Pre-existing file stays untouched and write failure cleans up only newly created files
+        keep_before = pairs[0][0].read_text(encoding="utf-8")
+        from unittest.mock import patch
+        before_files = set(seq_dir.iterdir())
+        try:
+            with patch("json.dumps", side_effect=RuntimeError("simulated manifest write failure")):
+                write_build_pair(seq_dir, "2026-10-06", render_page(pa), pa, stamp_override="090000")
+            raise AssertionError("expected simulated failure")
+        except RuntimeError:
+            pass
+        assert pairs[0][0].read_text(encoding="utf-8") == keep_before
+        assert set(seq_dir.iterdir()) == before_files
+
+        # Item 03 check: explicit empty enabled_modules=[] must NOT fall back to enabled_subjects
+        empty_mod_cfg = root / "empty-mod-profile.json"
+        write_json(empty_mod_cfg, {"enabled_subjects": ["math", "vocab"], "weekly_review": {"enabled_modules": []}})
+        em_resolved = resolve_config(argparse.Namespace(config=str(empty_mod_cfg), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "em-out"), quotas=None, cooldown_days=14))
+        assert em_resolved["enabled"] == set()
+
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor checks, exclusive filenames, cooldown)")
     return 0
 
 
@@ -874,16 +1072,8 @@ def main() -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
         out_dir = cfg["output_dir"]
-        out_dir.mkdir(parents=True, exist_ok=True)
         day_str = plan["generated_date"]
-        page_path = out_dir / f"weekly-review-{day_str}.md"
-        manifest_path = out_dir / f"manifest-{day_str}.json"
-        if page_path.exists() or manifest_path.exists():
-            stamp = now_hhmmss(cfg["timezone"])
-            page_path = out_dir / f"weekly-review-{day_str}-{stamp}.md"
-            manifest_path = out_dir / f"manifest-{day_str}-{stamp}.json"
-        page_path.write_text(page_text, encoding="utf-8", newline="")
-        write_json(manifest_path, plan)
+        page_path, manifest_path = write_build_pair(out_dir, day_str, page_text, plan, cfg["timezone"])
         print(f"BUILT: total={plan['total_selected']} page={page_path} manifest={manifest_path}")
         return 0
     return 1

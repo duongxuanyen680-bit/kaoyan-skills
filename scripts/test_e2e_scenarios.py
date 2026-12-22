@@ -197,6 +197,7 @@ def scenario_2_math3_en2_econ(base: Path) -> None:
     prof_after = json.loads(prof_path.read_text(encoding="utf-8"))
     assert prof_after["weekly_review"]["quotas"]["politics"] == 7, "re-init overwrote custom quota!"
     assert "vocab" in prof_after["enabled_subjects"]
+    assert "vocab" in prof_after["weekly_review"]["enabled_modules"], "newly added vocab missing from enabled_modules!"
 
     # Dual-exam same-year Math scores
     ls = SKILLS_DIR / "kaoyan-math-review/scripts/local_store.py"
@@ -287,6 +288,113 @@ def scenario_4_standalone_writing_vocab(base: Path) -> None:
     assert (iso / "kaoyan-vocab/data/vocab.csv").is_file()
 
 
+def scenario_5_audit_regressions(base: Path) -> None:
+    """Items 01 & 03: math index exam isolation, exam switching, and incremental subject enablement."""
+    sum_py = SKILLS_DIR / "math-examiner/scripts/summarize_csv.py"
+    weekly_py = SKILLS_DIR / "kaoyan-weekly-review/scripts/weekly_review.py"
+    vocab_py = SKILLS_DIR / "kaoyan-vocab/scripts/review.py"
+
+    def run_raw(script: Path, args: list[str], env: dict[str, str], cwd: Path | None = None) -> subprocess.CompletedProcess:
+        merged = os.environ.copy()
+        merged["PYTHONUTF8"] = "1"
+        for k in ("KAOYAN_PROFILE", "KAOYAN_MATH_INDEX_CSV", "KAOYAN_MATH_DATA_DIR", "KAOYAN_VOCAB_DATA_DIR"):
+            merged.pop(k, None)
+        merged.update(env)
+        return subprocess.run(
+            [sys.executable, "-B", str(script), *args],
+            cwd=str(cwd) if cwd else None,
+            env=merged,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=90,
+        )
+
+    # Item 01: fresh Math I & Math III profiles must NOT fall back to Math II preset
+    for exam in ("数学一", "数学三"):
+        d = base / f"s5-idx-{exam}"
+        d.mkdir()
+        (d / "profile.json").write_text(
+            json.dumps({"exam_profile": {"math": exam}, "presets": {"math_index": None}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        r = run_raw(sum_py, ["--relaxed"], {"KAOYAN_PROFILE_POINTER": str(base / "s5-no-ptr.json")}, cwd=d)
+        assert r.returncode == 2 and "禁止回退到数学二预设" in r.stderr and "chapter_points" not in r.stdout, r.stdout + r.stderr
+
+    # Item 01: Math II default succeeds and includes source_csv / source_origin
+    d2 = base / "s5-idx-m2"
+    d2.mkdir()
+    (d2 / "profile.json").write_text(
+        json.dumps({"exam_profile": {"math": "数学二"}, "presets": {"math_index": None}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    r2 = run_raw(sum_py, ["--relaxed"], {"KAOYAN_PROFILE_POINTER": str(base / "s5-no-ptr.json")}, cwd=d2)
+    assert r2.returncode == 0, r2.stderr
+    j2 = json.loads(r2.stdout)
+    assert j2["source_origin"] == "repo-math2-preset" and "math2-2009-2025" in j2["source_csv"]
+
+    # Item 01: switching Math II -> Math III clears auto-bound preset; custom preset is preserved with [WARN]
+    sw_ws = base / "s5-switch-auto"
+    sw_ptr = base / "s5-switch-ptr.json"
+    env_sw = {"KAOYAN_PROFILE_POINTER": str(sw_ptr)}
+    run_py(INIT_SCRIPT, ["--dir", str(sw_ws), "--subjects", "math", "--math-exam", "数学二", "--set-default"], env_sw)
+    assert json.loads((sw_ws / "profile.json").read_text(encoding="utf-8"))["presets"]["math_index"] is not None
+    run_py(INIT_SCRIPT, ["--dir", str(sw_ws), "--subjects", "math", "--math-exam", "数学三"], env_sw)
+    sw_prof = json.loads((sw_ws / "profile.json").read_text(encoding="utf-8"))
+    assert sw_prof["presets"]["math_index"] is None
+    assert "概率论与数理统计" in sw_prof["weekly_review"]["quotas"]["math_modules"]
+    r_sw = run_raw(sum_py, ["--relaxed"], env_sw)
+    assert r_sw.returncode == 2 and "禁止回退到数学二预设" in r_sw.stderr
+
+    # Explicit custom CSV overrides profile and labels source_origin=cli
+    custom_csv = base / "custom-math3.csv"
+    custom_csv.write_text("年份,题号,分值,主章节,知识点,考查角度\n2025,1,5,概率论与数理统计,数字特征 > 方差,直接计算\n", encoding="utf-8")
+    r_cli = run_raw(sum_py, [str(custom_csv), "--relaxed"], env_sw)
+    assert r_cli.returncode == 0, r_cli.stderr
+    j_cli = json.loads(r_cli.stdout)
+    assert j_cli["source_origin"] == "cli" and j_cli["source_csv"] == str(custom_csv)
+
+    # Custom presets.math_index preserved with [WARN] on exam switch
+    sw_custom = base / "s5-switch-custom"
+    env_c = {"KAOYAN_PROFILE_POINTER": str(base / "s5-custom-ptr.json")}
+    run_py(INIT_SCRIPT, ["--dir", str(sw_custom), "--subjects", "math", "--math-exam", "数学二", "--set-default"], env_c)
+    cp_path = sw_custom / "profile.json"
+    cp = json.loads(cp_path.read_text(encoding="utf-8"))
+    cp["presets"]["math_index"] = str(custom_csv)
+    cp_path.write_text(json.dumps(cp, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    warn_proc = run_py(INIT_SCRIPT, ["--dir", str(sw_custom), "--subjects", "math", "--math-exam", "数学三"], env_c)
+    assert "[WARN]" in warn_proc.stdout
+    assert json.loads(cp_path.read_text(encoding="utf-8"))["presets"]["math_index"] == str(custom_csv)
+
+    # Item 03: math-only workspace adding vocab enables vocab in weekly_review while preserving manual opt-outs & quotas
+    inc_ws = base / "s5-inc-vocab"
+    env_inc = {"KAOYAN_PROFILE_POINTER": str(base / "s5-inc-ptr.json")}
+    run_py(INIT_SCRIPT, ["--dir", str(inc_ws), "--subjects", "math", "--math-exam", "数学二", "--set-default"], env_inc)
+    run_py(INIT_SCRIPT, ["--dir", str(inc_ws), "--subjects", "math,vocab"], env_inc)
+    ins_empty = json.loads(run_py(weekly_py, ["inspect-local", "--config", str(inc_ws / "profile.json"), "--format", "json"], env_inc).stdout)
+    assert ins_empty["vocab"]["status"] == "empty"
+    vj = base / "s5-word.jsonl"
+    vj.write_text(json.dumps({"word": "candid", "meaning": "坦率的", "pos": "adj.", "level": "新词"}, ensure_ascii=False) + "\n", encoding="utf-8")
+    run_py(vocab_py, ["upsert", "--input", str(vj)], env_inc)
+    ins_one = json.loads(run_py(weekly_py, ["inspect-local", "--config", str(inc_ws / "profile.json"), "--format", "json"], env_inc).stdout)
+    assert ins_one["vocab"]["status"] == "ok" and ins_one["vocab"]["count"] == 1
+    pl_one = json.loads(run_py(weekly_py, ["plan", "--config", str(inc_ws / "profile.json")], env_inc).stdout)
+    assert len(pl_one["sections"]["vocab"]) == 1
+    # Manually disable vocab in enabled_modules + customize quota, re-run init -> preserved, no duplicates
+    ip_path = inc_ws / "profile.json"
+    ip = json.loads(ip_path.read_text(encoding="utf-8"))
+    ip["weekly_review"]["enabled_modules"] = ["math"]
+    ip["weekly_review"]["quotas"]["vocab"] = 12
+    ip_path.write_text(json.dumps(ip, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    reinit = run_py(INIT_SCRIPT, ["--dir", str(inc_ws), "--subjects", "math,vocab"], env_inc)
+    assert "[NOTE]" in reinit.stdout
+    ip_after = json.loads(ip_path.read_text(encoding="utf-8"))
+    assert ip_after["enabled_subjects"] == ["math", "vocab"]
+    assert ip_after["weekly_review"]["enabled_modules"] == ["math"]
+    assert ip_after["weekly_review"]["quotas"]["vocab"] == 12
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         base = Path(td)
@@ -294,7 +402,8 @@ def main() -> int:
         scenario_2_math3_en2_econ(base)
         scenario_3_humanities_no_math(base)
         scenario_4_standalone_writing_vocab(base)
-    print("PASS: 4-scenario E2E suite (math1+en1+408, math3+en2+econ, humanities-no-math, standalone writing+vocab)")
+        scenario_5_audit_regressions(base)
+    print("PASS: 5-scenario E2E suite (math1+en1+408, math3+en2+econ, humanities-no-math, standalone writing+vocab, audit 01/03 regressions)")
     return 0
 
 

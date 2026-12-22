@@ -7,6 +7,7 @@ CSV resolution order when csv_path is omitted:
   1. KAOYAN_MATH_INDEX_CSV environment variable
   2. Active profile.json presets.math_index
   3. Repo preset presets/math/math2-2009-2025/question-index-2009-2025.csv
+     (ONLY when active profile does not specify a non-Math-II exam)
   4. Legacy local references/presets/math2/question-index-2009-2025.csv
 Pass --relaxed for Math I, Math III, subsets, or custom chapter schemas.
 """
@@ -22,9 +23,10 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SKILL_ROOT.parents[1] if len(SKILL_ROOT.parents) >= 2 else SKILL_ROOT
 REPO_PRESET_CSV = REPO_ROOT / "presets/math/math2-2009-2025/question-index-2009-2025.csv"
 LEGACY_LOCAL_CSV = SKILL_ROOT / "references/presets/math2/question-index-2009-2025.csv"
+MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 
 
-def _load_profile_preset() -> Path | None:
+def _load_active_profile() -> tuple[dict, Path] | None:
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     candidates: list[Path] = []
     if os.environ.get("KAOYAN_PROFILE"):
@@ -42,28 +44,43 @@ def _load_profile_preset() -> Path | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        val = (cfg.get("presets") or {}).get("math_index") if isinstance(cfg, dict) else None
-        if val:
-            target = Path(val).expanduser()
-            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
+        if isinstance(cfg, dict):
+            return cfg, p.resolve()
     return None
 
 
-def resolve_default_csv() -> Path | None:
+def resolve_default_csv() -> tuple[Path | None, str, str | None]:
     env_csv = os.environ.get("KAOYAN_MATH_INDEX_CSV")
     if env_csv:
-        return Path(env_csv).expanduser()
-    prof_csv = _load_profile_preset()
-    if prof_csv:
-        return prof_csv
+        return Path(env_csv).expanduser(), "env", None
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        val = (cfg.get("presets") or {}).get("math_index")
+        if val:
+            target = Path(str(val)).expanduser()
+            resolved = target if target.is_absolute() else (prof_path.parent / target).resolve()
+            return resolved, "profile", None
+        raw_exam = (cfg.get("exam_profile") or {}).get("math")
+        math_exam = MATH_EXAM_ALIASES.get(str(raw_exam).strip(), str(raw_exam).strip()) if raw_exam else None
+        enabled = cfg.get("enabled_subjects")
+        math_disabled = math_exam is None and isinstance(enabled, list) and "math" not in enabled
+        if (math_exam and math_exam != "数学二") or math_disabled:
+            label = math_exam or "未启用数学"
+            return (
+                None,
+                "blocked-exam-mismatch",
+                f"当前活动配置卷种为 {label} 且未配置 presets.math_index，禁止回退到数学二预设。"
+                "请显式传入自建 CSV（加 --relaxed）、设置 KAOYAN_MATH_INDEX_CSV，或在 profile.json 中配置 presets.math_index。",
+            )
     if REPO_PRESET_CSV.is_file():
-        return REPO_PRESET_CSV
+        return REPO_PRESET_CSV, "repo-math2-preset", None
     if LEGACY_LOCAL_CSV.is_file():
-        return LEGACY_LOCAL_CSV
-    return None
+        return LEGACY_LOCAL_CSV, "local-math2-preset", None
+    return None, "missing", None
 
 CHAPTERS = ['一 函数、极限与连续', '二 一元函数微分学', '三 微分中值定理与证明',
             '四 一元函数积分学', '五 定积分的应用', '六 多元函数微分学', '七 二重积分',
@@ -93,7 +110,7 @@ FIELDS = ['年份', '题号', '题型', '分值', '主章节', '涉及章节', '
           '难度', '计算量', '陷阱/易错', '同源题', '对应公式手册小节']
 
 
-def summarize(path, relaxed=False):
+def summarize(path, relaxed=False, source_origin="cli"):
     path = Path(path)
     with path.open(encoding='utf-8-sig', newline='') as f:
         reader = csv.DictReader(f)
@@ -121,6 +138,8 @@ def summarize(path, relaxed=False):
             by_year[int(r['年份'])] += pts
         return {
             'mode': 'relaxed',
+            'source_csv': str(path),
+            'source_origin': source_origin,
             'questions': len(rows),
             'points': total,
             'observed_years': years,
@@ -184,7 +203,8 @@ def summarize(path, relaxed=False):
     topics = Counter()
     for r in rows:
         topics[' > '.join(r['知识点'].split(' > ')[:2])] += r['分值']
-    result = {'questions': len(rows), 'points': total, 'annual': annual, 'phases': phases,
+    result = {'source_csv': str(path), 'source_origin': source_origin,
+            'questions': len(rows), 'points': total, 'annual': annual, 'phases': phases,
             'chapter_points': {c: sum(r['分值'] for r in rows if r['主章节'] == c) for c in CHAPTERS},
             'mainline_questions': {m: sum(mainline(r) == m for r in rows) for m in MAINLINES},
             'topic_points': dict(topics.most_common()),
@@ -201,8 +221,14 @@ if __name__ == '__main__':
     ap.add_argument('csv_path', nargs='?', default=None, help='逐题标注 CSV 路径（缺省依次读环境变量、profile.json 与仓库预设）')
     ap.add_argument('--relaxed', action='store_true', help='宽松模式：支持数一、数三、子集或自定义章节表')
     args = ap.parse_args()
-    target = Path(args.csv_path) if args.csv_path else resolve_default_csv()
+    if args.csv_path:
+        target, source_origin, err_msg = Path(args.csv_path), "cli", None
+    else:
+        target, source_origin, err_msg = resolve_default_csv()
+    if err_msg:
+        print(f'ERROR: {err_msg}', file=sys.stderr)
+        raise SystemExit(2)
     if target is None or not target.is_file():
         print('ERROR: 未找到逐题标注 CSV。请显式传入路径、设置 KAOYAN_MATH_INDEX_CSV，或在 profile.json 中配置 presets.math_index。', file=sys.stderr)
         raise SystemExit(2)
-    print(json.dumps(summarize(target, relaxed=args.relaxed), ensure_ascii=False, indent=2))
+    print(json.dumps(summarize(target, relaxed=args.relaxed, source_origin=source_origin), ensure_ascii=False, indent=2))

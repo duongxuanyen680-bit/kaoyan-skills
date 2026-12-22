@@ -68,6 +68,30 @@ def _auto_presets(math_exam: str | None, english_exam: str | None, school: str, 
     return presets
 
 
+def _is_repo_auto_preset(value: str | None, ws: Path, repo_rel: str) -> bool:
+    if not value:
+        return False
+    raw = Path(str(value)).expanduser()
+    resolved = raw.resolve() if raw.is_absolute() else (ws / raw).resolve()
+    return resolved == (REPO_ROOT / repo_rel).resolve()
+
+
+def _refresh_preset_field(
+    merged: dict[str, Any],
+    ws: Path,
+    key: str,
+    new_val: str | None,
+    known_auto_rels: list[str],
+    reason: str,
+) -> None:
+    presets = merged.setdefault("presets", {})
+    old = presets.get(key)
+    if not old or any(_is_repo_auto_preset(old, ws, rel) for rel in known_auto_rels):
+        presets[key] = new_val
+    elif old != new_val:
+        print(f"[WARN] 保留自定义 presets.{key}={old}；{reason}后请核对是否匹配新卷种。")
+
+
 def _write_active_pointer(profile_path: Path) -> Path:
     env_ptr = os.environ.get("KAOYAN_PROFILE_POINTER")
     ptr = Path(env_ptr).expanduser() if env_ptr else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -221,19 +245,61 @@ def main() -> int:
 
     if existing:
         # Preserve existing customized quotas, paths, defaults, presets, and exam_profile fields;
-        # only fill missing keys or apply explicitly passed CLI exam metadata.
+        # sync newly added subjects into default weekly_review.enabled_modules and refresh auto-bound presets on exam switch.
+        prev_subjects = list(existing.get("enabled_subjects") or [])
+        newly_added = [s for s in subjects if s not in prev_subjects]
         merged = _deep_merge_defaults(existing, base_profile)
-        for sub_name in subjects:
-            if sub_name not in merged.get("enabled_subjects", []):
-                merged.setdefault("enabled_subjects", []).append(sub_name)
+        merged["enabled_subjects"] = list(dict.fromkeys(prev_subjects + newly_added))
+
+        wr = merged.setdefault("weekly_review", {})
+        if not isinstance(wr.get("enabled_modules"), list):
+            wr["enabled_modules"] = [s for s in prev_subjects if s != "writing"]
+        for s in newly_added:
+            if s != "writing" and s not in wr["enabled_modules"]:
+                wr["enabled_modules"].append(s)
+        manually_disabled = [s for s in subjects if s in prev_subjects and s != "writing" and s not in wr["enabled_modules"]]
+        if manually_disabled:
+            print(f"[NOTE] 保留 weekly_review.enabled_modules 中手动停用的科目：{','.join(manually_disabled)}")
+
+        ep = merged.setdefault("exam_profile", {})
         if args.math_exam is not None:
-            merged["exam_profile"]["math"] = math_exam
+            ep["math"] = math_exam
         if args.english_exam is not None:
-            merged["exam_profile"]["english"] = english_exam
+            ep["english"] = english_exam
         if args.major_name:
-            merged["exam_profile"]["major_name"] = args.major_name
+            ep["major_name"] = args.major_name
         if args.school:
-            merged["exam_profile"]["school"] = args.school
+            ep["school"] = args.school
+
+        new_auto = _auto_presets(ep.get("math"), ep.get("english"), str(ep.get("school") or ""), str(ep.get("major_name") or ""), ws)
+        if args.math_exam is not None:
+            _refresh_preset_field(
+                merged, ws, "math_index", new_auto["math_index"],
+                ["presets/math/math2-2009-2025/question-index-2009-2025.csv"],
+                "切换数学卷种",
+            )
+            quotas = wr.setdefault("quotas", {})
+            if math_exam in {"数学一", "数学三"} and quotas.get("math_modules") == {"高等数学": 5, "线性代数": 5}:
+                quotas["math_modules"] = {"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}
+        if args.english_exam is not None:
+            _refresh_preset_field(
+                merged, ws, "english_notes", new_auto["english_notes"],
+                ["presets/english/english1-2009-2025"],
+                "切换英语卷种",
+            )
+            _refresh_preset_field(
+                merged, ws, "writing_templates", new_auto["writing_templates"],
+                ["presets/english/writing-en1/templates-and-bank.md"],
+                "切换英语卷种",
+            )
+        if args.major_name or args.school:
+            _refresh_preset_field(
+                merged, ws, "major_index", new_auto["major_index"],
+                ["presets/major/sjtu-827-mse-2015-2025/question-index-2015-2025.csv"],
+                "切换专业课或院校",
+            )
+        if "math" in newly_added and not wr.setdefault("quotas", {}).get("math_modules"):
+            wr["quotas"]["math_modules"] = math_modules
         cfg = merged
     else:
         cfg = base_profile
