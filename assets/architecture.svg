@@ -122,7 +122,7 @@
   <text class="label md" x="530" y="446">各科命题分析 · 跨年横纵分析</text>
 
   <rect class="pill" x="705" y="412" width="340" height="68" rx="20" ry="20" />
-  <text class="label sm" x="875" y="446">图片录题 · 周复盘 · 专业课背诵 · 驾驶舱</text>
+  <text class="label sm" x="875" y="446">图片录题 · 周复盘 · 专业课背诵 · 工作台</text>
 
   <!-- Row 5 Pill -->
   <rect class="pill" x="370" y="540" width="320" height="68" rx="20" ry="20" />

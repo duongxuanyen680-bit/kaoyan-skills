@@ -35,7 +35,7 @@ def main() -> int:
     p_ins.add_argument("--now", help="基准日期 YYYY-MM-DD")
     p_ins.add_argument("--format", choices=["text", "json"], default="text")
 
-    p_bld = sub.add_parser("build", help="生成离线单文件 HTML 考研驾驶舱与本地学习库")
+    p_bld = sub.add_parser("build", help="生成离线单文件 HTML 考研工作台与本地学习库")
     p_bld.add_argument("--config", help="profile.json 路径（缺省读取活动配置指针）")
     p_bld.add_argument("--output", help="输出 HTML 路径（缺省读 dashboard.output 或 ./views/dashboard.html）")
     p_bld.add_argument("--if-stale", action="store_true", help="仅在源数据或基准日变更时重建")

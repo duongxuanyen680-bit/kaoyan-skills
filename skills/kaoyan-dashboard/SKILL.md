@@ -1,9 +1,9 @@
 ---
 name: kaoyan-dashboard
-description: 将本地各科复盘库（数学、阅读、难词、写作、政治、专业课与周复盘卷）只读聚合为纯离线、零 CDN、内置 KaTeX 的单文件网页版「考研驾驶舱 · 学习库」，提供今日安排、类 Notion 多表筛选与抽屉预览、学习趋势、薄弱点下钻和资料入口。零外部 App 依赖，可选预留 Notion/Obsidian/Anki 配置位。
+description: 将本地各科复盘库（数学、阅读、难词、写作、政治、专业课与周复盘卷）只读聚合为纯离线、零 CDN、内置 KaTeX 的单文件网页版「考研工作台 · 学习库」，提供今日安排、类 Notion 多表筛选与抽屉预览、学习趋势、薄弱点下钻和资料入口。零外部 App 依赖，可选预留 Notion/Obsidian/Anki 配置位。
 ---
 
-# 考研驾驶舱与本地学习库
+# 考研工作台与本地学习库
 
 纯本地、只读地读取活动 `profile.json` 指向的各科权威目录，生成可双击打开的单文件 HTML（`<工作区>/views/dashboard.html`）。不依赖 Notion、Obsidian、网络 CDN 或常驻后台服务，也不会改动任何学习记录或触发冷却。
 

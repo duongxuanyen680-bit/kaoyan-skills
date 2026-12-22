@@ -24,7 +24,7 @@
 - [和直接问聊天 AI 的区别](#和直接问聊天-ai-的区别)
 - [快速开始](#快速开始)
 - [纯对话用法（无终端）](#纯对话用法无终端)
-- [离线考研驾驶舱与本地学习库](#离线考研驾驶舱与本地学习库)
+- [离线考研工作台与本地学习库](#离线考研工作台与本地学习库)
 - [15 个技能一览](#15-个技能一览)
 - [不同卷种怎么用](#不同卷种怎么用)
 - [对话示例](#对话示例)
@@ -94,7 +94,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
   --subjects math,vocab,reading,writing,politics,major \
   --math-exam 数学一 --english-exam en1 --major-name 408 --with-dashboard --set-default
 
-# 生成本地离线单文件网页版「考研驾驶舱 · 学习库」（零 CDN，内置离线 KaTeX）
+# 生成本地离线单文件网页版「考研工作台 · 学习库」（零 CDN，内置离线 KaTeX）
 python -B kaoyan-skills/scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if-stale
 
 # 数三 + 英二 + 经济学
@@ -155,7 +155,7 @@ python -B scripts/verify_repo.py --scope all
 
 ---
 
-## 离线考研驾驶舱与本地学习库
+## 离线考研工作台与本地学习库
 
 不装 Notion 或任何笔记软件时，用 [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) 可以把各科本地 CSV/JSON/Markdown 只读汇总成单个离线 HTML（默认 `<工作区>/views/dashboard.html`，双击即开，零 CDN 请求）：
 
@@ -202,7 +202,7 @@ python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if
 | 技能 | 适用范围 | 本地产物 | 接入周练 | 核心能力 |
 | --- | --- | --- | :---: | --- |
 | [study-image-capture](skills/study-image-capture/SKILL.md) | 全科拍照与扫描 PDF | 干净 Markdown + LaTeX | 否 | 去手写、拼页去重并回读核对，供 Obsidian、VS Code 或 Typora 直接打开 |
-| [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) | 全启用科目与周复盘 | 单文件离线 `views/dashboard.html` | 只读承接 | 考研驾驶舱（今日/趋势/薄弱点/资料）+ 本地类 Notion 多表检索与抽屉预览，内置离线 KaTeX 0.19.0，零 CDN 零外部 App 依赖 |
+| [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md) | 全启用科目与周复盘 | 单文件离线 `views/dashboard.html` | 只读承接 | 考研工作台（今日/趋势/薄弱点/资料）+ 本地类 Notion 多表检索与抽屉预览，内置离线 KaTeX 0.19.0，零 CDN 零外部 App 依赖 |
 | [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 任意已启用科目组合 | `weekly-review-*.md` + `manifest-*.json` | 调度器 | 独立纯题干白名单防剧透、逐题正文与锚点校验、排他 `-HHMMSS-NN` 命名、独立 `filter_current_exam` 与卷种隔离冷却 |
 | [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课背诵与自评 | `recite-store.json` | 是 | 间隔重复排程、8 元结构化锚点、`expected_version` 跨版本保护、`extra: true` 计划外加练与缺失目录安全只读查询 |
 
@@ -228,7 +228,7 @@ python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if
 4. **生成防剧透周练卷（`kaoyan-weekly-review`）**
    「按我的默认配置生成本周周练卷，高数 4、线代 3、概率 3、单词 20、阅读 1、政治 10、408 两题，并校验题面区没有泄露解析或答案。」
 5. **刷新本地学习库看板（`kaoyan-dashboard`）**
-   「刷新我的本地学习库，生成离线考研驾驶舱网页，方便我在浏览器里筛选数学和阅读的待重做记录。」
+   「刷新我的本地学习库，生成离线考研工作台网页，方便我在浏览器里筛选数学和阅读的待重做记录。」
 
 ---
 
