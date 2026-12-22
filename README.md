@@ -2,89 +2,67 @@
 
 # kaoyan-skills
 
-**面向所有 AI Agent 的考研全科工程化技能套件（14 个通用技能）**
+面向考研全科的 14 个本地优先 AI Agent 技能。
 
-三层解耦架构 · 纯本地文件存储 · 零外部软件依赖 · 支持数一/二/三、英一/二与任意专业课
+覆盖数学一/二/三、英语一/二、政治和任意专业课。所有脚本只用 Python 3.10+ 标准库，数据保存在你自己的本地目录。
 
 [![Verify](https://github.com/duongxuanyen680-bit/kaoyan-skills/actions/workflows/verify.yml/badge.svg)](https://github.com/duongxuanyen680-bit/kaoyan-skills/actions/workflows/verify.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Skills](https://img.shields.io/badge/Skills-14%20universal-2ea44f.svg)](#完整技能矩阵14-个技能)
+[![Skills](https://img.shields.io/badge/Skills-14-2ea44f.svg)](#14-个技能一览)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib-3776ab.svg)](#依赖说明)
-[![Storage](https://img.shields.io/badge/Storage-Local--First%20CSV%2FJSON%2FMD-orange.svg)](#仓库结构)
+[![Storage](https://img.shields.io/badge/Storage-Local%20MD%2FCSV%2FJSON-orange.svg)](#仓库目录)
 
 </div>
 
-> 复制 `skills/` 下任意目录即可接入 **Codex**、**Antigravity**、**Claude Code**、**Cursor**、**OpenCode** 或 **Gemini CLI**；不想配环境也能只贴 `SKILL.md` + `references/` 到纯对话窗口直接使用。无需云端笔记或数据库，打开终端和 AI 对话就能跑通「拍照录题 → 错因复盘 → 命题深析 → 跨科周练」完整闭环。
+把 `skills/` 下的任意目录复制到 Codex、Antigravity、Claude Code、Cursor 或 Gemini CLI 就能使用。你只装其中一两个技能也能单独跑。如果不方便开终端，也可以只把对应的 `SKILL.md` 和 `references/` 传进纯对话窗口。
 
 ---
 
 ## 目录
 
-- [为什么不是普通的“考研 Prompt”？](#为什么不是普通的考研-prompt)
-- [三层架构与协同闭环](#三层架构与协同闭环)
-- [5 分钟快速开始](#5-分钟快速开始)
-- [纯对话（无 CLI）降级用法](#纯对话无-cli降级用法)
-- [能力矩阵：哪些直接可用、哪些接周练](#能力矩阵哪些直接可用哪些接周练)
-- [完整技能矩阵（14 个技能）](#完整技能矩阵14-个技能)
-- [其他卷种、院校与预设扩展](#其他卷种院校与预设扩展)
-- [实战对话示例](#实战对话示例)
-- [仓库结构](#仓库结构)
+- [工作原理](#工作原理)
+- [和直接问聊天 AI 的区别](#和直接问聊天-ai-的区别)
+- [快速开始](#快速开始)
+- [纯对话用法（无终端）](#纯对话用法无终端)
+- [14 个技能一览](#14-个技能一览)
+- [不同卷种怎么用](#不同卷种怎么用)
+- [对话示例](#对话示例)
+- [仓库目录](#仓库目录)
 - [依赖说明](#依赖说明)
-- [常见问题（FAQ）](#常见问题faq)
-- [参与贡献与更新记录](#参与贡献与更新记录)
-- [致谢与许可](#致谢与许可)
+- [常见问题](#常见问题)
+- [贡献与许可](#贡献与许可)
 
 ---
 
-## 为什么不是普通的“考研 Prompt”？
+## 工作原理
 
-临时粘贴提示词聊完就忘，还容易把「蒙对的」「看懂解析的」误判成已经掌握。`kaoyan-skills` 把考研复盘里的诊断纪律、跨卷隔离、排程防重和命题分析法固化成了 **通用规范 (`skills/`) + 可选预设包 (`presets/`) + 统一配置 (`profiles/`) + Python 标准库脚本**。
+<p align="center">
+  <img src="assets/architecture.svg" alt="kaoyan-skills 架构图" width="900">
+</p>
 
-| 维度 | 临时聊天 Prompt | kaoyan-skills |
+仓库拆成三层，对应图里的不同位置：
+
+- `skills/`：14 个独立技能，分为学科复盘（6 个）、命题研究（5 个）和学习工具（3 个）。每个技能自带操作规范与 Python 标准库脚本，不写死特定卷种或私人路径。
+- `presets/`：可选的卷种、年份和院校预设包（数学二、英语一、英语二差异说明、英语一写作模板、政治分析题模板手册、上海交大 827 示范索引）。缺失预设时技能会自动降级为直接分析你给出的题目。
+- `profiles/`：统一配置文件 `profile.json` 及其考种模板。一次初始化后，所有有状态技能自动定位你的本地数据目录、时区、启用科目和周练配额。
+
+---
+
+## 和直接问聊天 AI 的区别
+
+在普通聊天窗口里粘提示词，关掉会话就会丢掉记录，AI 也常把蒙对的题或看懂的解析算成已经掌握。`kaoyan-skills` 把容易出错的环节交给了本地脚本：
+
+| 环节 | 直接问聊天 AI | 使用 kaoyan-skills |
 | --- | --- | --- |
-| **记忆与排程** | 关窗即丢上下文，无法追踪二刷 | 纯本地 CSV / JSON 台账，原子写入、幂等重试、答案版本变更重排、可配置冷却窗口 |
-| **跨卷与防覆盖** | 同年份英一/英二、408 跨年同题号极易撞车 | 英语按 `exam` 隔离、数学支持 `卷种` 与 `(年份, 卷种)` 估分键、专业课支持 8 元结构化锚点并拒绝静默覆盖 |
-| **防提前剧透** | 经常直接把解析塞进练习题面 | 周练严格采用独立纯题干白名单（`正文/题干/` → CSV `题干` → `## 原题`/`### 原题`），自动拦截 `#### 完整推导`、`**深讲**`、`### 作答记录` |
-| **配置体验** | 每次开新对话都要重新报路径 | 统一 `profile.json` + 活动配置指针，一次 `--set-default`，所有有状态技能自动定位你的库和时区 |
-| **环境依赖** | 常见方案强绑特定云端笔记或桌面软件 | 核心脚本 100% Python 3.10+ 标准库；零第三方必装包，可选功能均支持离线降级 |
+| 错题与排程 | 无法跨会话追踪二刷与复发 | 写入本地 CSV/JSON 台账，支持原子替换、幂等重试、答案改动后重排与可配置冷却期 |
+| 跨卷防覆盖 | 同一年英语一/二或跨年 408 容易相互覆盖 | 英语按 `exam` 隔离，数学估分按 `(年份, 卷种)` 共存，专业课用 8 元结构化锚点并拒绝静默覆盖 |
+| 周练防剧透 | 练习题面容易夹带解析或答案 | 只从独立纯题干白名单取题面，校验 `答案：B`、`#### 完整推导` 等泄露并核对题号与锚点序列 |
+| 配置与切换 | 每次新会话都要重新说明路径和考种 | 活动 `profile.json` 指针自动发现路径与时区；切卷时只刷新自动绑定预设，保留自定义路径 |
+| 环境要求 | 常绑定某款笔记软件或付费接口 | 核心脚本只依赖 Python 3.10+ 标准库，离线可用 |
 
 ---
 
-## 三层架构与协同闭环
-
-仓库采用 **`skills/` + `presets/` + `profiles/`** 三层解耦设计：
-
-```mermaid
-flowchart TB
-  subgraph P["profiles/（你的考种组合与路径指针）"]
-    PF["profile.json（数一/二/三 · 英一/二 · 专业课 · 时区 · 配额）"]
-  end
-  subgraph S["skills/（通用核心：14 个独立技能，无硬编码卷种）"]
-    IMG["study-image-capture"]
-    REV["7 个学科复盘与背诵技能"]
-    EX["5 个命题分析与横纵研究技能"]
-    WK["kaoyan-weekly-review"]
-  end
-  subgraph R["presets/（可选预设包：按考种/年份/院校挂载）"]
-    PM["math2 / english1 / english2-notes / writing-en1 / politics-essay-2027 / sjtu-827-mse"]
-  end
-  subgraph D["仓库外个人数据目录（如 ../my-kaoyan-data）"]
-    ST["CSV / JSON / 正文 / 题干 / 报告 / 周练卷"]
-  end
-  PF -.->|"自动发现路径与默认配额"| REV
-  PF -.-> WK
-  R -.->|"按需挂载，缺失时自动降级"| REV
-  R -.-> EX
-  IMG --> REV
-  EX --> REV
-  REV --> ST
-  ST -->|"纯题干白名单 + 冷却防重"| WK
-  WK --> REV
-```
-
----
-
-## 5 分钟快速开始
+## 快速开始
 
 ### 1. 克隆仓库并安装技能
 
@@ -92,167 +70,149 @@ flowchart TB
 git clone https://github.com/duongxuanyen680-bit/kaoyan-skills.git
 ```
 
-将 `skills/` 下全部或你需要的技能目录复制到对应客户端目录（每个技能均可独立复制运行）：
+按你使用的客户端，将 `skills/` 下全部或需要的技能目录复制到对应路径：
 
-| 客户端 | 推荐目录 |
+| 客户端 | 技能目录 |
 | --- | --- |
-| **通用工作区标准** | `<your-workspace>/.agents/skills/` |
-| **Codex** | `~/.codex/skills/` 或 `<your-workspace>/.codex/skills/` |
-| **Antigravity / Gemini** | `~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/` 或 `<your-workspace>/.agents/skills/` |
-| **Claude Code** | `~/.claude/skills/` 或 `<your-workspace>/.claude/skills/` |
-| **Cursor** | `<your-workspace>/.cursor/skills/` |
+| 通用工作区标准 | `<your-workspace>/.agents/skills/` |
+| Codex | `~/.codex/skills/` 或 `<your-workspace>/.codex/skills/` |
+| Antigravity / Gemini | `~/.gemini/config/skills/`、`~/.gemini/antigravity/skills/` 或 `<your-workspace>/.agents/skills/` |
+| Claude Code | `~/.claude/skills/` 或 `<your-workspace>/.claude/skills/` |
+| Cursor | `<your-workspace>/.cursor/skills/` |
 
-> 如果你只打算练作文和背单词，只复制 `kaoyan-writing` 和 `kaoyan-vocab` 即可独立运行，不需要安装其他技能或 `presets/`。
+如果你只需要批改作文和背难词，只复制 `kaoyan-writing` 和 `kaoyan-vocab` 就能工作，不需要拷其他技能或 `presets/`。
 
-### 2. 初始化个人数据目录（**务必放在仓库目录之外**）
+### 2. 初始化个人数据目录
 
-> **重要提醒**：请不要把个人错题本、词库或 `profile.json` 放进技能目录或克隆出来的仓库内部，否则以后升级或重装技能时可能被覆盖。
-
-按你的考试组合一键初始化并设为默认活动配置（`--set-default` 会写入活动配置指针，之后所有新会话无需再手动设置环境变量）：
+请把个人错题本、词库和 `profile.json` 放在克隆仓库的**外部**。这样以后运行 `git pull` 更新技能时，不会覆盖你的学习记录。
 
 ```bash
-# 示例 A：数一 + 英一 + 408 统考（无需填院校名）
+# 数一 + 英一 + 408 统考（统考不需要填院校名）
 python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
   --subjects math,vocab,reading,writing,politics,major \
   --math-exam 数学一 --english-exam en1 --major-name 408 --set-default
 
-# 示例 B：数三 + 英二 + 经济学
+# 数三 + 英二 + 经济学
 python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
   --subjects math,vocab,reading,writing,politics,major \
   --math-exam 数学三 --english-exam en2 --major-name 经济学 --set-default
 
-# 示例 C：不考数学的文科组合
+# 不考数学的文科组合
 python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
   --subjects vocab,reading,writing,politics,major \
   --english-exam en1 --major-name 文史综合 --set-default
 ```
 
-初始化后会生成 `data/`、`weekly-reviews/` 和统一的 `profile.json`。再次运行 `init_workspace.py --dir ./my-kaoyan-data` 会**保留你已修改的配额、路径和默认值**，只补齐新增科目或缺失字段。现成组合模板见 [profiles/](profiles/)。
+加上 `--set-default` 后，脚本会把该 `profile.json` 写入活动配置指针，后续新会话不用再逐科设置环境变量。
 
-### 3. 配置发现与可选环境变量
+对已有目录再次运行 `init_workspace.py` 时，它会保留你修改过的配额、路径和手动停用的科目，同时把新增加的非写作科目同步进 `weekly_review.enabled_modules`。显式切换 `--math-exam` 等参数时，只刷新仓库自动绑定的预设；自定义预设路径会保留并打印 `[WARN]` 提醒。
 
-所有有状态技能统一按以下顺序解析配置与路径：
+现成的配置模板放在 [profiles/](profiles/)。
 
-`CLI 参数 > 单科环境变量 > 活动 profile.json（KAOYAN_PROFILE → ./profile.json → 指针 ~/.config/kaoyan-skills/active-profile.json） > <skill>/data`
+### 3. 路径发现顺序与环境变量
 
-| 环境变量 | 作用 |
+所有有状态技能按以下顺序定位数据目录：
+
+1. 命令行参数（如 `--store-dir`、`--config`）
+2. 对应科目的环境变量
+3. 活动 `profile.json`（依次查找 `KAOYAN_PROFILE`、`./profile.json` 和指针文件 `~/.config/kaoyan-skills/active-profile.json`）
+4. 技能目录自身的 `data/`
+
+常用环境变量如下：
+
+| 环境变量 | 用途 |
 | --- | --- |
-| `KAOYAN_PROFILE` | 显式指定某份 `profile.json`（临时切换多套考试组合） |
-| `KAOYAN_PROFILE_POINTER` | 覆盖默认指针路径（默认 `~/.config/kaoyan-skills/active-profile.json`） |
-| `KAOYAN_MATH_DATA_DIR` / `KAOYAN_VOCAB_DATA_DIR` / `KAOYAN_READING_DATA_DIR` | 单独覆盖对应科目数据目录 |
-| `KAOYAN_WRITING_DATA_DIR` / `KAOYAN_POLITICS_DATA_DIR` / `KAOYAN_MAJOR_DATA_DIR` | 单独覆盖写作（兼容 `WRITING_DATA_DIR`）、政治、专业课目录 |
-| `KAOYAN_MATH_INDEX_CSV` | 覆盖 `math-examiner/scripts/summarize_csv.py` 默认读取的真题索引 CSV |
-| `KAOYAN_POLITICS_ESSAY_HANDBOOK` | 覆盖 `kaoyan-politics-essay` 默认调取的模板手册路径 |
-| `CHROME_PATH` | 指定 Chrome / Edge / Chromium 路径，供 `md_to_pdf.py` 导出 PDF |
+| `KAOYAN_PROFILE` | 临时指定另一份 `profile.json` |
+| `KAOYAN_PROFILE_POINTER` | 覆盖活动配置指针文件路径 |
+| `KAOYAN_MATH_DATA_DIR` / `KAOYAN_VOCAB_DATA_DIR` / `KAOYAN_READING_DATA_DIR` | 覆盖数学、词汇、阅读目录 |
+| `KAOYAN_WRITING_DATA_DIR` / `KAOYAN_POLITICS_DATA_DIR` / `KAOYAN_MAJOR_DATA_DIR` | 覆盖写作（兼容 `WRITING_DATA_DIR`）、政治、专业课目录 |
+| `KAOYAN_MATH_INDEX_CSV` | 覆盖 `math-examiner/scripts/summarize_csv.py` 的默认索引 CSV |
+| `KAOYAN_POLITICS_ESSAY_HANDBOOK` | 覆盖 `kaoyan-politics-essay` 的模板手册路径 |
+| `CHROME_PATH` | 指定 Chrome、Edge 或 Chromium 路径，供 `md_to_pdf.py` 导出 PDF |
 
-### 4. 运行自动化自检门禁
+### 4. 运行自检
 
 ```bash
 python -B scripts/verify_repo.py --scope all
 ```
 
-包含动态技能发现、BOM-free UTF-8、通用隐私路径扫描（可在本地添加被忽略的 `.verify-local-patterns.txt`）、相对链接检查、6 套单测、冒烟检查与 **4 场景端到端回归测试**（`数一+英一+408`、`数三+英二+经管`、`无数学文科组合`、`仅装写作与词汇`）。
+脚本会检查目录清洁度、BOM-free UTF-8 编码、通用隐私路径、YAML frontmatter、Markdown 相对链接，并执行 6 套单元测试、冒烟检查与 **5 场景端到端回归测试**（覆盖 `数一+英一+408`、`数三+英二+经济学`、`无数学文科组合`、`仅安装写作与词汇` 以及跨卷索引与增开科目回归）。
 
 ---
 
-## 纯对话（无 CLI）降级用法
+## 纯对话用法（无终端）
 
-没有本地终端、Python 或只使用网页版 AI 对话时，也可以直接使用仓库的方法论资产：
+没有本地 Python 或只用网页版对话 AI 时，按下面三步使用：
 
-1. 将目标技能的 `SKILL.md` 与 `references/` 内相关文档作为对话附件上传（或粘贴核心规则）；
-2. 若使用预设模板（如写作六套模板、政治 34 套手册、数二/英一/827 机制库），一并附上 `presets/` 下对应文件；
-3. 按普通问答执行讲解、错因分析、模板拆解与命题边界检查；此时跳过所有脚本入账命令，改为让 AI 在对话末尾输出一条结构化 Markdown/CSV 行，由你自行复制到本地笔记表格中。
-
----
-
-## 能力矩阵：哪些直接可用、哪些接周练
-
-| 技能 | 直接讲评/拆题 | 内置可选预设包 | 本地持久化 | 接入 `kaoyan-weekly-review` |
-| --- | :---: | :---: | :---: | :---: |
-| `kaoyan-math-review` | 支持 | — | CSV + JSON + `正文/错题` + `正文/题干` + `正文/报告` | 接入（按模块动态分桶，支持概率统计） |
-| `kaoyan-reading` | 支持 | — | `attempts.csv` + `errors.csv`（按 `exam` 隔离） | 接入（按 `exam` 独立冷却） |
-| `kaoyan-vocab` | 支持 | — | `vocab.csv` + `review_log.csv` | 接入 |
-| `kaoyan-writing` | 支持 | 英语一 6 套模板与素材库 | `records.csv` | 仅状态展示（不抽入周练卷） |
-| `kaoyan-politics` | 支持 | 可选映射表样例 | `questions.csv` + `attempts.csv` + `summary.md` | 接入 |
-| `kaoyan-politics-essay` | 支持 | 34 套分析题模板手册 | —（按题输出） | — |
-| `kaoyan-major-recite` | 支持 | — | `recite-store.json`（8 元防撞锚点） | 接入 |
-| `math-examiner` | 支持 | 数二 2009–2025（386 题） | — | — |
-| `english-examiner` | 支持 | 英一 2009–2025 + 英二差异 | — | — |
-| `politics-examiner` | 支持 | 六主线与来源说明 | — | — |
-| `major-examiner` | 支持 | 交大 827（353 题示范） | — | — |
-| `kaoyan-hv-analysis` | 支持 | — | 可选导出 HTML / PDF | — |
-| `kaoyan-weekly-review` | — | — | `weekly-review-*.md` + `manifest-*.json` | 核心调度器 |
-| `study-image-capture` | 支持 | — | 输出干净 Markdown + LaTeX | — |
+1. 上传目标技能的 `SKILL.md` 和相关 `references/` 文档。
+2. 如需预设素材（写作模板、政治分析题手册、数二/英一/827 机制库），把 `presets/` 下的对应文件一并附上。
+3. 正常提问做讲解、错因分析或命题拆解，跳过脚本命令；需要记账时让 AI 在回复末尾输出一行 Markdown 或 CSV，你自行贴进本地表格。
 
 ---
 
-## 完整技能矩阵（14 个技能）
+## 14 个技能一览
 
-### 一、学科复盘与背诵闭环（7 个）
+### 学科复盘（6 个）
 
-| 技能 | 适用范围 | 核心脚本 | 要点说明 |
+| 技能 | 适用范围 | 存储 / 预设 | 接入周练 | 核心能力 |
+| --- | --- | --- | :---: | --- |
+| [kaoyan-math-review](skills/kaoyan-math-review/SKILL.md) | 数学一 / 二 / 三 | CSV + JSON + `正文/错题`、`题干`、`报告` | 是（按模块分桶，含概率） | 独立验算、错因确认、跨日二刷；`--manifest` 原子落盘，估分按 `(年份, 卷种)` 共存 |
+| [kaoyan-reading](skills/kaoyan-reading/SKILL.md) | 英语一 / 二阅读、完形、新题型、翻译 | `attempts.csv` + `errors.csv` | 是（按 `exam` 隔离冷却） | 唯一键包含 `exam`（`en1`/`en2`/`待确认`），覆盖 6 种新题型与旧表自动备份迁移 |
+| [kaoyan-vocab](skills/kaoyan-vocab/SKILL.md) | 英语难词辨认 | `vocab.csv` + `review_log.csv` | 是 | 首轮加回炉状态机、双表原子写入与崩溃恢复，默认批大小读 `profile.json` |
+| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `records.csv` + 可选英一 6 套模板 | 仅状态展示 | 区分 `--exam en1/en2` 字数范围，查残留标签与句式重复，缺预设自动降级通用批改 |
+| [kaoyan-politics](skills/kaoyan-politics/SKILL.md) | 政治第 1–33 题单选/多选 | `questions.csv` + `attempts.csv` + `summary.md` | 是 | 支持任意习题集与模拟卷照片冻结归档，导出错题教训汇总 |
+| [kaoyan-politics-essay](skills/kaoyan-politics-essay/SKILL.md) | 政治第 34–38 题分析题 | 可选 34 套模板手册 | 否 | 检索模板原文，拆解设问四要素、材料脱抄与四层示范答案，支持草稿六项诊断 |
+
+### 命题研究（5 个）
+
+| 技能 | 适用范围 | 可选预设包 | 核心能力 |
 | --- | --- | --- | --- |
-| [kaoyan-math-review](skills/kaoyan-math-review/SKILL.md) | 数学一 / 二 / 三 | `review_bundle.py`, `local_store.py`, `test_review_bundle.py` | 支持 `高等数学`、`线性代数`、`概率论与数理统计` 与 `卷种` 字段；`--manifest` 一键原子落盘错题正文、独立纯题干与报告；估分按 `(年份, 卷种)` 共存 |
-| [kaoyan-reading](skills/kaoyan-reading/SKILL.md) | 英语一 / 二（阅读、完形、新题型、翻译） | `stats.py`, `test_stats.py` | 唯一键含 `exam`（`en1`/`en2`/`待确认`），支持旧表自动备份迁移与 `--exam` 重做更新；补全 6 种新题型及英二 `多项对应`/`小标题对应` 示例 |
-| [kaoyan-vocab](skills/kaoyan-vocab/SKILL.md) | 英语难词辨认复习 | `review.py`, `test_review.py` | 词卡规范、首轮 + 回炉状态机、双表原子写入与崩溃恢复；默认批大小读取 `profile.json` |
-| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `essay_check.py`, `records.py`, `test_writing.py` | 区分 `--exam en1/en2` 字数范围、查方括号残留与句式重复；无预设时自动降级为无模板通用批改 |
-| [kaoyan-politics](skills/kaoyan-politics/SKILL.md) | 政治第 1–33 题单选/多选 | `politics.py`, `test_politics.py` | 支持任意习题集与模拟卷照片冻结归档、`export-summary` 导出总结；与 `kaoyan-politics-essay`（主观题）明确分工 |
-| [kaoyan-politics-essay](skills/kaoyan-politics-essay/SKILL.md) | 政治第 34–38 题分析题 | `lookup_template.py` | 按 `--handbook` → 环境变量 → `profile.json` → `presets/politics/essay-2027/` 检索原文；与 `politics-examiner`（命题规律研究）明确分工 |
-| [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课间隔重复背诵 | `review.py`, `test_review.py` | 支持 `exam_code`/`year`/`paper`/`question_no` 等结构化锚点防跨年覆盖；缺失目录可安全执行只读 `inspect`/`diff`/`export-md` |
+| [math-examiner](skills/math-examiner/SKILL.md) | 数学一 / 二 / 三 | [presets/math/math2-2009-2025/](presets/math/math2-2009-2025/) | 拆解条件作用、核心转化、边界与变式；`summarize_csv.py` 支持 `--relaxed` 并阻止跨卷误回退 |
+| [english-examiner](skills/english-examiner/SKILL.md) | 英语一 / 二 | [presets/english/english1-2009-2025/](presets/english/english1-2009-2025/) + [英二差异](presets/english/english2-notes/english2-differences.md) | 分析设问原型、取证跨度、干扰项改动与高价值选题 |
+| [politics-examiner](skills/politics-examiner/SKILL.md) | 政治 101 | 通用方法论 | 研究概念边界、选项设计与高频考点；套模板写分析题交 `kaoyan-politics-essay` |
+| [major-examiner](skills/major-examiner/SKILL.md) | 408 统考及任意院校自命题 | [presets/major/sjtu-827-mse-2015-2025/](presets/major/sjtu-827-mse-2015-2025/) | 还原条件、机制、翻转点与训练动作；统考免填院校名，单卷输入不强做趋势 |
+| [kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) | 跨年真题双轴研究 | — | 历时与共时双轴分析，默认输出 Markdown，可选导出离线 HTML 或 PDF |
 
-### 二、命题研究方法论（5 个）
+### 学习工具（3 个）
 
-| 技能 | 适用范围 | 核心脚本 | 预设挂载 |
-| --- | --- | --- | --- |
-| [math-examiner](skills/math-examiner/SKILL.md) | 数学一 / 二 / 三条件与边界分析 | `summarize_csv.py` | [presets/math/math2-2009-2025/](presets/math/math2-2009-2025/)（数一/三加 `--relaxed`） |
-| [english-examiner](skills/english-examiner/SKILL.md) | 英语一 / 二干扰项与审题分析 | — | [presets/english/english1-2009-2025/](presets/english/english1-2009-2025/) + [english2-differences.md](presets/english/english2-notes/english2-differences.md) |
-| [politics-examiner](skills/politics-examiner/SKILL.md) | 政治 101 概念边界与变式研究 | `summarize_questions.py` | 通用方法论（主观题实战套模板交 `kaoyan-politics-essay`） |
-| [major-examiner](skills/major-examiner/SKILL.md) | 408 统考与任意院校自命题 | — | [presets/major/sjtu-827-mse-2015-2025/](presets/major/sjtu-827-mse-2015-2025/)（统考免填院校名） |
-| [kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) | 跨年真题双轴纵横分析 | `md_to_pdf.py` | 默认 Markdown；`--html-only`（CDN）或 `--html-only --offline`（零 CDN 离线） |
-
-### 三、跨科效率工具（2 个）
-
-| 技能 | 核心能力 |
-| --- | --- |
-| [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 自动读活动 `profile.json`、`math_modules` 动态分桶、严格纯题干白名单防剧透、卷种隔离冷却防重，支持任意科目子集 |
-| [study-image-capture](skills/study-image-capture/SKILL.md) | 将题目照片、截图或扫描 PDF 页转成干净的本地 Markdown + LaTeX 题集，完成去手写与拼页去重 |
+| 技能 | 适用范围 | 本地产物 | 接入周练 | 核心能力 |
+| --- | --- | --- | :---: | --- |
+| [study-image-capture](skills/study-image-capture/SKILL.md) | 全科拍照与扫描 PDF | 干净 Markdown + LaTeX | 否 | 去手写、拼页去重并回读核对，供 Obsidian、VS Code 或 Typora 直接打开 |
+| [kaoyan-weekly-review](skills/kaoyan-weekly-review/SKILL.md) | 任意已启用科目组合 | `weekly-review-*.md` + `manifest-*.json` | 调度器 | 独立纯题干白名单防剧透、锚点与 ID 集合强校验、排他 `-HHMMSS-NN` 命名防覆盖、卷种隔离冷却 |
+| [kaoyan-major-recite](skills/kaoyan-major-recite/SKILL.md) | 任意专业课背诵与自评 | `recite-store.json` | 是 | 间隔重复排程、8 元结构化锚点防跨年覆盖、缺失目录安全执行只读 `inspect`/`diff`/`export-md` |
 
 ---
 
-## 其他卷种、院校与预设扩展
+## 不同卷种怎么用
 
-所有预设包集中在仓库根目录 [presets/](presets/README.md)，与 `skills/` 通用内核完全分离：
-
-- **数学一 / 数学三**：`kaoyan-math-review` 和 `kaoyan-weekly-review` 已原生支持 `概率论与数理统计` 与 `卷种` 隔离；初始化时指定 `--math-exam 数学一` 或 `数学三` 不会误挂数二索引。自建索引 CSV 后运行 `summarize_csv.py <你的索引.csv> --relaxed`。
-- **英语二（204）**：`kaoyan-reading` 原生区分 `en1` / `en2` 并支持 `多项对应`、`小标题对应`；`essay_check.py --exam en2` 切换英二字数规则；命题分析参考 `english2-differences.md`。
-- **408 / 经管 / 法硕 / 其他院校专业课**：`kaoyan-major-recite` 支持统考免院校名与跨年同题号防撞；想自建真题索引可参考 [presets/README.md](presets/README.md)。
-- **政治新考纲年份**：把自编手册按 `### [34-1] 标题` 整理后，通过 `--handbook`、`KAOYAN_POLITICS_ESSAY_HANDBOOK` 或 `profile.json` 的 `presets.politics_essay` 切换。
+- **数学一、数学三**：`kaoyan-math-review` 和 `kaoyan-weekly-review` 已支持 `概率论与数理统计` 模块与 `卷种` 隔离。未配置 `presets.math_index` 时，`math-examiner/scripts/summarize_csv.py` 会直接报错（退出码 `2`），不会误拿数二统计结果凑数；传入自建索引 CSV 时需加 `--relaxed`，输出会标注 `source_csv` 与 `source_origin`。
+- **英语二（204）**：`kaoyan-reading` 区分 `en1` / `en2` 并支持 `多项对应` 和 `小标题对应`；`essay_check.py --exam en2` 切换英二字数规则；命题分析自动参考 `english2-differences.md`。
+- **408 与其他专业课**：`kaoyan-major-recite` 支持 `exam_code`、`year`、`paper`、`question_no` 等结构化字段，统考可不填院校名。自建真题预设规范见 [presets/README.md](presets/README.md)。
+- **政治新年度手册**：把自编手册按 `### [34-1] 标题` 整理后，通过 `--handbook`、`KAOYAN_POLITICS_ESSAY_HANDBOOK` 或 `profile.json` 的 `presets.politics_essay` 切换。
 
 ---
 
-## 实战对话示例
+## 对话示例
 
-1. **数学错题二刷（`kaoyan-math-review`）**
-   > 「核对这张 2025 数学一概率题草稿，先独立验算再定位第一处偏差，暂时只讲评不写库。」确认后经 `review_bundle.py` → `local_store.py --manifest` 自动写入错题正文、独立纯题干与索引。
-2. **英语二新题型 + 英语一对照（`kaoyan-reading`）**
-   > 「记录我做的 2024 英语二新题型（多项对应）第 41 题错因，并和英语一分开统计重做情况。」
+1. **数学错题复盘（`kaoyan-math-review`）**
+   「核对这张 2025 数学一概率题草稿，先独立验算再定位第一处偏差。暂时只讲评不写库。」确认后通过 `review_bundle.py` 和 `local_store.py --manifest` 写入错题正文、独立纯题干与索引。
+2. **英语一/二分开记录（`kaoyan-reading`）**
+   「记录我做的 2024 英语二新题型（多项对应）第 41 题错因，和英语一分开统计重做情况。」
 3. **政治分析题调模板（`kaoyan-politics-essay`）**
-   > 「按 34–38 题分析题流程拆解这两张图，调用手册原文并给出四层示范答案与边界提醒。」
-4. **一键生成防剧透周练卷（`kaoyan-weekly-review`）**
-   > 「按我的默认配置生成本周周练卷，只抽高数 4、线代 3、概率 3、单词 20、阅读 1、政治 10、408 两题，并校验题面区没有提前泄露解析。」
+   「按 34–38 题分析题流程拆解这两张图，调用手册原文并给出四层示范答案与易错边界。」
+4. **生成防剧透周练卷（`kaoyan-weekly-review`）**
+   「按我的默认配置生成本周周练卷，高数 4、线代 3、概率 3、单词 20、阅读 1、政治 10、408 两题，并校验题面区没有泄露解析或答案。」
 
 ---
 
-## 仓库结构
+## 仓库目录
 
 ```text
 kaoyan-skills/
-├── .github/workflows/verify.yml       # Ubuntu + Windows (Python 3.11) CI
-├── README.md
-├── CONTRIBUTING.md                    # 贡献规范与三层目录边界
-├── CHANGELOG.md                       # 版本变更记录
-├── LICENSE                            # MIT License
-├── profiles/                          # 统一 profile.json 配置模板
+├── .github/workflows/verify.yml       # Ubuntu + Windows（Python 3.11，Node.js 24）CI
+├── assets/
+│   └── architecture.svg               # 架构示意图
+├── profiles/                          # profile.json 配置模板
 │   ├── profile.example.json
 │   ├── math1-en1-408.json
 │   ├── math3-en2-econ.json
@@ -268,8 +228,12 @@ kaoyan-skills/
 ├── scripts/
 │   ├── init_workspace.py              # 初始化/安全合并 profile.json 与 --set-default
 │   ├── verify_repo.py                 # 动态发现 + 隐私/格式/链接门禁 + 全量测试
-│   └── test_e2e_scenarios.py          # 4 场景空目录端到端回归测试
-└── skills/                            # 14 个独立通用技能（可单独复制使用）
+│   └── test_e2e_scenarios.py          # 5 场景空目录端到端回归测试
+├── skills/                            # 14 个独立通用技能
+├── CONTRIBUTING.md
+├── CHANGELOG.md
+├── LICENSE
+└── README.md
 ```
 
 ---
@@ -278,7 +242,7 @@ kaoyan-skills/
 
 | 功能 | 依赖 | 说明 |
 | --- | --- | --- |
-| 全部复盘、排程、统计、周练与校验脚本 | **Python 3.10+ 标准库** | 零第三方 pip 包，离线可用 |
+| 全部复盘、排程、统计、周练与校验脚本 | Python 3.10+ 标准库 | 零第三方 pip 包，离线可用 |
 | `md_to_pdf.py --html-only --offline` | Python 标准库 | 零 CDN 外部请求，公式保留 LaTeX 原文 |
 | `md_to_pdf.py --html-only`（默认） | 联网访问 jsDelivr CDN | 在浏览器打开时渲染 KaTeX 公式与 marked 排版 |
 | `md_to_pdf.py`（PDF 导出） | 本地 Edge / Chrome / Chromium | 支持 `CHROME_PATH` 或 `--browser` 指定 |
@@ -286,28 +250,26 @@ kaoyan-skills/
 
 ---
 
-## 常见问题（FAQ）
+## 常见问题
 
-**Q：升级仓库（`git pull`）会不会覆盖我的错题库？**
-不会，前提是你按第 2 步把个人数据目录放在仓库之外（例如 `./my-kaoyan-data`）。仓库 `.gitignore` 也默认忽略 `profile.json`、`profiles/*.local.json`、`skills/*/data/`、`weekly-reviews/` 和 `.verify-local-patterns.txt`。
+**更新仓库（`git pull`）会不会覆盖我的错题记录？**
+不会，前提是个人数据目录放在仓库之外（例如 `./my-kaoyan-data`）。`.gitignore` 也已默认忽略 `profile.json`、`profiles/*.local.json`、`skills/*/data/`、`weekly-reviews/` 和 `.verify-local-patterns.txt`。
 
-**Q：只有 2 科或只有 1 套单卷真题，还能用吗？**
-可以。`init_workspace.py --subjects` 和 `kaoyan-weekly-review` 都支持任意子集；命题分析技能在单卷输入时不会强行推演跨年趋势。
+**只考两科或手头只有一套单卷真题，也能用吗？**
+可以。`init_workspace.py --subjects` 和 `kaoyan-weekly-review` 支持任意子集。命题分析技能在单卷输入时不会强做跨年趋势。
 
-**Q：Windows 上没有安装 `tzdata` 会报错吗？**
-不会。时区优先使用 `profile.json` 的 `timezone` 字段；`Asia/Shanghai` 在缺失 `tzdata` 时自动回退到 `UTC+8`。
+**同日连续生成多套周练会不会互相覆盖？**
+不会。`write_build_pair()` 采用排他创建，同秒冲突自动递增 `-HHMMSS-01`、`-HHMMSS-02` 后缀，并且写入失败只清理本次新建的文件。
 
----
-
-## 参与贡献与更新记录
-
-- 贡献流程、版权边界与本地校验请见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [presets/README.md](presets/README.md)。
-- 近期修复与架构变更记录请见 [CHANGELOG.md](CHANGELOG.md)。
+**Windows 上缺少 `tzdata` 会报错吗？**
+不会。时区优先读取 `profile.json` 的 `timezone`；`Asia/Shanghai` 缺少 `tzdata` 时自动回退到 `UTC+8`。
 
 ---
 
-## 致谢与许可
+## 贡献与许可
 
-- 本仓库主许可为 [MIT License](LICENSE)。
-- [skills/kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) 改编自数字生命卡兹克（Khazix）的开源项目 [hv-analysis](https://github.com/KKKKhazix/khazix-skills/tree/main/hv-analysis)，其原始 MIT 许可完整保留在 [skills/kaoyan-hv-analysis/LICENSE](skills/kaoyan-hv-analysis/LICENSE)。
-- 预设包中的索引、机制总结与模板均基于公开大纲与原创归纳编写（不含完整原卷 PDF 或商业解析），正式考试大纲、真题题面、政策表述与评分细则请以官方发布为准。
+- 贡献流程、版权边界与本地校验见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [presets/README.md](presets/README.md)。
+- 近期修复与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+- 本仓库采用 [MIT License](LICENSE)。
+- [skills/kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) 改编自数字生命卡兹克（Khazix）的 [hv-analysis](https://github.com/KKKKhazix/khazix-skills/tree/main/hv-analysis)，原始 MIT 许可保留在 [skills/kaoyan-hv-analysis/LICENSE](skills/kaoyan-hv-analysis/LICENSE)。
+- 预设包中的索引、机制总结和模板基于公开大纲与原创归纳编写，不含完整原卷 PDF 或商业解析。正式考试大纲、真题题面、政策表述与评分细则以官方发布为准。

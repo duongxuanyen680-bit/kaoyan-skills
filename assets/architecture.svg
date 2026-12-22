@@ -1,0 +1,138 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 808" width="1060" height="808" role="img" aria-label="kaoyan-skills 架构图">
+  <defs>
+    <style>
+      .label {
+        font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        fill: #5B21B6;
+        font-weight: 600;
+        text-anchor: middle;
+        dominant-baseline: central;
+      }
+      .lg { font-size: 18px; }
+      .md { font-size: 16px; }
+      .sm { font-size: 15.5px; }
+      .badge-text {
+        font-family: "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        fill: #5B21B6;
+        font-size: 14px;
+        font-weight: 600;
+        text-anchor: middle;
+        dominant-baseline: central;
+      }
+      .pill {
+        fill: #EDE8FA;
+        stroke: #DCD2F6;
+        stroke-width: 1.2;
+      }
+      .edge {
+        fill: none;
+        stroke: #8E8A9C;
+        stroke-width: 1.4;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .edge-dash {
+        fill: none;
+        stroke: #8E8A9C;
+        stroke-width: 1.4;
+        stroke-dasharray: 5 4.5;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .halo {
+        fill: none;
+        stroke: #FFFFFF;
+        stroke-width: 6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      .badge-box {
+        fill: #FFFFFF;
+        stroke: #C8BCEF;
+        stroke-width: 1.2;
+      }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 1.5 1.5 L 8.2 5 L 1.5 8.5" fill="none" stroke="#8E8A9C" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" />
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="1060" height="808" rx="16" fill="#FFFFFF" />
+
+  <!-- Row 1 -> Row 2 -->
+  <path class="edge" d="M 530 104 L 530 149" marker-end="url(#arrow)" />
+
+  <!-- Row 2 -> Row 3 (base layer) -->
+  <!-- 卷种与院校预设 -> 学科复盘 -->
+  <path class="edge" d="M 140 222 L 140 291" marker-end="url(#arrow)" />
+  <!-- 个人备考配置 -> 学科复盘 -->
+  <path class="edge" d="M 455 222 L 455 238 Q 455 248 445 248 L 205 248 Q 195 248 195 258 L 195 291" marker-end="url(#arrow)" />
+  <!-- 卷种与院校预设 -> 命题研究 (halo at crossing with x=195? No, horizontal at y=270 crosses x=195 vertically) -->
+  <path class="halo" d="M 225 222 L 225 260 Q 225 270 235 270 L 470 270 Q 480 270 480 280 L 480 291" />
+  <path class="edge" d="M 225 222 L 225 260 Q 225 270 235 270 L 470 270 Q 480 270 480 280 L 480 291" marker-end="url(#arrow)" />
+  <!-- 个人备考配置 -> 命题研究 -->
+  <path class="edge" d="M 530 222 L 530 291" marker-end="url(#arrow)" />
+  <!-- 个人备考配置 -> 学习工具 -->
+  <path class="edge" d="M 620 222 L 620 238 Q 620 248 630 248 L 865 248 Q 875 248 875 258 L 875 291" marker-end="url(#arrow)" />
+
+  <!-- Row 3 -> Row 4 -->
+  <path class="edge" d="M 185 364 L 185 407" marker-end="url(#arrow)" />
+  <path class="edge" d="M 530 364 L 530 407" marker-end="url(#arrow)" />
+  <path class="edge" d="M 875 364 L 875 407" marker-end="url(#arrow)" />
+
+  <!-- Row 4 -> Row 5 -->
+  <path class="edge" d="M 185 480 L 185 502 Q 185 512 195 512 L 460 512 Q 470 512 470 522 L 470 535" marker-end="url(#arrow)" />
+  <path class="edge" d="M 530 480 L 530 535" marker-end="url(#arrow)" />
+  <path class="edge" d="M 875 480 L 875 502 Q 875 512 865 512 L 600 512 Q 590 512 590 522 L 590 535" marker-end="url(#arrow)" />
+
+  <!-- Row 5 -> Row 6 (solid local storage) -->
+  <path class="edge" d="M 445 608 L 445 659" marker-end="url(#arrow)" />
+
+  <!-- Row 5 -> Row 7 (dashed optional output) -->
+  <path class="edge-dash" d="M 590 608 L 590 612 Q 590 622 600 622 L 795 622 Q 805 622 805 632 L 805 697" marker-end="url(#arrow)" />
+  <rect class="badge-box" x="749" y="640" width="112" height="32" rx="16" ry="16" />
+  <text class="badge-text" x="805" y="656">可选输出</text>
+
+  <!-- Row 1 Pill -->
+  <rect class="pill" x="405" y="36" width="250" height="68" rx="20" ry="20" />
+  <text class="label lg" x="530" y="70">用户自然语言请求</text>
+
+  <!-- Row 2 Pills -->
+  <rect class="pill" x="70" y="154" width="220" height="68" rx="20" ry="20" />
+  <text class="label lg" x="180" y="188">卷种与院校预设</text>
+
+  <rect class="pill" x="360" y="154" width="340" height="68" rx="20" ry="20" />
+  <text class="label lg" x="530" y="188">个人备考配置 (profile.json)</text>
+
+  <!-- Row 3 Pills -->
+  <rect class="pill" x="85" y="296" width="200" height="68" rx="20" ry="20" />
+  <text class="label lg" x="185" y="330">学科复盘</text>
+
+  <rect class="pill" x="430" y="296" width="200" height="68" rx="20" ry="20" />
+  <text class="label lg" x="530" y="330">命题研究</text>
+
+  <rect class="pill" x="775" y="296" width="200" height="68" rx="20" ry="20" />
+  <text class="label lg" x="875" y="330">学习工具</text>
+
+  <!-- Row 4 Pills -->
+  <rect class="pill" x="20" y="412" width="330" height="68" rx="20" ry="20" />
+  <text class="label sm" x="185" y="446">数学 · 英语（阅读/词汇/写作）· 政治</text>
+
+  <rect class="pill" x="385" y="412" width="290" height="68" rx="20" ry="20" />
+  <text class="label md" x="530" y="446">各科命题分析 · 跨年横纵分析</text>
+
+  <rect class="pill" x="715" y="412" width="320" height="68" rx="20" ry="20" />
+  <text class="label sm" x="875" y="446">图片录题 · 跨科周复盘 · 专业课背诵</text>
+
+  <!-- Row 5 Pill -->
+  <rect class="pill" x="370" y="540" width="320" height="68" rx="20" ry="20" />
+  <text class="label lg" x="530" y="574">本地确定性脚本与数据规范</text>
+
+  <!-- Row 6 Pill (solid) -->
+  <rect class="pill" x="245" y="664" width="320" height="68" rx="20" ry="20" />
+  <text class="label lg" x="405" y="698">本地 Markdown · CSV · JSON</text>
+
+  <!-- Row 7 Pill (optional) -->
+  <rect class="pill" x="635" y="702" width="340" height="68" rx="20" ry="20" />
+  <text class="label md" x="805" y="736">离线 HTML · PDF 报告 · 可打印周练</text>
+</svg>
