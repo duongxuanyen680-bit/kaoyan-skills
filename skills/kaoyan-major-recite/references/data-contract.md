@@ -14,7 +14,7 @@
 | `upsert` | 否 | 录入或更新题目列表（`questions`）；实质修改 `question`/`answer` 需显式传 `id` 或 `revise: true`（否则拒绝以防跨年冲突静默覆盖）；仅空白差异可标 `format_only: true` |
 | `inspect` | 是 | 查询题库总数，或传入 `ids` 读取指定题目汇总（加 `include_source: true` 返回题干与答案） |
 | `plan` | 否 | 按 `minutes` 和 `date` 生成并保存今日背诵计划（同 `plan_id` 幂等） |
-| `feedback` | 否 | 登记自评事件（`熟练` / `模糊` / `有问题` / `忘记`），支持 `rest_completed`、`supersedes` 与 `batch_id` 幂等防重 |
+| `feedback` | 否 | 登记自评事件（`熟练` / `模糊` / `有问题` / `忘记`），支持 `rest_completed`、`supersedes`、`batch_id` 幂等防重，每条可带 `expected_version` 校验答案版本；传 `plan_id` 时计划外题目需显式标 `extra: true`（记为 `source: "extra"`，保留计划内任务待办） |
 | `export-md` | 是 | 输出今日计划或全库背诵状态的 Markdown 文本（`scope: "today" | "index"`） |
 | `diff` / `ack` | `diff` 只读 | 可选增量同步快照接口（供用户自建外部插件对接，默认纯本地工作流无需调用） |
 

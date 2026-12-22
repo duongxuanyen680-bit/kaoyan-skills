@@ -78,10 +78,19 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
-    candidates: list[Path] = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -95,7 +104,7 @@ def _load_active_profile() -> tuple[dict, Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict):
                 return cfg, p.resolve()
         except (OSError, json.JSONDecodeError):
@@ -104,6 +113,8 @@ def _load_active_profile() -> tuple[dict, Path] | None:
 
 
 def _resolve_data_dir() -> Path:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_dir = os.environ.get("KAOYAN_READING_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -378,10 +389,10 @@ def write_errors(rows: list[dict[str, str]]) -> None:
     _atomic_write(ERRORS_PATH, ERROR_FIELDS, sorted(rows, key=_error_sort))
 
 
-def _load_jsonl(path: Path, normalizer) -> list[dict[str, str]]:
+def _load_jsonl_with_raw(path: Path, normalizer) -> list[tuple[dict[str, object], dict[str, str]]]:
     if not path.exists():
         raise DataError(f"输入文件不存在：{path}")
-    records: list[dict[str, str]] = []
+    records: list[tuple[dict[str, object], dict[str, str]]] = []
     with path.open("r", encoding="utf-8-sig") as handle:
         for line_number, line in enumerate(handle, 1):
             if not line.strip():
@@ -390,10 +401,14 @@ def _load_jsonl(path: Path, normalizer) -> list[dict[str, str]]:
                 raw = json.loads(line)
             except json.JSONDecodeError as exc:
                 raise DataError(f"{path} 第{line_number}行不是有效 JSON：{exc.msg}") from exc
-            records.append(normalizer(raw, context=f"{path} 第{line_number}行"))
+            records.append((raw, normalizer(raw, context=f"{path} 第{line_number}行")))
     if not records:
         raise DataError("输入 JSONL 没有记录")
     return records
+
+
+def _load_jsonl(path: Path, normalizer) -> list[dict[str, str]]:
+    return [row for _, row in _load_jsonl_with_raw(path, normalizer)]
 
 
 def _backup(path: Path) -> Path:
@@ -517,13 +532,32 @@ def cmd_migrate(_: argparse.Namespace) -> None:
     print(f"迁移完成：错误 {len(errors)} 条，尝试 {len(attempts_by_id)} 条（旧行 exam 标为 待确认）{backup_note}")
 
 
+ATTEMPT_LINK_FIELDS = ("exam", "year", "module", "unit", "variant")
+
+
+def _attempt_error_mismatches(err: dict[str, str], att: dict[str, str]) -> list[str]:
+    return [
+        f"{field}(error={err[field]!r} vs attempt={att[field]!r})"
+        for field in ATTEMPT_LINK_FIELDS
+        if err[field] != att[field]
+    ]
+
+
 def cmd_validate(_: argparse.Namespace) -> None:
     attempts = read_attempts()
     errors = read_errors()
-    attempt_ids = {row["attempt_id"] for row in attempts}
-    missing = sorted({row["attempt_id"] for row in errors} - attempt_ids)
+    attempts_by_id = {row["attempt_id"]: row for row in attempts}
+    missing = sorted({row["attempt_id"] for row in errors} - set(attempts_by_id))
     if missing:
         raise DataError(f"errors.csv 引用了不存在的 attempt_id：{', '.join(missing)}")
+    mismatches: list[str] = []
+    for err in errors:
+        att = attempts_by_id[err["attempt_id"]]
+        diffs = _attempt_error_mismatches(err, att)
+        if diffs:
+            mismatches.append(f"{'|'.join(error_key(err))} -> {err['attempt_id']}: {', '.join(diffs)}")
+    if mismatches:
+        raise DataError("errors.csv 与 attempts.csv 关联字段不一致：" + "；".join(mismatches))
     print(f"VALID: {ERRORS_PATH} {len(errors)} 条；{ATTEMPTS_PATH} {len(attempts)} 条；唯一键和引用完整")
 
 
@@ -546,13 +580,27 @@ def _upsert(existing: list[dict[str, str]], incoming: list[dict[str, str]], key_
 def cmd_upsert_attempt(args: argparse.Namespace) -> None:
     incoming = _load_jsonl(Path(args.input), normalize_attempt)
     _assert_unique(incoming, lambda row: row["attempt_id"], context="输入 JSONL")
+    errors_by_attempt: dict[str, list[dict[str, str]]] = {}
+    for err in read_errors():
+        errors_by_attempt.setdefault(err["attempt_id"], []).append(err)
+    for row in incoming:
+        linked = errors_by_attempt.get(row["attempt_id"])
+        if not linked:
+            continue
+        diffs = sorted({d for err in linked for d in _attempt_error_mismatches(err, row)})
+        if diffs:
+            raise DataError(
+                f"attempt {row['attempt_id']} 已被 {len(linked)} 条错题引用，禁止单边修改关联字段："
+                f"{', '.join(diffs)}（如需跨卷或元数据迁移，请先同步处理引用错题）"
+            )
     rows, added, updated, unchanged = _upsert(read_attempts(), incoming, lambda row: row["attempt_id"])
     write_attempts(rows)
     print(f"attempt upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
 
 
 def cmd_upsert(args: argparse.Namespace) -> None:
-    incoming = _load_jsonl(Path(args.input), normalize_error)
+    pairs = _load_jsonl_with_raw(Path(args.input), normalize_error)
+    incoming = [row for _, row in pairs]
     _assert_unique(incoming, error_key, context="输入 JSONL")
     attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
     missing = sorted({row["attempt_id"] for row in incoming} - set(attempts_by_id))
@@ -560,11 +608,26 @@ def cmd_upsert(args: argparse.Namespace) -> None:
         raise DataError(f"请先写入对应 attempt：{', '.join(missing)}")
     for row in incoming:
         att = attempts_by_id[row["attempt_id"]]
-        if att["exam"] != row["exam"]:
-            raise DataError(f"error {error_key(row)} 的 exam={row['exam']} 与 attempt {att['attempt_id']} 的 exam={att['exam']} 不一致")
-    rows, added, updated, unchanged = _upsert(read_errors(), incoming, error_key)
+        diffs = _attempt_error_mismatches(row, att)
+        if diffs:
+            raise DataError(f"error {error_key(row)} 与 attempt {att['attempt_id']} 关联字段不一致：{', '.join(diffs)}")
+    existing_errors = read_errors()
+    existing_by_key = {error_key(row): row for row in existing_errors}
+    merged_incoming: list[dict[str, str]] = []
+    preserved_redo = 0
+    for raw, row in pairs:
+        old = existing_by_key.get(error_key(row))
+        if old is not None and old["redo_status"] in {"重做已对", "重做仍错"}:
+            explicit_redo = str(raw.get("redo_status") or "").strip() if isinstance(raw, dict) else ""
+            if not explicit_redo or explicit_redo == "未重做":
+                row = dict(row)
+                row["redo_status"] = old["redo_status"]
+                preserved_redo += 1
+        merged_incoming.append(row)
+    rows, added, updated, unchanged = _upsert(existing_errors, merged_incoming, error_key)
     write_errors(rows)
-    print(f"error upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
+    extra = f"（保留既有重做状态 {preserved_redo} 条）" if preserved_redo else ""
+    print(f"error upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}{extra}")
 
 
 def _target_from_args(args: argparse.Namespace) -> tuple[str | None, str, str, str, str, str]:

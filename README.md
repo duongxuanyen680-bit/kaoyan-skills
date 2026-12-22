@@ -136,7 +136,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
 python -B scripts/verify_repo.py --scope all
 ```
 
-脚本会检查目录清洁度、BOM-free UTF-8 编码、通用隐私路径、YAML frontmatter、Markdown 相对链接，并执行 6 套单元测试、冒烟检查与 **5 场景端到端回归测试**（覆盖 `数一+英一+408`、`数三+英二+经济学`、`无数学文科组合`、`仅安装写作与词汇` 以及跨卷索引与增开科目回归）。
+脚本会检查目录清洁度、BOM-free UTF-8 编码、通用隐私路径、YAML frontmatter、Markdown 相对链接，并执行 6 套单元测试、冒烟检查与 **6 场景端到端回归测试**（覆盖 `数一+英一+408`、`数三+英二+经济学`、`无数学文科组合`、`仅安装写作与词汇`、跨卷索引与增开科目回归，以及 Issue #3/#4 并发防覆盖、跨库隔离、配额切换与评分校验回归）。
 
 ---
 
@@ -146,7 +146,7 @@ python -B scripts/verify_repo.py --scope all
 
 1. 上传目标技能的 `SKILL.md` 和相关 `references/` 文档。
 2. 如需预设素材（写作模板、政治分析题手册、数二/英一/827 机制库），把 `presets/` 下的对应文件一并附上。
-3. 正常提问做讲解、错因分析或命题拆解，跳过脚本命令；需要记账时让 AI 在回复末尾输出一行 Markdown 或 CSV，你自行贴进本地表格。
+3. 正常提问做讲解、错因分析或命题拆解，跳过脚本命令；需要记账时让 AI 在回复末尾输出可复制的待导入记录（Markdown / CSV / JSONL 行），由你自行贴进本地表格。纯对话模式下 AI 不会宣称已写入本地文件。
 
 ---
 

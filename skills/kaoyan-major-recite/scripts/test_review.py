@@ -169,7 +169,34 @@ def main():
         assert "今日专业课背诵计划" in md_today["markdown"]
         md_idx = call("export-md", scope="index")
         assert md_idx["count"] == 3 and "专业课背诵总览" in md_idx["markdown"]
-    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/rest feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
+
+        # Issue #4 P1-4 regression: expected_version blocks stale weekly writeback to updated v2 answer
+        ver_store = Path(directory) / "ver-store.json"
+        vq = r.run(ver_store, {"op": "upsert", "date": "2026-10-01", "questions": [
+            {"source_page": "ch01", "source_key": "v1", "title": "版本题A", "chapter": "第一章", "kind": "简答/论述", "question": "题A", "answer": "旧答案v1", "minutes": 5},
+            {"source_page": "ch01", "source_key": "v2", "title": "计划外题B", "chapter": "第一章", "kind": "简答/论述", "question": "题B", "answer": "答案B", "minutes": 5},
+        ]})["changed"]
+        va, vb = vq
+        p5 = r.run(ver_store, {"op": "plan", "date": "2026-10-01", "plan_id": "p5", "minutes": 5})
+        assert [t["id"] for t in p5["tasks"]] == [va]
+        # Issue #4 Rule-3 regression: feedback with plan_id for B rejected unless extra=True; extra=True leaves A pending
+        rejects(lambda: r.run(ver_store, {"op": "feedback", "batch_id": "out-of-plan-bad", "date": "2026-10-01", "plan_id": "p5",
+                                          "entries": [{"id": vb, "rating": "熟练", "complete": True}]}))
+        extra_res = r.run(ver_store, {"op": "feedback", "batch_id": "out-of-plan-ok", "date": "2026-10-01", "plan_id": "p5",
+                                      "entries": [{"id": vb, "rating": "熟练", "complete": True, "extra": True}]})
+        assert extra_res["recorded"][0]["source"] == "extra"
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["review_count"] == 0
+        # Update va to v2 -> expected_version=1 must fail, review_count stays 0; expected_version=2 succeeds
+        r.run(ver_store, {"op": "upsert", "date": "2026-10-02", "questions": [{"id": va, "answer": "新答案v2"}]})
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["version"] == 2
+        rejects(lambda: r.run(ver_store, {"op": "feedback", "batch_id": "stale-weekly", "date": "2026-10-02",
+                                          "entries": [{"id": va, "rating": "熟练", "complete": True, "expected_version": 1, "source": "weekly_review"}]}))
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["review_count"] == 0
+        ok_v2 = r.run(ver_store, {"op": "feedback", "batch_id": "fresh-weekly", "date": "2026-10-02",
+                                  "entries": [{"id": va, "rating": "熟练", "complete": True, "expected_version": 2, "source": "weekly_review"}]})
+        assert ok_v2["recorded"][0]["source"] == "weekly_review"
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["review_count"] == 1
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/rest/extra/expected_version feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
 
 
 if __name__ == "__main__":

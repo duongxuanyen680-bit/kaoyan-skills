@@ -24,10 +24,19 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
-    candidates: list[Path] = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -41,7 +50,7 @@ def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict):
                 return cfg, p.resolve()
         except (OSError, json.JSONDecodeError):
@@ -50,6 +59,8 @@ def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
 
 
 def _resolve_data_dir() -> Path:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_dir = os.environ.get("KAOYAN_VOCAB_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -463,8 +474,11 @@ def cmd_migrate_v2(_: argparse.Namespace) -> int:
 
 
 def cmd_upsert(args: argparse.Namespace) -> int:
-    ensure_data_files()
-    rows = load_vocab()
+    if args.dry_run:
+        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS) if VOCAB_PATH.exists() else []
+    else:
+        ensure_data_files()
+        rows = load_vocab()
     by_word = {normalize_word(row["word"]): i for i, row in enumerate(rows) if row.get("word")}
     added = 0
     merged = 0
@@ -526,9 +540,13 @@ def cmd_select(args: argparse.Namespace) -> int:
         rows = sort_for_daily(rows, load_log())
     elif not args.added_date:
         rows = sort_for_review(rows)
-    count = args.count
-    if count <= 0 and args.daily:
-        count = _default_batch_size()
+    if args.count is None:
+        count = _default_batch_size() if args.daily else 0
+    elif args.count < 0:
+        print("--count must be >= 0 (0 means all matching rows)", file=sys.stderr)
+        return 2
+    else:
+        count = args.count
     if count > 0:
         rows = rows[:count]
     emit_rows(rows, args.format)
@@ -776,7 +794,7 @@ def build_parser() -> argparse.ArgumentParser:
     due.set_defaults(func=cmd_due)
 
     select = sub.add_parser("select", help="select words for a quiz")
-    select.add_argument("--count", type=int, default=0, help="maximum rows; 0 means all matching rows")
+    select.add_argument("--count", type=int, default=None, help="maximum rows; 0 means all matching rows; omitted uses profile vocab_batch_size for --daily")
     select.add_argument("--level", default="")
     select.add_argument("--due-only", action="store_true")
     select.add_argument("--added-date", default="", help="select rows added on YYYY-MM-DD")

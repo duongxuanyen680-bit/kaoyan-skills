@@ -115,8 +115,8 @@ def main() -> int:
     ap.add_argument("--english-exam", help="en1 / en2 / 英语一 / 英语二（可省略）")
     ap.add_argument("--major-name", default="", help="专业课名称或代码，如 408 / 经济学 / 材料科学基础")
     ap.add_argument("--school", default="", help="目标院校（统考专业课如 408 可留空）")
-    ap.add_argument("--target-year", type=int, default=2027)
-    ap.add_argument("--timezone", default="Asia/Shanghai")
+    ap.add_argument("--target-year", type=int, default=None, help="目标考研年份（新建默认 2027；更新时仅在显式传入时修改）")
+    ap.add_argument("--timezone", default=None, help="时区（新建默认 Asia/Shanghai；更新时仅在显式传入时修改）")
     ap.add_argument("--set-default", action="store_true", help="将该 profile.json 写入活动配置指针")
     args = ap.parse_args()
 
@@ -199,12 +199,19 @@ def main() -> int:
             )
         paths["major_store"] = "./data/major/recite-store.json"
 
+    default_math_q2 = {"高等数学": 5, "线性代数": 5}
+    default_math_q13 = {"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}
+    default_target_year = 2027
+    default_timezone = "Asia/Shanghai"
+    effective_target_year = args.target_year if args.target_year is not None else default_target_year
+    effective_timezone = args.timezone if args.timezone is not None else default_timezone
+
     if "math" not in subjects:
         math_modules: dict[str, int] = {}
     elif math_exam in {"数学一", "数学三"}:
-        math_modules = {"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}
+        math_modules = dict(default_math_q13)
     else:
-        math_modules = {"高等数学": 5, "线性代数": 5}
+        math_modules = dict(default_math_q2)
 
     cfg_path = ws / "profile.json"
     existing: dict[str, Any] = {}
@@ -218,9 +225,9 @@ def main() -> int:
             "english": english_exam,
             "major_name": args.major_name,
             "school": args.school,
-            "target_year": args.target_year,
+            "target_year": effective_target_year,
         },
-        "timezone": args.timezone,
+        "timezone": effective_timezone,
         "enabled_subjects": subjects,
         "paths": paths,
         "presets": _auto_presets(math_exam if "math" in subjects else None, english_exam, args.school, args.major_name, ws),
@@ -248,6 +255,8 @@ def main() -> int:
         # sync newly added subjects into default weekly_review.enabled_modules and refresh auto-bound presets on exam switch.
         prev_subjects = list(existing.get("enabled_subjects") or [])
         newly_added = [s for s in subjects if s not in prev_subjects]
+        old_math_modules = ((existing.get("weekly_review") or {}).get("quotas") or {}).get("math_modules")
+        old_math_snapshot = dict(old_math_modules) if isinstance(old_math_modules, dict) else None
         merged = _deep_merge_defaults(existing, base_profile)
         merged["enabled_subjects"] = list(dict.fromkeys(prev_subjects + newly_added))
 
@@ -270,17 +279,29 @@ def main() -> int:
             ep["major_name"] = args.major_name
         if args.school:
             ep["school"] = args.school
+        if args.target_year is not None:
+            ep["target_year"] = args.target_year
+        if args.timezone is not None:
+            merged["timezone"] = args.timezone
 
         new_auto = _auto_presets(ep.get("math"), ep.get("english"), str(ep.get("school") or ""), str(ep.get("major_name") or ""), ws)
+        quotas = wr.setdefault("quotas", {})
         if args.math_exam is not None:
             _refresh_preset_field(
                 merged, ws, "math_index", new_auto["math_index"],
                 ["presets/math/math2-2009-2025/question-index-2009-2025.csv"],
                 "切换数学卷种",
             )
-            quotas = wr.setdefault("quotas", {})
-            if math_exam in {"数学一", "数学三"} and quotas.get("math_modules") == {"高等数学": 5, "线性代数": 5}:
-                quotas["math_modules"] = {"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}
+            target_default = default_math_q13 if math_exam in {"数学一", "数学三"} else default_math_q2
+            if old_math_snapshot in (None, {}, default_math_q2, default_math_q13):
+                quotas["math_modules"] = dict(target_default)
+            else:
+                quotas["math_modules"] = dict(old_math_snapshot)
+                print(f"[NOTE] 保留自定义 math_modules={old_math_snapshot}（合计 {sum(old_math_snapshot.values())} 题）")
+        elif "math" in newly_added and not old_math_snapshot:
+            quotas["math_modules"] = dict(math_modules)
+        elif old_math_snapshot is not None:
+            quotas["math_modules"] = dict(old_math_snapshot)
         if args.english_exam is not None:
             _refresh_preset_field(
                 merged, ws, "english_notes", new_auto["english_notes"],
@@ -298,8 +319,6 @@ def main() -> int:
                 ["presets/major/sjtu-827-mse-2015-2025/question-index-2015-2025.csv"],
                 "切换专业课或院校",
             )
-        if "math" in newly_added and not wr.setdefault("quotas", {}).get("math_modules"):
-            wr["quotas"]["math_modules"] = math_modules
         cfg = merged
     else:
         cfg = base_profile
@@ -311,7 +330,15 @@ def main() -> int:
         ptr = _write_active_pointer(cfg_path)
         ptr_msg = f" pointer={ptr}"
 
-    print(f"INITIALIZED: workspace={ws} subjects={subjects} profile={cfg_path}{ptr_msg}")
+    ep_final = cfg.get("exam_profile") or {}
+    mm_final = ((cfg.get("weekly_review") or {}).get("quotas") or {}).get("math_modules") or {}
+    math_total = sum(int(v) for v in mm_final.values()) if isinstance(mm_final, dict) else 0
+    print(
+        f"INITIALIZED: workspace={ws} subjects={cfg.get('enabled_subjects')} "
+        f"math={ep_final.get('math')} english={ep_final.get('english')} "
+        f"target_year={ep_final.get('target_year')} timezone={cfg.get('timezone')} "
+        f"math_quota_total={math_total} profile={cfg_path}{ptr_msg}"
+    )
     return 0
 
 

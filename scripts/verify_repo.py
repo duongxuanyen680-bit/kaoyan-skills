@@ -300,7 +300,7 @@ def run_tests() -> list[str]:
         e2e_script = ROOT / "scripts/test_e2e_scenarios.py"
         if e2e_script.is_file():
             unit_tests.append((
-                "e2e scenarios (4 combos)",
+                "e2e scenarios (6 combos)",
                 [py, "-B", str(e2e_script)],
                 base_env,
                 None,

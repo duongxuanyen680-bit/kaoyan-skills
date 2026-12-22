@@ -28,15 +28,16 @@ python -B scripts/weekly_review.py validate --manifest <manifest.json> --page <w
 python -B scripts/weekly_review.py self-test
 ```
 
-配置发现顺序：`--config <path>` → 环境变量 `KAOYAN_PROFILE` → 当前目录 `./profile.json` → 活动配置指针（`KAOYAN_PROFILE_POINTER` 或 `~/.config/kaoyan-skills/active-profile.json`）；单科路径可由 CLI 参数或 `KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR` 覆盖。
+配置发现顺序：`--config <path>` → 环境变量 `KAOYAN_PROFILE` → 当前目录 `./profile.json` → 活动配置指针（`KAOYAN_PROFILE_POINTER` 或 `~/.config/kaoyan-skills/active-profile.json`）；显式指定 `--config` 或 `KAOYAN_PROFILE` 无效时直接报错停止，绝不回退默认库。单科路径可由 CLI 参数或 `KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR` 覆盖。
 
 ## 选题与答案隔离规则
 
 - 详见 [题源与选择规则](references/source-contract.md) 与 [页面与校验规则](references/page-contract.md)。
 - 支持 `weekly_review.quotas.math_modules` 按数学模块自由配置（如数一/数三可设 `{"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}`，兼容旧版 `math_calculus`/`math_linear_algebra` 扁平键）。
-- 默认配额：高数 5、线代 5、难词 20、阅读单元 1、政治 10、专业课 1。可用 `--quotas` 或 `profile.json` 调整；时区默认读 `profile.json` 的 `timezone`（缺省 `Asia/Shanghai`）。
-- 冷却键包含卷种维度（数学 `math:<卷种>|<标识>`、阅读 `reading:<exam>|<year>|<module>|<unit>|<variant>`），确保英一/英二同题号与跨卷数学记录互不干扰。
-- **严格独立纯题干白名单**：题面区按 `正文/题干/*.md` → CSV `题干` 字段 → `正文/错题/*.md` 中显式 `## 原题`/`### 原题` 区块的顺序取纯题干，绝不从复盘正文反向剔除；无纯题干时只显示安全回看提示。`validate` 会拦截分隔线前的 `#### 完整推导`、`**深讲**`、`### 作答记录`、`解：` 及常见诊断/答案标记。
+- 默认配额：数二高数 5 + 线代 5，数一/数三高数 4 + 线代 3 + 概率 3，难词 20、阅读单元 1、政治 10、专业课 1。可用 `--quotas` 或 `profile.json` 调整；时区默认读 `profile.json` 的 `timezone`（缺省 `Asia/Shanghai`）。
+- 冷却键始终包含卷种维度（数学 `math:<卷种>|<标识>`、阅读 `reading:<exam>|<year>|<module>|<unit>|<variant>`），确保英一/英二同题号与跨卷数学记录互不干扰。冷却隔离与“只抽当前卷种”是两个独立开关：默认保留跨卷历史待练题，需要只抽当前卷种时在 `profile.json` 设置 `weekly_review.filter_current_exam: true` 或传 `--filter-current-exam`。
+- 预览与计划 JSON 会输出 `exam_profile`、`filter_current_exam`、`includes_other_exams`、`skipped_modules`，便于向考生回显是否含旧卷种及哪些科目因缺题跳过。预览（`plan` / `inspect-local`）不写练习页也不生成冷却记录。
+- **严格独立纯题干白名单**：题面区按 `正文/题干/*.md` → CSV `题干` 字段 → `正文/错题/*.md` 中显式 `## 原题`/`### 原题` 区块的顺序取纯题干，绝不从复盘正文反向剔除；无纯题干时只显示安全回看提示。`validate` 会逐题校验锚点、标题与题干正文完整性，并拦截分隔线前的 `#### 完整推导`、`**深讲**`、`### 作答记录`、`解：` 及常见诊断/答案标记。
 
 ## 批改与确认后写回
 

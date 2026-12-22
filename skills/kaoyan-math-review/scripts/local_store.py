@@ -25,6 +25,8 @@ import json
 import os
 import re
 import tempfile
+import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -32,10 +34,19 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _load_active_profile():
-    candidates = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -49,7 +60,7 @@ def _load_active_profile():
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict):
                 return cfg, p.resolve()
         except (OSError, json.JSONDecodeError):
@@ -58,6 +69,8 @@ def _load_active_profile():
 
 
 def _resolve_store_dir() -> Path:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_dir = os.environ.get("KAOYAN_MATH_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -99,17 +112,77 @@ HEAD = """# 数学错题库（纯本地）
 """
 
 
+def canon_ident(ident: str) -> str:
+    return (ident or "").replace("\\|", "|").strip()
+
+
 def key(r):
-    return (r.get("题目标识") or "").replace("\\|", "|").strip() or r.get("url") or ""
+    return canon_ident(r.get("题目标识") or "") or (r.get("url") or "")
 
 
-def body_name(ident):
-    """Map question identity to a filesystem-safe Markdown filename."""
-    return re.sub(r'[\\/:*?"<>|]', "_", ident.replace("\\|", "|").replace("|", "~")).strip() + ".md"
+def legacy_body_name(ident: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "_", canon_ident(ident).replace("|", "~")).strip() + ".md"
+
+
+def body_name(ident: str) -> str:
+    """Collision-free deterministic Markdown filename derived from canonical question identity."""
+    c = canon_ident(ident)
+    stem = re.sub(r'[\\/:*?"<>|]', "_", c.replace("|", "~")).strip()
+    h = hashlib.sha256(c.encode("utf-8")).hexdigest()[:8]
+    return f"{stem}__{h}.md"
+
+
+def resolve_existing_body_path(folder: Path, ident: str, all_idents: list[str] | set[str] | None = None) -> Path | None:
+    hashed = folder / body_name(ident)
+    if hashed.is_file():
+        return hashed
+    old_name = legacy_body_name(ident)
+    old = folder / old_name
+    if old.is_file():
+        if all_idents is not None:
+            colliders = {canon_ident(x) for x in all_idents if legacy_body_name(x) == old_name}
+            if len(colliders) > 1:
+                return None
+        return old
+    return None
 
 
 def report_name(page_id: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "_", page_id.strip()) + ".md"
+
+
+def _norm_text(s: str) -> str:
+    return s.replace("\r\n", "\n").replace("\r", "\n").rstrip()
+
+
+def _all_snapshot_idents(snap: dict) -> list[str]:
+    return [canon_ident(key(r)) for t in snap.get("tables", []) for r in t.get("rows", []) if key(r)]
+
+
+@contextmanager
+def _store_lock(root: Path, timeout_s: float = 3.0):
+    root.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".store.lock"
+    deadline = time.monotonic() + timeout_s
+    fd = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"无法获取本地错题库写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            lock_path.unlink()
+        except OSError:
+            pass
 
 
 def norm_exam(raw: str | None) -> str:
@@ -213,6 +286,7 @@ def set_score(root: Path, a):
 
 def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
     files = {"记录快照.json": json.dumps(snap, ensure_ascii=False, indent=2) + "\n"}
+    all_idents = _all_snapshot_idents(snap)
     index = [HEAD]
     for t in snap["tables"]:
         buf = io.StringIO()
@@ -221,16 +295,23 @@ def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
         for r in t["rows"]:
             w.writerow([cell(r.get(c)) for c in COLS])
         files[t["name"] + ".csv"] = buf.getvalue()
+
+        def _row_md_line(r: dict) -> str:
+            k = key(r)
+            b_resolved = resolve_existing_body_path(root / "正文" / "错题", k, all_idents)
+            b_link_name = b_resolved.name if b_resolved else body_name(k)
+            s_resolved = resolve_existing_body_path(root / "正文" / "题干", k, all_idents)
+            s_link_name = s_resolved.name if s_resolved else body_name(k)
+            stem_col = f"[题干](<正文/题干/{s_link_name}>)" if (s_resolved is not None or cell(r.get("题干"))) else "-"
+            return (
+                f"| {cell(r.get('题号'))} | {cell(r.get('卷种')) or '-'} | {cell(r.get('模块'))} | {cell(r.get('章节'))} | "
+                f"{cell(r.get('错误类型'))} | {cell(r.get('掌握等级'))} | [复盘](<正文/错题/{b_link_name}>) | {stem_col} |\n"
+            )
+
         index.append(
             f"\n## {t['name']}\n\n共 {len(t['rows'])} 条。[打开表格]({t['name']}.csv)\n\n"
             "| 题号 | 卷种 | 模块 | 章节 | 错误类型 | 掌握等级 | 正文 | 题干 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n"
-            + "".join(
-                f"| {cell(r.get('题号'))} | {cell(r.get('卷种')) or '-'} | {cell(r.get('模块'))} | {cell(r.get('章节'))} | "
-                f"{cell(r.get('错误类型'))} | {cell(r.get('掌握等级'))} | [复盘](<正文/错题/{body_name(key(r))}>) | "
-                + (f"[题干](<正文/题干/{body_name(key(r))}>)" if (root / "正文" / "题干" / body_name(key(r))).is_file() or cell(r.get("题干")) else "-")
-                + " |\n"
-                for r in t["rows"]
-            )
+            + "".join(_row_md_line(r) for r in t["rows"])
         )
     files["索引.md"] = "".join(index) + "\n"
     root.mkdir(parents=True, exist_ok=True)
@@ -248,13 +329,32 @@ def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
 
 def check(root: Path, snap: dict) -> int:
     bad = 0
+    all_idents = _all_snapshot_idents(snap)
+    legacy_groups: dict[str, set[str]] = {}
+    for ident in all_idents:
+        legacy_groups.setdefault(legacy_body_name(ident), set()).add(ident)
+    for lname, idents in sorted(legacy_groups.items()):
+        if len(idents) <= 1:
+            continue
+        for sub in ("错题", "题干"):
+            legacy_file = root / "正文" / sub / lname
+            if not legacy_file.is_file():
+                continue
+            unmigrated = sorted(i for i in idents if not (root / "正文" / sub / body_name(i)).is_file())
+            if unmigrated:
+                print(
+                    f"命名碰撞：正文/{sub}/{lname} 被多个未迁移题目标识共享（{', '.join(unmigrated)}），"
+                    "已保留原文件，请核对后分别写入哈希防撞文件名"
+                )
+                bad += 1
     for t in snap.get("tables", []):
         for r in t.get("rows", []):
-            name = body_name(key(r))
-            if not (root / "正文" / "错题" / name).exists():
+            k = key(r)
+            name = body_name(k)
+            if resolve_existing_body_path(root / "正文" / "错题", k, all_idents) is None:
                 print(f"缺正文：{t['name']} {cell(r.get('题目'))} → 正文/错题/{name}")
                 bad += 1
-            if cell(r.get("题干")) and not (root / "正文" / "题干" / name).exists():
+            if cell(r.get("题干")) and resolve_existing_body_path(root / "正文" / "题干", k, all_idents) is None:
                 print(f"缺题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{name}")
                 bad += 1
             rep = cell(r.get("最近报告"))
@@ -266,6 +366,139 @@ def check(root: Path, snap: dict) -> int:
     return bad
 
 
+def _norm_cmp_row(raw_props: dict | None, stable: str) -> dict[str, str]:
+    n = norm_row(raw_props or {})
+    if not n.get("题目标识"):
+        n["题目标识"] = canon_ident(stable)
+    out: dict[str, str] = {}
+    for c in COLS:
+        v = n.get(c)
+        if c == "高价值题":
+            if isinstance(v, bool):
+                out[c] = "true" if v else "false"
+            else:
+                s = cell(v).strip().lower()
+                out[c] = "true" if s in {"true", "1", "yes"} else ("false" if s in {"false", "0", "no"} else "")
+        elif c == "复盘次数":
+            s = cell(v).strip()
+            out[c] = str(int(s)) if s.isdigit() else s
+        elif c in {"date:首次复盘:start", "date:最近复盘:start"}:
+            out[c] = cell(v).strip()[:10]
+        elif c == "date:首次复盘:is_datetime":
+            out[c] = "0" if out.get("date:首次复盘:start") else ""
+        elif c == "date:最近复盘:is_datetime":
+            out[c] = "0" if out.get("date:最近复盘:start") else ""
+        else:
+            out[c] = cell(v).strip()
+    return out
+
+
+def _rows_equal(cur: dict[str, str], target: dict[str, str]) -> tuple[bool, list[str]]:
+    diffs: list[str] = []
+    for c in COLS:
+        if c == "url" and not target.get("url"):
+            continue
+        if cur.get(c, "") != target.get(c, ""):
+            diffs.append(f"{c}({cur.get(c, '')!r} != {target.get(c, '')!r})")
+    return (not diffs), diffs
+
+
+def _row_to_live_props(row: dict) -> dict:
+    raw_causes = row.get("深层错因")
+    if isinstance(raw_causes, list):
+        causes = [str(x).strip() for x in raw_causes if str(x).strip()]
+    else:
+        causes = [x.strip() for x in re.split(r"[；;]", cell(raw_causes)) if x.strip()]
+    raw_cnt = row.get("复盘次数")
+    try:
+        cnt = int(str(raw_cnt).strip()) if cell(raw_cnt).strip() else 0
+    except ValueError:
+        cnt = 0
+    raw_hv = row.get("高价值题")
+    hv = raw_hv if isinstance(raw_hv, bool) else (cell(raw_hv).strip().lower() in {"true", "1", "yes"})
+    first_d = cell(row.get("date:首次复盘:start") or row.get("首次复盘")).strip()[:10] or None
+    last_d = cell(row.get("date:最近复盘:start") or row.get("最近复盘")).strip()[:10] or None
+    props = {
+        "题目": cell(row.get("题目")),
+        "题目标识": key(row),
+        "模块": cell(row.get("模块")),
+        "章节": cell(row.get("章节")),
+        "题号": cell(row.get("题号")),
+        "来源页": cell(row.get("来源页")),
+        "错误类型": cell(row.get("错误类型")),
+        "深层错因": causes,
+        "掌握等级": cell(row.get("掌握等级")),
+        "重复状态": cell(row.get("重复状态")) or None,
+        "高价值题": hv,
+        "首次复盘": first_d,
+        "最近复盘": last_d,
+        "复盘次数": cnt,
+        "核心诊断": cell(row.get("核心诊断")),
+        "最近报告": cell(row.get("最近报告")) or None,
+        "错因机制指纹": cell(row.get("错因机制指纹")),
+    }
+    if cell(row.get("卷种")):
+        props["卷种"] = cell(row.get("卷种"))
+    if cell(row.get("题干")):
+        props["题干"] = cell(row.get("题干"))
+    return props
+
+
+def export_live(root: Path, output_path: Path, keys: list[str] | None, summary_ids: list[str] | None) -> None:
+    snap_path = root / "记录快照.json"
+    snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
+    all_idents = _all_snapshot_idents(snap)
+    by_key: dict[str, dict] = {}
+    for t in snap.get("tables", []):
+        for r in t.get("rows", []):
+            k = key(r)
+            if k:
+                by_key[k] = r
+    target_keys = [canon_ident(k) for k in keys if canon_ident(k)] if keys is not None else sorted(by_key)
+    rows_out: dict[str, list[dict]] = {}
+    for k in target_keys:
+        r = by_key.get(k)
+        if r is None:
+            rows_out[k] = []
+            continue
+        bpath = resolve_existing_body_path(root / "正文" / "错题", k, all_idents)
+        body_text = _norm_text(bpath.read_text(encoding="utf-8-sig")) if bpath else ""
+        url = cell(r.get("url")) or cell(r.get("来源页")) or f"local:{body_name(k)}"
+        rows_out[k] = [{
+            "page_id": f"local:{k}",
+            "title": cell(r.get("题目")) or k,
+            "url": url,
+            "parent_id": "local-math-store",
+            "properties": _row_to_live_props(r),
+            "body": body_text,
+        }]
+    pages_out: dict[str, dict] = {}
+    for sid in (summary_ids or []):
+        sid_clean = sid.strip()
+        if not sid_clean:
+            continue
+        rpath = root / "正文" / "报告" / report_name(sid_clean)
+        body_text = _norm_text(rpath.read_text(encoding="utf-8-sig")) if rpath.is_file() else ""
+        pages_out[sid_clean] = {
+            "page_id": sid_clean,
+            "title": sid_clean,
+            "url": f"local:正文/报告/{report_name(sid_clean)}",
+            "parent_id": "local-math-store",
+            "properties": {},
+            "body": body_text,
+        }
+    live = {
+        "schema_signature": "local-math-store-v1",
+        "database_page_id": "local-math-store",
+        "new_row_defaults": {},
+        "rows": rows_out,
+        "pages": pages_out,
+        "readonly_page_ids": [],
+    }
+    _atomic_write_text(output_path, json.dumps(live, ensure_ascii=False, indent=2) + "\n")
+    print(f"EXPORTED LIVE: rows={len(rows_out)} pages={len(pages_out)} path={output_path}")
+
+
 def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     content = {k: v for k, v in manifest.items() if k != "manifest_hash"}
@@ -273,83 +506,198 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
     if manifest.get("manifest_hash") and manifest.get("manifest_hash") != digest:
         raise SystemExit("manifest_hash 校验失败：manifest 在生成后被篡改")
 
-    snap_path = root / "记录快照.json"
-    snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
-    snap["scope"] = "local-only"
-    tables = {t["name"]: t for t in snap.get("tables", [])}
+    import sys
+    with _store_lock(root):
+        snap_path = root / "记录快照.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
+        snap["scope"] = "local-only"
+        tables = {t["name"]: t for t in snap.get("tables", [])}
+        all_idents = _all_snapshot_idents(snap)
 
-    # Build lookup of existing rows across all tables so updates stay in place.
-    existing_loc: dict[str, tuple[str, dict]] = {}
-    for tname, t in tables.items():
-        for r in t.get("rows", []):
-            existing_loc[key(r)] = (tname, r)
+        existing_loc: dict[str, tuple[str, dict]] = {}
+        for tname, t in tables.items():
+            for r in t.get("rows", []):
+                existing_loc[key(r)] = (tname, r)
 
-    body_dir = root / "正文" / "错题"
-    stem_dir = root / "正文" / "题干"
-    report_dir = root / "正文" / "报告"
+        body_dir = root / "正文" / "错题"
+        stem_dir = root / "正文" / "题干"
+        report_dir = root / "正文" / "报告"
 
-    written_bodies: list[Path] = []
-    written_stems: list[Path] = []
-    written_reports: list[Path] = []
+        # Atomic pre-check of ALL operations before touching any file.
+        plans: list[dict] = []
+        conflicts: list[str] = []
+        for op in manifest.get("operations", []):
+            kind = op.get("kind")
+            expected = op.get("expected") or {}
+            before = op.get("before")
+            if kind in {"row", "transfer"}:
+                stable = canon_ident(op.get("stable_key") or key(expected.get("properties") or {}))
+                if not stable:
+                    raise SystemExit("manifest row/transfer 操作缺少 stable_key")
+                exp_props = dict(expected.get("properties") or {})
+                exp_cmp = _norm_cmp_row(exp_props, stable)
+                exp_row = norm_row(exp_props)
+                if not exp_row.get("题目标识"):
+                    exp_row["题目标识"] = stable
+                exp_body = _norm_text(str(expected.get("body") or ""))
+                exp_stem = _norm_text(cell(exp_props.get("题干") or exp_row.get("题干")))
 
-    for op in manifest.get("operations", []):
-        kind = op.get("kind")
-        expected = op.get("expected") or {}
-        if kind in {"row", "transfer"}:
-            stable = op.get("stable_key") or key(expected.get("properties") or {})
-            if not stable:
-                raise SystemExit("manifest row/transfer 操作缺少 stable_key")
-            raw_props = dict(expected.get("properties") or {})
-            row = norm_row(raw_props)
-            if not row.get("题目标识"):
-                row["题目标识"] = stable
-            tname = existing_loc[stable][0] if stable in existing_loc else default_table
-            t = tables.setdefault(tname, {"name": tname, "rows": []})
-            if stable in existing_loc and existing_loc[stable][0] == tname:
-                target_row = existing_loc[stable][1]
-                target_row.update({k: v for k, v in row.items() if not (k == "url" and not v)})
-            else:
-                t["rows"].append(row)
-                existing_loc[stable] = (tname, row)
-            # Persist mistake review body idempotently
-            bpath = body_dir / body_name(stable)
-            btext = str(expected.get("body") or "").rstrip() + "\n"
-            _atomic_write_text(bpath, btext)
-            written_bodies.append(bpath)
-            # Persist pure stem file strictly separately (zero solution/diagnosis)
-            stem_val = cell(raw_props.get("题干") or row.get("题干"))
-            if stem_val:
-                spath = stem_dir / body_name(stable)
-                _atomic_write_text(spath, stem_val.rstrip() + "\n")
-                written_stems.append(spath)
-        elif kind == "summary":
-            page_id = op.get("key") or expected.get("page_id") or "summary"
-            rpath = report_dir / report_name(str(page_id))
-            rtext = str(expected.get("body") or "").rstrip() + "\n"
-            _atomic_write_text(rpath, rtext)
-            written_reports.append(rpath)
+                cur_row_raw = existing_loc[stable][1] if stable in existing_loc else None
+                cur_cmp = _norm_cmp_row(cur_row_raw, stable) if cur_row_raw is not None else None
+                cur_body_path = resolve_existing_body_path(body_dir, stable, all_idents)
+                cur_body = _norm_text(cur_body_path.read_text(encoding="utf-8-sig")) if cur_body_path else None
+                cur_stem_path = resolve_existing_body_path(stem_dir, stable, all_idents)
+                cur_stem = _norm_text(cur_stem_path.read_text(encoding="utf-8-sig")) if cur_stem_path else None
 
-    snap["tables"] = [tables[n] for n in TABLES if n in tables]
-    _write_store_snapshot(root, snap)
+                # Already applied?
+                row_matches_exp = cur_cmp is not None and _rows_equal(cur_cmp, exp_cmp)[0]
+                body_matches_exp = cur_body == exp_body
+                stem_matches_exp = (not exp_stem) or (cur_stem == exp_stem)
+                if row_matches_exp and body_matches_exp and stem_matches_exp:
+                    plans.append({"action": "skip", "kind": kind, "stable": stable})
+                    continue
 
-    # Disk readback verification
-    for p in written_bodies + written_stems + written_reports:
-        if not p.is_file() or p.stat().st_size == 0:
-            raise SystemExit(f"落盘读回失败：{p}")
-    saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8"))
-    bad = check(root, saved_snap)
-    if bad:
-        raise SystemExit(f"manifest 落盘后自检发现 {bad} 项问题")
-    print(f"MANIFEST APPLIED: rows/transfers={len(written_bodies)} stems={len(written_stems)} reports={len(written_reports)}")
+                # Safe to apply from `before`?
+                if before is None:
+                    if cur_row_raw is None and cur_body_path is None and (not exp_stem or cur_stem_path is None):
+                        plans.append({
+                            "action": "apply", "kind": kind, "stable": stable,
+                            "row": exp_row, "body": exp_body, "stem": exp_stem,
+                            "old_body_path": None, "old_stem_path": None,
+                        })
+                    else:
+                        reasons = []
+                        if cur_row_raw is not None:
+                            reasons.append(f"当前已存在记录（掌握={cur_cmp.get('掌握等级')}, 次数={cur_cmp.get('复盘次数')}, 最近={cur_cmp.get('date:最近复盘:start')}）")
+                        if cur_body_path is not None:
+                            reasons.append(f"当前已存在正文文件 {cur_body_path.name}")
+                        if exp_stem and cur_stem_path is not None:
+                            reasons.append(f"当前已存在题干文件 {cur_stem_path.name}")
+                        conflicts.append(f"{stable}（新建冲突）：" + "；".join(reasons))
+                else:
+                    bef_props = dict(before.get("properties") or {})
+                    bef_cmp = _norm_cmp_row(bef_props, stable)
+                    bef_body = _norm_text(str(before.get("body") or ""))
+                    bef_stem = _norm_text(cell(bef_props.get("题干")))
+                    if cur_cmp is None:
+                        conflicts.append(f"{stable}（更新冲突）：本地已不存在基线记录")
+                        continue
+                    row_ok, row_diffs = _rows_equal(cur_cmp, bef_cmp)
+                    body_ok = (cur_body == bef_body)
+                    stem_ok = (not bef_stem) or (cur_stem is None) or (cur_stem == bef_stem)
+                    if row_ok and body_ok and stem_ok:
+                        plans.append({
+                            "action": "apply", "kind": kind, "stable": stable,
+                            "row": exp_row, "body": exp_body, "stem": exp_stem,
+                            "old_body_path": cur_body_path, "old_stem_path": cur_stem_path,
+                        })
+                    else:
+                        reasons = []
+                        if not row_ok:
+                            reasons.append("字段已变：" + ", ".join(row_diffs))
+                        if not body_ok:
+                            reasons.append("正文与基线不一致（可能已有更新复盘或手写备注）")
+                        if not stem_ok:
+                            reasons.append("题干与基线不一致")
+                        conflicts.append(f"{stable}（冲突，拒绝覆盖）：" + "；".join(reasons))
+            elif kind == "summary":
+                page_id = str(op.get("key") or expected.get("page_id") or "summary")
+                rpath = report_dir / report_name(page_id)
+                exp_text = _norm_text(str(expected.get("body") or ""))
+                cur_text = _norm_text(rpath.read_text(encoding="utf-8-sig")) if rpath.is_file() else None
+                if cur_text == exp_text:
+                    plans.append({"action": "skip", "kind": kind, "page_id": page_id})
+                    continue
+                if before is None:
+                    if cur_text is None:
+                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text})
+                    else:
+                        conflicts.append(f"summary:{page_id}（新建冲突）：报告文件已存在")
+                else:
+                    bef_text = _norm_text(str(before.get("body") or ""))
+                    if (cur_text or "") == bef_text:
+                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text})
+                    else:
+                        conflicts.append(f"summary:{page_id}（冲突，拒绝覆盖）：报告正文已与基线不一致")
+
+        if conflicts:
+            print("CONFLICT: 检测到版本冲突或已有后续修改，已中止并保持本地全部文件原状：", file=sys.stderr)
+            for msg in conflicts:
+                print(f"  - {msg}", file=sys.stderr)
+            raise SystemExit(2)
+
+        to_apply = [p for p in plans if p["action"] == "apply"]
+        skipped = sum(1 for p in plans if p["action"] == "skip")
+        if not to_apply:
+            print(f"MANIFEST ALREADY APPLIED: skipped={skipped}")
+            return
+
+        written_bodies: list[Path] = []
+        written_stems: list[Path] = []
+        written_reports: list[Path] = []
+        superseded_legacy: list[Path] = []
+
+        for item in to_apply:
+            if item["kind"] in {"row", "transfer"}:
+                stable = item["stable"]
+                row = item["row"]
+                tname = existing_loc[stable][0] if stable in existing_loc else default_table
+                t = tables.setdefault(tname, {"name": tname, "rows": []})
+                if stable in existing_loc and existing_loc[stable][0] == tname:
+                    target_row = existing_loc[stable][1]
+                    target_row.update({k: v for k, v in row.items() if not (k == "url" and not v)})
+                else:
+                    t["rows"].append(row)
+                    existing_loc[stable] = (tname, row)
+                bpath = body_dir / body_name(stable)
+                _atomic_write_text(bpath, item["body"] + "\n")
+                written_bodies.append(bpath)
+                old_bp = item.get("old_body_path")
+                if old_bp is not None and old_bp.resolve() != bpath.resolve():
+                    superseded_legacy.append(old_bp)
+                if item["stem"]:
+                    spath = stem_dir / body_name(stable)
+                    _atomic_write_text(spath, item["stem"] + "\n")
+                    written_stems.append(spath)
+                    old_sp = item.get("old_stem_path")
+                    if old_sp is not None and old_sp.resolve() != spath.resolve():
+                        superseded_legacy.append(old_sp)
+            elif item["kind"] == "summary":
+                rpath = report_dir / report_name(item["page_id"])
+                _atomic_write_text(rpath, item["body"] + "\n")
+                written_reports.append(rpath)
+
+        snap["tables"] = [tables[n] for n in TABLES if n in tables]
+        _write_store_snapshot(root, snap)
+
+        for p in written_bodies + written_stems + written_reports:
+            if not p.is_file() or p.stat().st_size == 0:
+                raise SystemExit(f"落盘读回失败：{p}")
+        saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8"))
+        bad = check(root, saved_snap)
+        if bad:
+            raise SystemExit(f"manifest 落盘后自检发现 {bad} 项问题")
+        for old_p in superseded_legacy:
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        print(
+            f"MANIFEST APPLIED: rows/transfers={len(written_bodies)} skipped={skipped} "
+            f"stems={len(written_stems)} reports={len(written_reports)}"
+        )
 
 
 def main():
     ap = argparse.ArgumentParser(description="维护纯本地数学错题库（CSV + Markdown + JSON）")
-    ap.add_argument("--manifest", help="应用 review_bundle.py 生成的 manifest.json（原子幂等落盘）")
+    ap.add_argument("--manifest", help="应用 review_bundle.py 生成的 manifest.json（原子并发校验落盘）")
+    ap.add_argument("--export-live", help="从本地错题库导出 review_bundle.py 使用的 live.json")
+    ap.add_argument("--keys", help="配合 --export-live 指定逗号分隔的题目标识（缺省导出全部）")
+    ap.add_argument("--summary-ids", help="配合 --export-live 指定逗号分隔的报告 ID")
     ap.add_argument("--target-table", choices=TABLES, default="数学错题复盘记录", help="--manifest 新建行的目标表")
     ap.add_argument("--table", action="append", default=[], help="表名=结果文件，可重复")
     ap.add_argument("--replace", action="store_true", help="整表替换本地记录（仅明确要求时）")
-    ap.add_argument("--check", action="store_true", help="检查缺失的正文、题干或报告")
+    ap.add_argument("--check", action="store_true", help="检查缺失的正文、题干、报告或命名碰撞")
     ap.add_argument("--score", nargs=4, metavar=("年份", "下限", "上限", "批改日期"), help="写入真题整卷估分")
     ap.add_argument("--exam", help="卷种：数学一 / 数学二 / 数学三 / 数学（默认读取 profile.json）")
     ap.add_argument("--basis", help="估分依据，如各题型得分区间")
@@ -360,6 +708,11 @@ def main():
     root = Path(a.store_dir)
     if a.score:
         set_score(root, a)
+        return
+    if a.export_live:
+        keys = a.keys.split(",") if a.keys is not None else None
+        sids = a.summary_ids.split(",") if a.summary_ids else None
+        export_live(root, Path(a.export_live), keys, sids)
         return
     if a.manifest:
         apply_manifest(root, Path(a.manifest), a.target_table)

@@ -12,7 +12,7 @@ description: 辅导与拆解考研政治第 34–38 题主观材料分析题（�
 - 仓库内置 34 套模板基线：`presets/politics/essay-2027/recitation-handbook.md`（统一编号 `34-1`～`38-7`；单技能拷贝时若未附带该文件，请按下方方式指定或直接粘贴模板）
 - 方法论、六大设问动作与路由索引：[methodology-and-index.md](references/methodology-and-index.md)
 - 模板精准检索脚本：[lookup_template.py](scripts/lookup_template.py)
-- **加载与降级顺序**：`--handbook <路径>` → 环境变量 `KAOYAN_POLITICS_ESSAY_HANDBOOK` → 活动 `profile.json` 的 `presets.politics_essay` → 仓库 `presets/politics/essay-2027/recitation-handbook.md` → 本技能 `references/recitation-handbook.md`。若均未找到，降级为按 [methodology-and-index.md](references/methodology-and-index.md) 的四层结构与设问动作直接拆题，并提示用户导入手册。
+- **加载与降级顺序**：`--handbook <路径>` → 环境变量 `KAOYAN_POLITICS_ESSAY_HANDBOOK` → 活动 `profile.json` 的 `presets.politics_essay` → 仓库 `presets/politics/essay-2027/recitation-handbook.md` → 本技能 `references/recitation-handbook.md`。若均未找到或无终端环境，降级为按 [methodology-and-index.md](references/methodology-and-index.md) 的设问四要素、材料脱抄与四层结构直接拆题，**严禁杜撰模板编号**，严格限定在用户指定的小问范围，不扩写未询问的小问，并提示用户可导入手册。
 - **职责分工**：
   - `kaoyan-politics`：第 1–33 题单选/多选错题复盘与本地台账。
   - `politics-examiner`：真题命题规律、高频考点、条件边界与变式研究。

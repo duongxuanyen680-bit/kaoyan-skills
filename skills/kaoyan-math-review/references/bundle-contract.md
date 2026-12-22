@@ -5,20 +5,28 @@
 ## 命令
 以下路径相对本技能目录，实际运行将所有 JSON 与预览文件参数换成隔离临时目录下的路径。
 ```text
-python -X utf8 scripts/review_bundle.py gate batch.json
-python -X utf8 scripts/review_bundle.py manifest --bundle batch.json --live live.json --output manifest.json
-python -X utf8 scripts/review_bundle.py preview --manifest manifest.json --output preview.md
-python -X utf8 scripts/review_bundle.py reconcile --manifest manifest.json --actual actual.json
-python -X utf8 scripts/review_bundle.py self-test
+python -B -X utf8 scripts/local_store.py --export-live live.json [--keys "标识1,标识2"] [--summary-ids "报告ID"]
+python -B -X utf8 scripts/review_bundle.py gate batch.json
+python -B -X utf8 scripts/review_bundle.py manifest --bundle batch.json --live live.json --output manifest.json
+python -B -X utf8 scripts/review_bundle.py preview --manifest manifest.json --output preview.md
+python -B -X utf8 scripts/local_store.py --manifest manifest.json [--target-table 数学真题错题复盘记录]
+python -B -X utf8 scripts/review_bundle.py reconcile --manifest manifest.json --actual actual.json
+python -B -X utf8 scripts/review_bundle.py self-test
 ```
-validate 是 gate 的别名。reconcile 非零退出意味着未完成或冲突，不可报告保存成功。
+validate 是 gate 的别名。`local_store.py --manifest` 会加 `.store.lock` 文件锁并在写入前整批核对每项目标：与 `expected` 一致视为已应用幂等跳过，与 `before` 一致才允许写入，其余情况报冲突并保持全库原状不回退。`reconcile` 非零退出意味着未完成或冲突，不可报告保存成功。
+
+## 纯本地完整闭环示例
+
+1. **空库首次录入**：先用 `local_store.py --export-live live.json --keys "练习册|第1题"` 生成空基线（`rows["练习册|第1题"] == []`），编写 `batch.json`（`event="new"`，`prior_attempts=[]`，`write=true`），依次执行 `gate` → `manifest` → `preview`。
+2. **确认保存与重启回读**：向用户展示 `preview.md`，取得明确确认后执行 `local_store.py --manifest manifest.json`。脚本写入哈希防撞文件名（`正文/错题/<规范名>__<hash8>.md` 与 `正文/题干/<规范名>__<hash8>.md`）、三张 CSV、`记录快照.json` 与 `索引.md`，并执行磁盘回读与 `--check`。重新打开会话后，再次运行 `local_store.py --check` 或 `--export-live` 即可完整恢复状态。
+3. **第二次复盘**：运行 `local_store.py --export-live live-d2.json --keys "练习册|第1题"`（自动把 `复盘次数` 转为整数、`深层错因` 转为数组、`高价值题` 转为布尔、`首次复盘`/`最近复盘` 转为 `YYYY-MM-DD`，并读取最新正文），把原观察放入 `prior_attempts` 后执行 `gate` → `manifest` → `preview` → 确认 → `--manifest`。若误重放第 1 天的旧 `manifest.json`，脚本会识别冲突并拒绝覆盖第 2/3 天进度。
 
 ## 批次正文与本地 Markdown 格式
 
-- 使用当前入口同目录的脚本和合约。两套脚本的协议名称相同，时间、深讲及换行处理不同，不能互换临时批次或清单。若历史粒度不足、同日有多次真实作答且无法无损表达，保留原始证据，暂停冲突记录并说明，不编时刻、不挪日期、不把不同作答并成一次。
+- 使用当前入口同目录的脚本和合约。若历史粒度不足、同日有多次真实作答且无法无损表达，保留原始证据，暂停冲突记录并说明，不编时刻、不挪日期、不把不同作答并成一次。
 - 校验器的可见文字字段禁用反引号。简单行内数学用 `$x^2$`，分式、积分、矩阵等复杂公式用独立的 `$$…$$`，中文说明写在公式外。指纹与数据库属性保留纯文本。
 - 正文使用标准 Markdown 与原生 LaTeX（`$...$` 与 `$$...$$`）。在 `live`、`old_entry`、`actual` 中保持同一种公式写法，避免读回比对失配。
-- 对脚本生成的相邻段落沿用单换行。表格中只处理已核实由连接器引入的单元格排版换行。保留原生公式、表格和页面引用，回读检查其实际块类型。
+- 对脚本生成的相邻段落沿用单换行。保留原生公式、表格和页面引用，回读检查其实际内容。
 
 ## batch.json
 顶层：
@@ -28,8 +36,8 @@ validate 是 gate 的别名。reconcile 非零退出意味着未完成或冲突�
 可仅含 questions、仅 summaries、或 questions + transfers；普通正确新题 write=false 仍可作迁移证据。
 
 每个 question：
-- key、title、module（高等数学／线性代数）、chapter、stem、feedback、old_cause_change、next_action。
-- write：是否拟保存该题；source：page_id、page_title、question_label、url（HTTPS）。未映射时 write=false，可先反馈。保存前主智能体必须实读来源，确认唯一题目；程序按相同规范计算稳定标识。
+- key、title、module（高等数学／线性代数／概率论与数理统计）、chapter、stem、feedback、old_cause_change、next_action。
+- write：是否拟保存该题；source：page_id、page_title、question_label、url（支持本地相对/绝对路径或 HTTP(S) URL，禁止空白以及 `javascript:` / `data:`）。未映射时 write=false，可先反馈。保存前主智能体必须实读来源，确认唯一题目；程序按相同规范计算稳定标识。
 - observation：attempt_at（北京日期 YYYY-MM-DD，不记具体时刻）、outcome（独立做对／提示后做对／蒙对／做错／卡住／证据不足／未提交）、no_hints、key_steps_complete、verified（三者布尔）、evidence（具体作答依据）。日期未知时采用首次确认本次作答的日期，不冒称真实做题日期；重试和同次补充必须保留该值。
 - prior_attempts：从实时原题历史提取的 observation 列表，每次逻辑作答只出现一次。旧记录不能证明无提示和完整过程时不计为独立过关。history_complete 表示全部相关历史已读，不能因缺字段省略一次失败。历史传输验证不作为原题重做插入列表。
 - event：new 或 correction。correction 必须保留原 attempt_at，prior_attempts 包含被更正原观察，old_entry 是该次完整、确认归本 skill 管理的原正文段。new 必须是新作答；不确定是补充还是重做时先问一句，不用文件名变化猜测。
@@ -54,13 +62,13 @@ complete_paper 默认 false；为 true 时需 inventory_verified=true 且 expect
 old_entry 是完整已确认 skill 受管区，首次追加用空字符串。后续提交应是合并后的完整归纳，不是仅新增题的片段；保留未更新题和用户内容。来源和覆盖对应正文仍需主智能体核对，校验器不能从任意自然语言证明语义正确。
 
 ## live.json 与 actual.json
-主智能体统一把连接器返回的全部字段转为规范语义值（选择→名称、富文本→全文、日期→YYYY-MM-DD、URL→字符串、空→null），正文保留完整内容及顺序。后续采用同一规范，不能用搜索摘要、截断正文或伪造哈希充当快照。
-snapshot 的字段恰为 page_id、title、url、parent_id、properties（包括所有现存属性）、body（完整规范正文）。未知用户属性同样保留。原生公式与块结构另由连接器回读检查，不能仅据 Markdown 称视觉验证通过。
+纯本地工作流推荐直接运行 `python -B scripts/local_store.py --export-live live.json --keys "稳定标识1,稳定标识2"` 生成 `live.json`，避免手工转换日期、列表和布尔值出错。如对接外部存储，则由主智能体统一把返回值转为规范语义值（选择→名称、富文本→全文、日期→YYYY-MM-DD、URL/路径→字符串、空→null），正文保留完整内容及顺序。
+snapshot 的字段恰为 page_id、title、url、parent_id、properties（包括所有现存属性）、body（完整规范正文）。未知用户属性同样保留。
 
 live：
-- schema_signature：原实时 schema 的规范哈希；database_page_id 为既有数据库父页面 ID。
+- schema_signature：本地库为 `"local-math-store-v1"`（外部库为其 schema 规范哈希）；database_page_id 为本地标识 `"local-math-store"`（外部库为父页面 ID）。
 - rows：每个待写稳定标识映射至精确查询结果数组（0／1／多条），零条也必须明确提供。既有行必须含全部原 workflow 属性，空字段也以 null 保留。
-- new_row_defaults：可选，用实时 schema 建立新行的完整默认属性值；若有用户额外列需包含其空值／默认值，使创建后完整回读可以精确比较，不新增或修改这些列。
+- new_row_defaults：可选，用 schema 建立新行的默认属性值；若有用户额外列需包含其空值／默认值。
 - pages：每个归纳页 ID 映射完整 snapshot；只允许更新已存在页面。
 - readonly_page_ids：只读比较行，不含已在本批预览中列出的迁移目标。
 所有来源映射、旧受管段所有权和历史证据必须先核实，缺口只暂缓相关目标，记录在预览说明中。

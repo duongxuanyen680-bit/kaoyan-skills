@@ -15,10 +15,23 @@ HEADER_RE = re.compile(r"^###\s+\[(3[4-8]-\d)\]\s+(.+)$")
 
 
 def _load_profile_handbook() -> Path | None:
-    candidates = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        val = (cfg.get("presets") or {}).get("politics_essay")
+        if val:
+            target = Path(str(val)).expanduser()
+            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
+        return None
+    candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -32,7 +45,7 @@ def _load_profile_handbook() -> Path | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
         val = (cfg.get("presets") or {}).get("politics_essay") if isinstance(cfg, dict) else None
@@ -43,6 +56,8 @@ def _load_profile_handbook() -> Path | None:
 
 
 def resolve_default_handbook() -> Path | None:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_profile_handbook()
     env_path = os.environ.get("KAOYAN_POLITICS_ESSAY_HANDBOOK")
     if env_path:
         return Path(env_path).expanduser()

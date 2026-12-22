@@ -27,11 +27,20 @@ MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "�
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
-    candidates: list[Path] = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
         try:
@@ -53,6 +62,8 @@ def _load_active_profile() -> tuple[dict, Path] | None:
 
 
 def resolve_default_csv() -> tuple[Path | None, str, str | None]:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_csv = os.environ.get("KAOYAN_MATH_INDEX_CSV")
     if env_csv:
         return Path(env_csv).expanduser(), "env", None

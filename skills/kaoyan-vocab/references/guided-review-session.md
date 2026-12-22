@@ -4,14 +4,14 @@ Use this state machine for daily due-word review and exact date-batch review. Th
 
 ## Resolve and select
 
-- Daily review: run `python scripts/review.py select --daily --count 0 --due-only --format tsv`.
+- Daily review: run `python scripts/review.py select --daily --count 0 --due-only --format tsv` (explicit `--count 0` returns every matching due word; omitting `--count` uses `defaults.vocab_batch_size` from `profile.json`).
 - Date batch: resolve the local date and run `python scripts/review.py select --count 0 --added-date YYYY-MM-DD --format tsv`.
 - The TSV fields `word, meaning, level, error_types` usually suffice for routing. Use a focused CSV lookup or `--format json` when an example, source, collocation or exact review state changes the assessment. Keep selection fields hidden during the quiz.
 - Keep exact date batches separate from due, updated, or unprocessed words. Report an empty selection instead of substituting another batch.
 - For daily review, include every due word. Risk ranking controls the order only. Split any total into consecutive 10-word first-pass batches, so 35 words become `10 + 10 + 10 + 5`.
 - Limit the selection only when the user explicitly asks for a quick review, a fixed word count, or a time-limited session. State the reduced target before asking questions.
 
-Fix the selected list and session ID. Track target count, first-pass position, three result counts, problem words, repair attempts and total recorded attempts. On resume, reconcile the original list with `review_log.csv` by session, normalized word and phase. Re-running due selection can drop already graded words and change the scope. If the original list cannot be recovered, clarify the missing scope before treating it as complete.
+Fix the selected list and session ID. Track target count, first-pass position, three result counts, problem words, repair attempts and total recorded attempts. On interrupt or resume, report exact progress (for example: `今天到期 35 个，首轮完成 20 个，剩 15 个，回炉待处理 3 个。下次从第 21 个继续。`), reconcile the fixed list with `review_log.csv` by session, normalized word and phase, and never re-score already graded first-pass words. Distinguish unanswered items (keep pending), missed answers (`missed`), and hedged answers marked with `?` (`uncertain`). Re-running due selection can drop already graded words and change the scope. If the original list cannot be recovered, clarify the missing scope before treating it as complete.
 
 ## Mandatory sequence
 

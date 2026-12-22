@@ -340,17 +340,21 @@ def run():
         mpath = tmp / "manifest.json"
         mpath.write_text(json.dumps(prob_manifest, ensure_ascii=False), encoding="utf-8")
         empty_store = tmp / "empty-math-db"
+        (empty_store / "正文" / "报告").mkdir(parents=True)
+        (empty_store / "正文" / "报告" / "paper.md").write_text("试卷原页。\n", encoding="utf-8")
         ls = Path(r.__file__).with_name("local_store.py")
+        import hashlib
+        hashed = f"source~第 1 题__{hashlib.sha256(prob_key.encode('utf-8')).hexdigest()[:8]}.md"
         m1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
         assert m1.returncode == 0, m1.stdout + m1.stderr
-        # Body, pure stem, report must ALL exist automatically without manual creation
-        assert (empty_store / "正文" / "错题" / "source~第 1 题.md").is_file()
-        assert (empty_store / "正文" / "题干" / "source~第 1 题.md").is_file()
-        assert "完整推导" not in (empty_store / "正文" / "题干" / "source~第 1 题.md").read_text(encoding="utf-8")
+        # Body, pure stem, report must ALL exist automatically under collision-free hashed filenames
+        assert (empty_store / "正文" / "错题" / hashed).is_file()
+        assert (empty_store / "正文" / "题干" / hashed).is_file()
+        assert "完整推导" not in (empty_store / "正文" / "题干" / hashed).read_text(encoding="utf-8")
         assert (empty_store / "正文" / "报告" / "paper.md").is_file()
         # Re-apply manifest idempotently
         m2 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
-        assert m2.returncode == 0, m2.stdout + m2.stderr
+        assert m2.returncode == 0 and "ALREADY APPLIED" in m2.stdout, m2.stdout + m2.stderr
         snap = json.loads((empty_store / "记录快照.json").read_text(encoding="utf-8"))
         assert len(snap["tables"][0]["rows"]) == 1
         assert snap["tables"][0]["rows"][0]["date:首次复盘:start"] == "2026-09-09"

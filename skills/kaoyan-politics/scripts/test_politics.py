@@ -214,6 +214,43 @@ class PoliticsLocalTests(unittest.TestCase):
         self.upsert(self.record())
         self.assertIn("马原", self.run_cli("stats") + self.run_cli("weak", "--by", "concept", "--top", "3"))
 
+    def test_custom_workbook_coexists_and_update_redo_warns(self):
+        # Issue #4 P2-2: copying valid 肖1000 record and changing only source + batch_id works,
+        # and custom workbooks coexist with 肖1000 on the same chapter + question number.
+        xiao = self.record(
+            batch_id="xiao-1", source_kind="肖1000", source="肖1000", paper_no="",
+            source_chapter="第一章", mapped_unit="1. 导论", question_no=1, lesson="肖1000教训",
+        )
+        custom_copied = dict(xiao, batch_id="custom-1", source="自编习题集", lesson="自编书教训")
+        custom_omitted = dict(
+            xiao, batch_id="custom-2", source="腿姐刷题计划", source_kind="", lesson="腿姐教训",
+        )
+        self.upsert(xiao, custom_copied, custom_omitted)
+        qs = self.read_csv("questions.csv")
+        self.assertEqual(len(qs), 3)
+        by_src = {q["source"]: q for q in qs}
+        self.assertEqual(by_src["肖1000"]["source_kind"], "肖1000")
+        self.assertEqual(by_src["自编习题集"]["source_kind"], "习题集")
+        self.assertEqual(by_src["腿姐刷题计划"]["source_kind"], "习题集")
+        self.run_cli("validate", "--scope", "data")
+
+        # Issue #4 P2-3: update-redo warns and export-summary flags status_only_redo without inventing lessons.
+        upd_out = self.run_cli("update-redo", "--question-id", by_src["肖1000"]["question_id"], "--status", "重做仍错")
+        self.assertIn("export-summary", upd_out)
+        exp_out = self.run_cli("export-summary")
+        self.assertIn("items=0", exp_out)
+        self.assertIn("status_only_redo=1", exp_out)
+        summary_md = (self.root / "data/summary.md").read_text(encoding="utf-8")
+        self.assertIn("待补录重做证据", summary_md)
+        self.assertNotIn("**肖1000教训**", summary_md)
+        # Full redo upsert enters formal summary
+        redo = dict(xiao, batch_id="xiao-redo-1", attempt_type="redo", redo_status="重做仍错", lesson="完整重做教训")
+        self.upsert(redo)
+        exp_out2 = self.run_cli("export-summary")
+        self.assertIn("items=1", exp_out2)
+        self.assertIn("status_only_redo=0", exp_out2)
+        self.assertIn("**完整重做教训**", (self.root / "data/summary.md").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

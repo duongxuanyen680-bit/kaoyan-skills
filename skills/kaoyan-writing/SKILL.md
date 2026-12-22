@@ -47,20 +47,20 @@ python -X utf8 scripts/essay_check.py <文件> --part A|B [--exam en1|en2]
 
 交付方式（按 [page-annotation.md](references/page-annotation.md) 版式）：
 
-1. **对话或本地习作文件（主交付）**：用户指定了本地 `.md` 习作文件时，在原文下方追加 `## 批改 · <日期>` 段（原文一字不改）；仅在对话里提交时直接在对话中输出全部五节（问题标注、逐句修改建议、修改稿、高分范文与亮点说明、下次练习重点）。
+1. **对话或本地习作文件（主交付）**：用户说“只估分”“只看，别存”或类似只读要求时，仅在对话中给出估分、依据与建议，**同时保持原习作文件与 `records.csv` 完全不变**。只有用户明确允许修改原稿时，才在本地 `.md` 习作原文下方追加 `## 批改 · <日期>` 段（原文一字不改）。改原稿与写入统计表分别确认、分别执行。
 2. **摘要**：估分（注明是练习估计、非官方阅卷）、字数与各段、问题清单（最多 8 条，含类型码与依据）、下次练习重点。
 
 ## 记录与薄弱点统计
 
-纯本地记录文件位置发现顺序：`KAOYAN_WRITING_DATA_DIR`（兼容 `WRITING_DATA_DIR`）→ 活动 `profile.json` 的 `paths.writing_dir` → 本技能下 `data/records.csv`。一篇习作一行：
+纯本地记录文件位置发现顺序：`KAOYAN_WRITING_DATA_DIR`（兼容 `WRITING_DATA_DIR`）→ 活动 `profile.json` 的 `paths.writing_dir` → 本技能下 `data/records.csv`。显式指定 `KAOYAN_PROFILE` 且路径不存在或无效时直接报错停止，绝不回退默认库。一篇习作一行：
 
-1. 批改末尾列出拟记录内容（年份、Part、模板、词数、估分、问题类型码、下次重点），请用户确认或修正。
-2. 确认后运行：
+1. 批改末尾一次列明目标库路径、变更前后及证据（年份、Part、模板、词数、估分、问题类型码、下次重点），取得用户明确确认后再执行写入。
+2. 确认后运行（`--score` 接受数字或 `X/Y` 形式并自动规范化）：
 
 ```bash
 python -X utf8 scripts/records.py add --year 2024 --part B --template 5 --words 176 --score 13 --issues "数据事实;句式重复" --focus "先算倍数再选句" --source "essays/2024-partB.md"
 ```
 
-   自拟题 `--year` 写“自拟”；无模板练习 `--template` 可写 `none`；脚本拒绝未知问题类型码并提示重复问题。
+   自拟题 `--year` 写“自拟”；无模板练习 `--template` 可写 `none`；脚本拒绝未知问题类型码和非法分数并提示重复问题。写入后回读并说明成功、跳过、失败各几项；无终端环境时仅输出可复制待导入行，不宣称已保存。
 3. 查询历史与薄弱点：`python -X utf8 scripts/records.py stats [--part A|B] [--last N]`。
 4. 测试脚本时请将 `KAOYAN_WRITING_DATA_DIR` 指向临时目录，不要写入真实记录。

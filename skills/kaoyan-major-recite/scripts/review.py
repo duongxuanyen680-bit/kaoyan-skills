@@ -19,10 +19,19 @@ STRUCT_FIELDS = ("exam_code", "source", "year", "paper", "question_no", "subques
 
 
 def _load_active_profile():
-    candidates = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -36,7 +45,7 @@ def _load_active_profile():
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict):
                 return cfg, p.resolve()
         except (OSError, json.JSONDecodeError):
@@ -45,6 +54,8 @@ def _load_active_profile():
 
 
 def _resolve_store_path():
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_dir = os.environ.get("KAOYAN_MAJOR_DATA_DIR")
     if env_dir:
         return str(Path(env_dir).expanduser() / "recite-store.json")
@@ -355,11 +366,33 @@ def execute(store, request):
                                     "raw": request.get("raw", "其余任务已完成且无问题")})
         require(entries, "没有可登记反馈")
         active = {e["id"]: e for e in effective_events(store)}
-        plan_versions = {t["id"]: t["version"] for t in store["plans"][request["plan_id"]]["tasks"]} if request.get("plan_id") else {}
+        plan_id = request.get("plan_id")
+        plan_obj = None
+        plan_versions = {}
+        plan_task_ids = set()
+        if plan_id:
+            require(plan_id in store["plans"], f"找不到计划：{plan_id}")
+            plan_obj = store["plans"][plan_id]
+            plan_versions = {t["id"]: t["version"] for t in plan_obj["tasks"]}
+            plan_task_ids = set(plan_versions)
         recorded = []
         for i, item in enumerate(entries):
             q = store["questions"][item["id"]]
+            if "expected_version" in item and item["expected_version"] is not None:
+                exp_ver = item["expected_version"]
+                require(type(exp_ver) is int and exp_ver > 0, "expected_version 必须是正整数")
+                require(
+                    exp_ver == q["version"],
+                    f"题目 {item['id']} 答案版本已变化（基线 v{exp_ver}，当前 v{q['version']}），请先对照新版答案再登记",
+                )
             require(plan_versions.get(item["id"], q["version"]) == q["version"], "计划答案版本已变化")
+            is_extra = False
+            if plan_id and item["id"] not in plan_task_ids:
+                require(
+                    item.get("extra") is True,
+                    f"题目 {item['id']} 不在计划 {plan_id} 中；若为主动加练请省略 plan_id 或显式标注 extra=true",
+                )
+                is_extra = True
             require(q.get("state") not in {"待核对", "暂停"}, "暂停或待核对题不能登记为正常复习")
             require(when >= q["changed_on"], "不能把旧日期反馈用于新答案版本")
             rating = item["rating"]
@@ -371,16 +404,24 @@ def execute(store, request):
                 target = active.get(replaced)
                 require(target and (target["qid"], target["date"], target["version"]) ==
                         (item["id"], when, q["version"]), "修正必须指向同题同日同版本有效事件")
+            if is_extra:
+                source_tag = "extra"
+            elif plan_id:
+                source_tag = "plan"
+            else:
+                source_tag = item.get("source") if isinstance(item.get("source"), str) and item.get("source") else "adhoc"
             event = {"id": batch + ":" + str(i), "qid": item["id"], "version": q["version"],
                      "date": when, "rating": rating, "complete": item["complete"],
                      "issue": item.get("issue", ""), "raw": item.get("raw", request.get("raw", "")),
-                     "supersedes": replaced}
+                     "supersedes": replaced, "source": source_tag}
+            if plan_id and not is_extra:
+                event["plan_id"] = plan_id
             store["events"].append(event)
             if "minutes" in item:
                 positive(item["minutes"])
                 if item["complete"]:
                     q["minutes"] = item["minutes"]
-            recorded.append({"id": item["id"], "event_id": event["id"]})
+            recorded.append({"id": item["id"], "event_id": event["id"], "source": source_tag})
         store["batches"][batch] = fingerprint
         return {"recorded": recorded}
     if op == "export-md":

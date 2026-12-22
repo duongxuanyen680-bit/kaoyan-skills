@@ -198,7 +198,64 @@ def main():
         # Idempotent re-migrate
         assert run(["migrate"], mig_env).returncode == 0
 
-    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/migration/en2-variant/stats/trend)")
+        # Issue #3.2 regression: replay original error JSONL preserves redo_status (both 重做已对 and 重做仍错)
+        rep_db = tmp / "replay-db"
+        rep_env = {"KAOYAN_READING_DATA_DIR": str(rep_db), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        rep_att = tmp / "rep-att.jsonl"
+        rep_att.write_text(
+            json.dumps({"attempt_id": "att-r1", "exam": "en2", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-01"}, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        assert run(["upsert-attempt", "--input", str(rep_att)], rep_env).returncode == 0
+        rep_err_omitted = tmp / "rep-err-omitted.jsonl"
+        rep_err_omitted.write_text(
+            json.dumps({
+                "attempt_id": "att-r1", "exam": "en2", "year": "2024", "module": "阅读", "unit": "Text 1", "variant": "",
+                "item": "21", "item_type": "细节题", "root_cause": "定位", "detail_cause": "定位偏", "result": "做错",
+                "lesson": "回原文", "date": "2026-10-01",
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        rep_err_explicit_init = tmp / "rep-err-init.jsonl"
+        rep_err_explicit_init.write_text(
+            json.dumps({
+                "attempt_id": "att-r1", "exam": "en2", "year": "2024", "module": "阅读", "unit": "Text 1", "variant": "",
+                "item": "21", "item_type": "细节题", "root_cause": "定位", "detail_cause": "定位偏", "result": "做错",
+                "lesson": "回原文", "date": "2026-10-01", "redo_status": "未重做",
+            }, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        assert run(["upsert", "--input", str(rep_err_omitted)], rep_env).returncode == 0
+        for expected_status in ("重做已对", "重做仍错"):
+            assert run(["update-redo", "--exam", "en2", "--year", "2024", "--module", "阅读", "--unit", "Text 1", "--item", "21", "--status", expected_status], rep_env).returncode == 0
+            for replay_file in (rep_err_omitted, rep_err_explicit_init):
+                assert run(["upsert", "--input", str(replay_file)], rep_env).returncode == 0
+                with (rep_db / "errors.csv").open(encoding="utf-8", newline="") as f:
+                    got = list(csv.DictReader(f))[0]["redo_status"]
+                assert got == expected_status, f"replay reverted {expected_status} -> {got}"
+
+        # Issue #4 P1-3 regression: block unilateral attempt mutation and catch cross-metadata corruption in validate
+        for mutate_patch in (
+            {"exam": "en1"},
+            {"year": "2023"},
+            {"unit": "Text 2"},
+        ):
+            bad_att = tmp / "bad-att.jsonl"
+            obj = {"attempt_id": "att-r1", "exam": "en2", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-01", **mutate_patch}
+            bad_att.write_text(json.dumps(obj, ensure_ascii=False) + "\n", encoding="utf-8")
+            mut = run(["upsert-attempt", "--input", str(bad_att)], rep_env)
+            assert mut.returncode != 0 and "禁止单边修改" in mut.stderr, mut.stdout + mut.stderr
+        # Non-identity field update (time_minutes) still allowed
+        ok_att = tmp / "ok-att.jsonl"
+        ok_att.write_text(json.dumps({"attempt_id": "att-r1", "exam": "en2", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-01", "time_minutes": "18"}, ensure_ascii=False) + "\n", encoding="utf-8")
+        assert run(["upsert-attempt", "--input", str(ok_att)], rep_env).returncode == 0
+        # Corrupt attempts.csv directly -> validate must fail
+        att_raw = (rep_db / "attempts.csv").read_text(encoding="utf-8")
+        (rep_db / "attempts.csv").write_text(att_raw.replace("en2", "en1", 1), encoding="utf-8")
+        val_bad = run(["validate"], rep_env)
+        assert val_bad.returncode != 0 and "关联字段不一致" in val_bad.stderr, val_bad.stdout + val_bad.stderr
+
+    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/replay-preserve/link-integrity/migration/en2-variant/stats/trend)")
 
 
 if __name__ == "__main__":

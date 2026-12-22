@@ -19,6 +19,7 @@ description: 分析考研英语（英语一 201 / 英语二 204）真题的命�
   - 大小作文审题与结构：[writing.md](../../presets/english/english1-2009-2025/writing.md)
   - 高价值错题筛选、变式设计与预测边界：[selection-and-variants.md](../../presets/english/english1-2009-2025/selection-and-variants.md)
 - **英语二（204）差异对照**：[english2-differences.md](../../presets/english/english2-notes/english2-differences.md)（分析英二时必读，不混用英一频次或分值；单卷输入时不强做跨年趋势）。
+- **缺失预设或无终端降级**：单独拷贝本技能目录而缺少 `presets/english/`（含英二差异对照）或无法执行脚本时，仍可直接依据用户提供的原文、题干、选项或图片按下方 7 步分析，并明确标注材料范围与缺口，不引用缺失预设里的统计数，单篇材料不推断跨年频次。
 - **自定义材料**：直接把任意年份真题文字、PDF 或图片发在对话中即可分析；无需依赖任何固定本地目录。也可按相同结构自行补充 `presets/english/english2/` 或新年度材料。
 
 ## 七类任务与完成标准

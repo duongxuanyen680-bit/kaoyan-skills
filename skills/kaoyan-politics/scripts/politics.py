@@ -21,10 +21,19 @@ DEFAULT_DATA_ROOT = SKILL_ROOT / "data"
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
-    candidates: list[Path] = []
-    if os.environ.get("KAOYAN_PROFILE"):
-        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-    candidates.append(Path.cwd() / "profile.json")
+    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
     if pointer.is_file():
@@ -38,7 +47,7 @@ def _load_active_profile() -> tuple[dict, Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
             if isinstance(cfg, dict):
                 return cfg, p.resolve()
         except (OSError, json.JSONDecodeError):
@@ -47,6 +56,8 @@ def _load_active_profile() -> tuple[dict, Path] | None:
 
 
 def _resolve_data_root() -> Path:
+    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
+        _load_active_profile()
     env_dir = os.environ.get("KAOYAN_POLITICS_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
@@ -252,7 +263,11 @@ def read_csv_strict(path: Path, fields: list[str]) -> list[dict[str, str]]:
                 raise PoliticsError(f"{path.name} 存在列数不匹配的数据行")
             if legacy:
                 for field in fields:
-                    row.setdefault(field, "肖1000" if field == "source_kind" else "")
+                    if field == "source_kind":
+                        default_kind = "肖1000" if row.get("source") == "肖1000" else "习题集"
+                        row.setdefault(field, default_kind)
+                    else:
+                        row.setdefault(field, "")
         return rows
 
 
@@ -319,8 +334,8 @@ def cmd_migrate(_args: argparse.Namespace) -> int:
     questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
     attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
     for row in questions:
-        if row["source_kind"] == "肖1000" and row["source"] != "肖1000":
-            raise PoliticsError("旧记录包含非肖1000题源，需要先确认其类型")
+        if row.get("source_kind") == "肖1000" and row.get("source") != "肖1000":
+            row["source_kind"] = "习题集"
     legacy = False
     for path, fields in ((QUESTIONS_PATH, QUESTIONS_FIELDS), (ATTEMPTS_PATH, ATTEMPTS_FIELDS)):
         with path.open(encoding="utf-8-sig", newline="") as handle:
@@ -575,21 +590,28 @@ def validate_answer_pattern(
         )
 
 
+VALID_SOURCE_KINDS = {"习题集", "肖1000", "模拟题"}
+
+
 def normalize_record(record: dict) -> dict[str, str]:
     if record.get("confirmed") is not True:
         raise PoliticsError("记录未明确 confirmed=true；不得写入暂定诊断")
     batch_id = required(record, "batch_id")
     source_version = required(record, "source_version")
     source = required(record, "source")
-    source_kind = clean(record.get("source_kind")) or ("肖1000" if source == "肖1000" else "")
-    if source_kind not in {"肖1000", "模拟题"}:
-        raise PoliticsError("source_kind 必须明确为 肖1000 或 模拟题")
+    raw_kind = clean(record.get("source_kind"))
+    if not raw_kind:
+        source_kind = "模拟题" if clean(record.get("paper_no")) else ("肖1000" if source == "肖1000" else "习题集")
+    elif raw_kind not in VALID_SOURCE_KINDS:
+        raise PoliticsError("source_kind 必须为 习题集、肖1000 或 模拟题")
+    elif raw_kind == "肖1000" and source != "肖1000":
+        source_kind = "习题集"
+    else:
+        source_kind = raw_kind
     mock = source_kind == "模拟题"
     paper_no = required(record, "paper_no") if mock else ""
     if mock and not re.search(r"(?:19|20)\d{2}", source_version):
         raise PoliticsError("模拟题 source_version 必须包含经确认的四位资料年份")
-    if not mock and source != "肖1000":
-        raise PoliticsError("肖1000类型的 source 必须为 肖1000")
     subject = required(record, "subject")
     source_chapter = clean(record.get("source_chapter")) if mock else required(record, "source_chapter")
     qtype = required(record, "qtype")
@@ -893,7 +915,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
             errors.append(f"{label}: 无效科目 {row.get('subject')}")
         if row.get("qtype") not in QTYPES:
             errors.append(f"{label}: 无效题型 {row.get('qtype')}")
-        if row.get("source_kind") not in {"肖1000", "模拟题"}:
+        if row.get("source_kind") not in VALID_SOURCE_KINDS:
             errors.append(f"{label}: 无效题源类型")
         if row.get("source_kind") == "模拟题":
             try:
@@ -1171,6 +1193,12 @@ def cmd_update_redo(args: argparse.Namespace) -> int:
     target["last_redo_date"] = redo_date
     write_single_csv_atomic(QUESTIONS_PATH, questions, QUESTIONS_FIELDS)
     print(f"已更新：{args.question_id} -> {args.status} ({redo_date})")
+    if args.status == "重做仍错":
+        print(
+            "提示：update-redo 仅更新重做状态，未记录重做作答证据与教训，因此不会进入 export-summary 总结。"
+            "如需收录到 summary.md，请提交包含 batch_id、my_answer、performance、root_cause、lesson、evidence_paths "
+            "的已确认 redo JSONL 并执行 upsert（attempt_type=redo）。"
+        )
     return 0
 
 
@@ -1179,6 +1207,7 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
     questions = {q["question_id"]: q for q in read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)}
     attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
     grouped: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
+    wrong_redo_qids: set[str] = set()
     for attempt in attempts:
         if attempt["performance"] not in WRONG_PERFORMANCES:
             continue
@@ -1187,6 +1216,14 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
             continue
         if q["source_kind"] == "模拟题" or attempt["attempt_type"] == "redo":
             grouped[q["subject"]].append((q, attempt))
+            if attempt["attempt_type"] == "redo":
+                wrong_redo_qids.add(attempt["question_id"])
+    status_only_redo = [
+        q for q in questions.values()
+        if q["source_kind"] != "模拟题"
+        and q["redo_status"] == "重做仍错"
+        and q["question_id"] not in wrong_redo_qids
+    ]
     lines = [
         "# 考研政治错题一句话教训总结",
         "",
@@ -1215,10 +1252,18 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
     if total == 0:
         lines.append("当前暂无符合收录条件的错题教训。")
         lines.append("")
+    if status_only_redo:
+        lines.append("## 待补录重做证据（未计入总结）")
+        lines.append("")
+        lines.append("以下习题集题目仅通过 `update-redo` 标为“重做仍错”，缺少 `attempt_type=redo` 的作答证据，未计入正式总结（请补交 `batch_id`、`my_answer`、`performance`、`root_cause`、`lesson`、`evidence_paths`）：")
+        lines.append("")
+        for q in sorted(status_only_redo, key=lambda item: item["question_id"]):
+            lines.append(f"- `{q['question_id']}`（{q['confirmed_concept']}）")
+        lines.append("")
     out_path = Path(args.output) if args.output else (DATA_DIR / "summary.md")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines), encoding="utf-8", newline="")
-    print(f"EXPORT_SUMMARY: items={total} path={out_path}")
+    print(f"EXPORT_SUMMARY: items={total} status_only_redo={len(status_only_redo)} path={out_path}")
     return 0
 
 

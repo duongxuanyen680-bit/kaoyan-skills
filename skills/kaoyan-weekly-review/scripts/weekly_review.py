@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import os
 import re
@@ -31,6 +32,9 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
 
 DEFAULT_MATH_MODULE_QUOTAS = {
     "高等数学": 5,
@@ -129,22 +133,30 @@ def normalize_math_module(raw: str) -> str:
 
 
 def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | None:
-    candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit).expanduser())
-    else:
-        if os.environ.get("KAOYAN_PROFILE"):
-            candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
-        candidates.append(Path.cwd() / "profile.json")
-        pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
-        pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
-        if pointer.is_file():
-            try:
-                data = json.loads(pointer.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("profile_path"):
-                    candidates.append(Path(data["profile_path"]).expanduser())
-            except (OSError, json.JSONDecodeError):
-                pass
+    target_raw = (explicit or "").strip() if explicit is not None else ""
+    if not target_raw:
+        target_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    if target_raw:
+        p = Path(target_raw).expanduser()
+        if not p.is_file():
+            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+        if not isinstance(cfg, dict):
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return cfg, p.resolve()
+    candidates: list[Path] = [Path.cwd() / "profile.json"]
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
     for p in candidates:
         if not p.is_file():
             continue
@@ -184,8 +196,34 @@ def read_csv_rows(path: Path) -> list[dict[str, str]]:
         return [dict(r) for r in csv.DictReader(fh)]
 
 
+def canon_ident(ident: str) -> str:
+    return ident.replace("\\|", "|").strip()
+
+
+def legacy_body_name(ident: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "_", canon_ident(ident).replace("|", "~")).strip() + ".md"
+
+
 def body_name(ident: str) -> str:
-    return re.sub(r'[\\/:*?"<>|]', "_", ident.replace("\\|", "|").replace("|", "~")).strip() + ".md"
+    c = canon_ident(ident)
+    stem = re.sub(r'[\\/:*?"<>|]', "_", c.replace("|", "~")).strip()
+    h = hashlib.sha256(c.encode("utf-8")).hexdigest()[:8]
+    return f"{stem}__{h}.md"
+
+
+def resolve_existing_body_path(folder: Path, ident: str, all_idents: set[str] | list[str] | None = None) -> Path | None:
+    hashed = folder / body_name(ident)
+    if hashed.is_file():
+        return hashed
+    old_name = legacy_body_name(ident)
+    old = folder / old_name
+    if old.is_file():
+        if all_idents is not None:
+            colliders = {canon_ident(x) for x in all_idents if legacy_body_name(x) == old_name}
+            if len(colliders) > 1:
+                return None
+        return old
+    return None
 
 
 def extract_strict_stem_block(md_text: str) -> str:
@@ -207,19 +245,18 @@ def extract_strict_stem_block(md_text: str) -> str:
     return candidate
 
 
-def extract_math_stem(store_dir: Path, ident: str, row: dict[str, Any]) -> str:
+def extract_math_stem(store_dir: Path, ident: str, row: dict[str, Any], all_idents: set[str] | list[str] | None = None) -> str:
     """Strict independent stem allowlist; never filters review bodies backwards."""
-    bname = body_name(ident)
-    stem_file = store_dir / "正文" / "题干" / bname
-    if stem_file.is_file():
+    stem_file = resolve_existing_body_path(store_dir / "正文" / "题干", ident, all_idents)
+    if stem_file is not None:
         txt = stem_file.read_text(encoding="utf-8-sig").strip()
         if txt and not has_spoiler(txt):
             return txt
     row_stem = clean(row.get("题干"))
     if row_stem and not has_spoiler(row_stem):
         return row_stem
-    body_path = store_dir / "正文" / "错题" / bname
-    if body_path.is_file():
+    body_path = resolve_existing_body_path(store_dir / "正文" / "错题", ident, all_idents)
+    if body_path is not None:
         strict = extract_strict_stem_block(body_path.read_text(encoding="utf-8-sig"))
         if strict:
             return strict
@@ -295,9 +332,25 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     output_dir = getattr(args, "output_dir", None)
     out_resolved = Path(output_dir).expanduser().resolve() if output_dir else (resolve_path(paths_cfg.get("weekly_output_dir")) or (Path.cwd() / "weekly-reviews"))
 
+    ep = cfg.get("exam_profile") or {}
+    raw_math_exam = clean(ep.get("math"))
+    math_exam = MATH_EXAM_ALIASES.get(raw_math_exam, raw_math_exam) if raw_math_exam else ""
+    raw_en_exam = clean(ep.get("english"))
+    en_exam = EN_EXAM_ALIASES.get(raw_en_exam, raw_en_exam) if raw_en_exam else ""
+    cli_filter = getattr(args, "filter_current_exam", None)
+    filter_current_exam = bool(cli_filter) if cli_filter is not None else bool(weekly_cfg.get("filter_current_exam", False))
+
     return {
         "enabled": enabled_for_quiz,
         "writing_enabled": "writing" in set(cfg.get("enabled_subjects") or []),
+        "exam_profile": {
+            "math": math_exam or None,
+            "english": en_exam or None,
+            "major_name": clean(ep.get("major_name")) or None,
+            "school": clean(ep.get("school")) or None,
+            "target_year": ep.get("target_year"),
+        },
+        "filter_current_exam": filter_current_exam,
         "timezone": tz_name,
         "quotas": quotas,
         "cooldown_days": max(0, cooldown_days),
@@ -349,6 +402,8 @@ def load_math(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
                 rows.append(r)
     if not rows:
         return "empty", []
+    all_idents = [clean(r.get("题目标识")).replace("\\|", "|") or clean(r.get("url")) for r in rows]
+    all_idents = [x for x in all_idents if x]
     items: list[dict[str, Any]] = []
     for r in rows:
         ident = clean(r.get("题目标识")).replace("\\|", "|") or clean(r.get("url"))
@@ -360,10 +415,10 @@ def load_math(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
         if mastery == "A｜稳定掌握":
             continue
         recur = clean(r.get("重复状态"))
-        prompt_text = extract_math_stem(store_dir, ident, r)
-        bname = body_name(ident)
-        has_stem = (store_dir / "正文" / "题干" / bname).is_file()
-        has_body = (store_dir / "正文" / "错题" / bname).is_file()
+        prompt_text = extract_math_stem(store_dir, ident, r, all_idents)
+        stem_path = resolve_existing_body_path(store_dir / "正文" / "题干", ident, all_idents)
+        body_path = resolve_existing_body_path(store_dir / "正文" / "错题", ident, all_idents)
+        source_ref = stem_path.name if stem_path else (body_path.name if body_path else clean(r.get("来源页")))
         items.append({
             "uid": f"math:{exam}|{ident}",
             "subject": f"math:{module}",
@@ -373,7 +428,7 @@ def load_math(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
             "chapter": clean(r.get("章节")) or module,
             "prompt": prompt_text,
             "answer_note": f"卷种：{exam}；掌握等级：{mastery or '未标'}；历史诊断：{clean(r.get('核心诊断')) or '见本地错题正文'}；错误类型：{clean(r.get('错误类型')) or '未标'}。",
-            "source_ref": bname if (has_stem or has_body) else clean(r.get("来源页")),
+            "source_ref": source_ref,
             "sort_key": (0 if recur == "仍在重复" else 1, MASTERY_RANK.get(mastery, 3), clean(r.get("date:最近复盘:start")) or "0000-00-00", exam, ident),
         })
     return ("ok", items) if items else ("empty", [])
@@ -502,6 +557,8 @@ def load_major(store_path: Path | None, ref_date: date) -> tuple[str, list[dict[
         worst_recent = max((MAJOR_RATINGS.get(e.get("rating", ""), 0) for e in evs), default=0)
         items.append({
             "uid": f"major:{qid}",
+            "question_id": qid,
+            "answer_version": q.get("version"),
             "subject": "major",
             "title": clean(q.get("title")) or qid,
             "prompt": f"**{clean(q.get('title')) or qid}**（{clean(q.get('chapter'))}｜{clean(q.get('kind'))}）\n\n{clean(q.get('question'))}",
@@ -527,6 +584,14 @@ def collect_inventory(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
             inventory[name] = {"status": "disabled", "count": 0, "items": []}
             continue
         status, items = fn()
+        if cfg.get("filter_current_exam") and status == "ok":
+            ep = cfg.get("exam_profile") or {}
+            if name == "math" and ep.get("math"):
+                items = [it for it in items if MATH_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam"))) == ep["math"]]
+            elif name == "reading" and ep.get("english"):
+                items = [it for it in items if EN_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam"))) == ep["english"]]
+            if not items:
+                status = "empty"
         inventory[name] = {"status": status, "count": len(items), "items": items}
     return inventory
 
@@ -574,9 +639,27 @@ def make_plan(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
         sections[bucket] = [{k: v for k, v in c.items() if k != "sort_key"} for c in chosen]
         selected_ids.extend(c["uid"] for c in chosen)
 
+    ep = cfg.get("exam_profile") or {}
+    includes_other_exams = False
+    for b_items in sections.values():
+        for it in b_items:
+            if it.get("subject", "").startswith("math:") and ep.get("math"):
+                it_ex = MATH_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam")))
+                if it_ex and it_ex != ep["math"]:
+                    includes_other_exams = True
+            elif it.get("subject") == "reading_passages" and ep.get("english"):
+                it_ex = EN_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam")))
+                if it_ex and it_ex != ep["english"]:
+                    includes_other_exams = True
+    skipped_modules = [k for k, v in inventory.items() if v["status"] in {"empty", "unavailable"}]
+
     return {
         "schema": "kaoyan-weekly-review-v3",
         "generated_date": ref_date.isoformat(),
+        "exam_profile": ep,
+        "filter_current_exam": bool(cfg.get("filter_current_exam", False)),
+        "includes_other_exams": includes_other_exams,
+        "skipped_modules": skipped_modules,
         "cooldown_days": cfg["cooldown_days"],
         "skipped_in_cooldown": skipped_cooldown,
         "status_by_module": {k: {"status": v["status"], "available": v["count"]} for k, v in inventory.items()},
@@ -636,6 +719,31 @@ def render_page(plan: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
+def _norm_block(text: str) -> str:
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
+    anchors = list(ITEM_ANCHOR_RE.finditer(question_part))
+    result: list[tuple[str, str]] = []
+    for idx, m in enumerate(anchors):
+        uid = m.group(1).replace("--&gt;", "-->")
+        start = m.end()
+        end = len(question_part)
+        tail = question_part[start:]
+        boundary = re.search(r"^(?:##\s|###\s|---\s*$)", tail, re.M)
+        if boundary:
+            end = start + boundary.start()
+        body = _norm_block(question_part[start:end])
+        result.append((uid, body))
+    return result
+
+
 def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
     errs: list[str] = []
     if ANSWER_DIVIDER not in page_text:
@@ -646,6 +754,7 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
         errs.append(f"题面区泄露答案/诊断字段：{hit}")
 
     section_uids: list[str] = []
+    expected_items: list[tuple[str, str, str]] = []
     expected_headings: list[tuple[str, str]] = []
     for bucket, _ in _ordered_buckets(manifest):
         items = manifest.get("sections", {}).get(bucket, [])
@@ -656,6 +765,7 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
             else:
                 section_uids.append(uid)
             expected_headings.append((str(idx), clean(item.get("title"))))
+            expected_items.append((str(idx), uid, _norm_block(str(item.get("prompt") or ""))))
 
     if len(section_uids) != len(set(section_uids)):
         errs.append("manifest sections 中存在重复 uid")
@@ -678,7 +788,8 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
         if extra_in_selected:
             errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra_in_selected)}")
 
-    found_uids = [m.group(1).replace("--&gt;", "-->") for m in ITEM_ANCHOR_RE.finditer(question_part)]
+    anchor_bodies = _extract_anchor_bodies(question_part)
+    found_uids = [uid for uid, _ in anchor_bodies]
     if found_uids or manifest.get("schema") == "kaoyan-weekly-review-v3":
         if found_uids != section_uids:
             missing_on_page = sorted(set(section_uids) - set(found_uids))
@@ -691,6 +802,14 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
                 errs.append("题面区存在重复锚点条目")
             if not missing_on_page and not extra_on_page and len(found_uids) == len(set(found_uids)):
                 errs.append("题面区锚点顺序与 manifest 不一致")
+        else:
+            for (idx_s, uid, exp_prompt), (_, actual_body) in zip(expected_items, anchor_bodies):
+                if not exp_prompt:
+                    errs.append(f"manifest 第 {idx_s} 题（{uid}）题干为空")
+                elif not actual_body:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文为空")
+                elif actual_body != exp_prompt:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
 
     found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
     if found_headings != expected_headings:
@@ -980,7 +1099,48 @@ def run_self_test() -> int:
         em_resolved = resolve_config(argparse.Namespace(config=str(empty_mod_cfg), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "em-out"), quotas=None, cooldown_days=14))
         assert em_resolved["enabled"] == set()
 
-    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor checks, exclusive filenames, cooldown)")
+        # Issue #4 P2-4 regression: emptied or swapped prompt body fails validate_pair naming exact item
+        emptied_page = dup_title_page.replace("题干A", "", 1)
+        emp_errs = validate_pair(dup_title_p, emptied_page)
+        assert any("m:A" in e and "正文为空" in e for e in emp_errs), emp_errs
+        swapped_page = dup_title_page.replace("题干A", "__TMP__", 1).replace("题干B", "题干A", 1).replace("__TMP__", "题干B", 1)
+        swp_errs = validate_pair(dup_title_p, swapped_page)
+        assert any("m:A" in e and "不一致" in e for e in swp_errs), swp_errs
+
+        # Issue #4 P1-2 regression: colliding legacy math idents separated by hashed filenames
+        col_dir = root / "math-col"
+        (col_dir / "正文" / "题干").mkdir(parents=True)
+        (col_dir / "正文" / "题干" / body_name("book/a|第1题")).write_text("求 $x^2$ 的导数。", encoding="utf-8")
+        (col_dir / "正文" / "题干" / body_name("book_a|第1题")).write_text("求 $x^3$ 的导数。", encoding="utf-8")
+        write_json(col_dir / "记录快照.json", {
+            "tables": [{"name": "数学错题复盘记录", "rows": [
+                {"题目": "题A", "题号": "1", "题目标识": "book/a|第1题", "卷种": "数学二", "模块": "高等数学", "掌握等级": "C｜被动理解", "date:最近复盘:start": "2026-10-01"},
+                {"题目": "题B", "题号": "1", "题目标识": "book_a|第1题", "卷种": "数学二", "模块": "高等数学", "掌握等级": "C｜被动理解", "date:最近复盘:start": "2026-10-02"},
+            ]}]
+        })
+        st_col, col_items = load_math(col_dir)
+        assert st_col == "ok" and len(col_items) == 2
+        prompts_by_title = {it["title"]: it["prompt"] for it in col_items}
+        assert "$x^2$" in prompts_by_title["题A"] and "$x^3$" in prompts_by_title["题B"], prompts_by_title
+
+        # Issue #4 P1-4 regression: major manifest carries answer_version
+        major_item = plan1["sections"]["major"][0]
+        assert major_item.get("question_id") == "ITEM-1" and "answer_version" in major_item
+
+        # Issue #4 Part II-5 regression: filter_current_exam filters math/reading while preserving cooldown isolation
+        flt_cfg = root / "flt-profile.json"
+        write_json(flt_cfg, {
+            "enabled_subjects": ["math", "reading"],
+            "exam_profile": {"math": "数学一", "english": "en2"},
+            "paths": {"math_dir": str(math_dir), "reading_dir": str(reading_dir), "weekly_output_dir": str(root / "flt-out")},
+            "weekly_review": {"filter_current_exam": True, "cooldown_days": 14, "quotas": {"math_modules": {"高等数学": 5, "线性代数": 5, "概率论与数理统计": 5}, "reading_passages": 2}},
+        })
+        flt_plan = make_plan(resolve_config(argparse.Namespace(config=str(flt_cfg), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "flt-out"), quotas=None, cooldown_days=14, filter_current_exam=None)), date(2026, 10, 5))
+        assert flt_plan["filter_current_exam"] is True and flt_plan["includes_other_exams"] is False
+        assert flt_plan["sections"].get("math:概率论与数理统计", []) == []  # was 数学三
+        assert len(flt_plan["sections"]["reading_passages"]) == 1 and flt_plan["sections"]["reading_passages"][0]["exam"] == "en2"
+
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, exclusive filenames, cooldown)")
     return 0
 
 
@@ -999,6 +1159,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--output-dir")
         p.add_argument("--quotas", help="JSON 字符串覆盖各模块抽题数量")
         p.add_argument("--cooldown-days", type=int)
+        p.add_argument("--filter-current-exam", action="store_true", default=None, help="仅抽取与 profile.json 当前卷种一致的数学/阅读题目")
         p.add_argument("--now", help="基准日期 YYYY-MM-DD")
 
     p_ins = sub.add_parser("inspect-local", help="只读检查各科本地数据可用性与数量")
