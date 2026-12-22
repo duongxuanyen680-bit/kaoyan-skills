@@ -20,9 +20,10 @@ description: 核对考研数学（数学一 / 数学二 / 数学三）已提交�
 
 ## 纯本地保存与校验
 
-- 默认错题库目录为本技能下 `data/`，强烈建议通过环境变量 `KAOYAN_MATH_DATA_DIR` 或 `--store-dir` 指向用户自己的独立学习目录。结构见 [local-store.md](references/local-store.md)。
+- 存储目录发现顺序：`--store-dir` → `KAOYAN_MATH_DATA_DIR` → 活动 `profile.json` 的 `paths.math_dir` → 本技能下 `data/`。结构见 [local-store.md](references/local-store.md)。
+- 支持 `高等数学`、`线性代数`、`概率论与数理统计`（别名 `概率统计` 自动归一化）三大模块及 `卷种` 字段（`数学一` / `数学二` / `数学三` / `数学`）。
 - 普通、真题、模拟卷按来源分别对应三张 CSV 表（`数学错题复盘记录`、`数学真题错题复盘记录`、`数学模拟卷错题复盘记录`），唯一键保留 `<source-id>|<normalized-question-label>`。
 - 普通正确新题只作归纳或迁移证据；新错题、卡住、蒙对、提示后做对入库须有已确认具体原因，新建行必填深讲 `deep_dive`。本目录脚本使用北京日期 `YYYY-MM-DD`。
 - 完整历史中最近连续两次不同日期独立过关且无剩余机制，可升 A；失误后重评。历史行默认只读。
-- 保存前按 [批次合约](references/bundle-contract.md) 用 `scripts/review_bundle.py` 依次运行 `gate`、`manifest`、`preview`，经用户确认后用 `scripts/local_store.py --table <表名>=<文件>` 保存 CSV/JSON 与 `正文/错题/*.md`，完整真题估分用 `--score` 写入 `真题估分.csv`，最后运行 `--check` 校验正文完整性。
+- 保存前按 [批次合约](references/bundle-contract.md) 用 `scripts/review_bundle.py` 依次运行 `gate`、`manifest`、`preview`，经用户确认后直接运行 `scripts/local_store.py --manifest <manifest.json> [--target-table <表名>]` 完成行数据、`正文/错题/`、独立纯题干 `正文/题干/`、`正文/报告/`、`记录快照.json` 与 `索引.md` 的原子幂等落盘与读回校验；完整真题估分用 `--score <年份> <下限> <上限> <日期> --exam <卷种>` 写入 `真题估分.csv`（按 `(年份, 卷种)` 唯一键共存），最后可随时运行 `--check` 校验完整性。
 - 用户可自行提供任意历年真题 PDF、Markdown 或公式手册放到本地目录作为解题依据，无需预先绑定固定路径。测试请使用隔离临时目录，勿写入真实记录。

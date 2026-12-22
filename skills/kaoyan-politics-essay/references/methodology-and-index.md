@@ -1,6 +1,6 @@
 # Methodology and 34-Template Routing Index
 
-Internalized essay methodology and routing index paired with [recitation-handbook.md](recitation-handbook.md). Users can substitute a newer exam-year handbook via `lookup_template.py --handbook <path>`.
+Internalized essay methodology and routing index paired with `presets/politics/essay-2027/recitation-handbook.md` (optional preset). Users can substitute a newer exam-year handbook via `lookup_template.py --handbook <path>`, `KAOYAN_POLITICS_ESSAY_HANDBOOK`, or `profile.json`.
 
 ## 1. Six-step exam workflow
 

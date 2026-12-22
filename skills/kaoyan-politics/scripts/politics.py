@@ -18,7 +18,49 @@ from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_ROOT = SKILL_ROOT / "data"
-DATA_ROOT = Path(os.environ.get("KAOYAN_POLITICS_DATA_DIR", DEFAULT_DATA_ROOT))
+
+
+def _load_active_profile() -> tuple[dict, Path] | None:
+    candidates: list[Path] = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _resolve_data_root() -> Path:
+    env_dir = os.environ.get("KAOYAN_POLITICS_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        rel = (cfg.get("paths") or {}).get("politics_dir")
+        if rel:
+            target = Path(str(rel)).expanduser()
+            return target if target.is_absolute() else (prof_path.parent / target).resolve()
+    return DEFAULT_DATA_ROOT
+
+
+DATA_ROOT = _resolve_data_root()
 DATA_DIR = DATA_ROOT / "data"
 INBOX_DIR = DATA_ROOT / "inbox"
 PROCESSED_DIR = DATA_ROOT / "processed"

@@ -12,10 +12,65 @@ import tempfile
 from datetime import date, timedelta
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_STORE = str(Path(os.environ.get("KAOYAN_MAJOR_DATA_DIR", SKILL_ROOT / "data")) / "recite-store.json")
 RATINGS = {"熟练": 0, "模糊": 1, "有问题": 2, "忘记": 3}
 KINDS = {"选择题", "简答/论述", "计算", "作图", "其他"}
 STATES = {"未开始", "待复习", "待核对", "暂停"}
+STRUCT_FIELDS = ("exam_code", "source", "year", "paper", "question_no", "subquestion")
+
+
+def _load_active_profile():
+    candidates = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _resolve_store_path():
+    env_dir = os.environ.get("KAOYAN_MAJOR_DATA_DIR")
+    if env_dir:
+        return str(Path(env_dir).expanduser() / "recite-store.json")
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        rel = (cfg.get("paths") or {}).get("major_store")
+        if rel:
+            target = Path(str(rel)).expanduser()
+            return str(target if target.is_absolute() else (prof_path.parent / target).resolve())
+    return str(SKILL_ROOT / "data" / "recite-store.json")
+
+
+def _profile_defaults():
+    loaded = _load_active_profile()
+    defaults = (loaded[0].get("defaults") or {}) if loaded else {}
+    intervals = defaults.get("major_intervals")
+    if not (isinstance(intervals, list) and intervals and all(type(x) is int and x > 0 for x in intervals) and intervals == sorted(set(intervals))):
+        intervals = [1, 3, 7, 14, 30]
+    minutes = defaults.get("major_daily_minutes")
+    if not (type(minutes) in (int, float) and math.isfinite(minutes) and minutes > 0):
+        minutes = 30
+    return intervals, minutes
+
+
+DEFAULT_STORE = _resolve_store_path()
 
 
 def require(ok, message):
@@ -41,8 +96,21 @@ def positive(value):
     return value
 
 
+def question_anchor(q):
+    struct_vals = tuple(str(q.get(f, "")).strip() for f in STRUCT_FIELDS)
+    return (*struct_vals, str(q.get("source_page", "")).strip(), str(q.get("source_key", "")).strip())
+
+
+def compute_item_id(q):
+    struct_vals = [str(q.get(f, "")).strip() for f in STRUCT_FIELDS]
+    if any(struct_vals):
+        return "ITEM-" + digest(list(question_anchor(q)))[:16]
+    return "ITEM-" + digest([q["source_page"], q["source_key"]])[:16]
+
+
 def fresh():
-    return {"schema": 1, "intervals": [1, 3, 7, 14, 30], "binding": {},
+    intervals, _ = _profile_defaults()
+    return {"schema": 1, "intervals": intervals, "binding": {},
             "sources": {}, "questions": {}, "events": [], "plans": {},
             "batches": {}, "synced": {}}
 
@@ -140,22 +208,36 @@ def execute(store, request):
     if op == "upsert":
         when = day(request["date"]).isoformat()
         changed = []
-        anchors = {(q["source_page"], q["source_key"]): key for key, q in store["questions"].items()}
+        allowed_fields = {
+            "id", "source_page", "source_key", "title", "chapter", "kind",
+            "url", "question", "answer", "wrong_choices", "tags", "minutes",
+            "task", "hint", "aid", "suspected", "state", "format_only", "revise",
+            *STRUCT_FIELDS,
+        }
+        anchors = {question_anchor(q): key for key, q in store["questions"].items()}
         for incoming in request.get("questions", []):
-            require(set(incoming) <= {"id", "source_page", "source_key", "title", "chapter", "kind",
-                    "url", "question", "answer", "wrong_choices", "tags", "minutes", "task", "hint",
-                    "aid", "suspected", "state", "format_only"}, "未知题目字段")
-            key = incoming.get("id")
+            require(set(incoming) <= allowed_fields, "未知题目字段")
+            normalized_in = dict(incoming)
+            for sf in STRUCT_FIELDS:
+                if sf in normalized_in and normalized_in[sf] is not None:
+                    normalized_in[sf] = str(normalized_in[sf]).strip()
+            explicit_id = normalized_in.get("id")
+            revise = normalized_in.get("revise", False)
+            require(type(revise) is bool, "revise 需要布尔值")
+            key = explicit_id
             if not key:
-                require(incoming.get("source_page") and incoming.get("source_key"), "新题需要稳定题源定位")
-                key = "ITEM-" + digest([incoming["source_page"], incoming["source_key"]])[:16]
+                require(normalized_in.get("source_page") and normalized_in.get("source_key"), "新题需要稳定题源定位")
+                key = compute_item_id(normalized_in)
             old = store["questions"].get(key)
-            require(old is not None or (incoming.get("source_page") and incoming.get("source_key")),
+            require(old is not None or (normalized_in.get("source_page") and normalized_in.get("source_key")),
                     "新题不能仅凭 ID 创建")
             q = copy.deepcopy(old or {})
-            q.update({k: v for k, v in incoming.items() if k not in {"id", "format_only"}})
+            q.update({k: v for k, v in normalized_in.items() if k not in {"id", "format_only", "revise"}})
             for field in ("source_page", "source_key", "title", "chapter", "kind", "question"):
                 require(isinstance(q.get(field), str) and q[field].strip(), "缺少文本字段：" + field)
+            for sf in STRUCT_FIELDS:
+                if sf in q:
+                    require(isinstance(q[sf], str), "结构化定位字段需要文本：" + sf)
             q.setdefault("url", "")
             require(isinstance(q["url"], str), "来源链接/路径需要文本")
             require(q["kind"] in KINDS and q.get("state", "未开始") in STATES, "题型或状态不合法")
@@ -165,9 +247,9 @@ def execute(store, request):
             require(isinstance(q.get("tags", []), list) and all(isinstance(t, str) for t in q.get("tags", [])),
                     "知识点需要字符串列表")
             require("wrong_choices" not in q or isinstance(q["wrong_choices"], list), "错选需要列表")
-            require(not old or (q["source_page"], q["source_key"]) == (old["source_page"], old["source_key"]),
+            require(not old or question_anchor(q) == question_anchor(old),
                     "题源定位不可静默变更")
-            anchor = (q["source_page"], q["source_key"])
+            anchor = question_anchor(q)
             require(anchors.get(anchor, key) == key, "重复题源")
             anchors[anchor] = key
             q["minutes"] = positive(q.get("minutes", 2 if q["kind"] == "选择题" else 5))
@@ -175,11 +257,13 @@ def execute(store, request):
             if not q["answer"].strip():
                 q["state"] = "待核对"
             content_changed = old and (q["question"], q["answer"]) != (old["question"], old["answer"])
-            formatting = incoming.get("format_only", False)
+            formatting = normalized_in.get("format_only", False)
             require(type(formatting) is bool, "format_only 需要布尔值")
             if formatting and content_changed:
                 require(all("".join(q[f].split()) == "".join(old[f].split()) for f in ("question", "answer")),
                         "仅空白变化可标 format_only；其他更改重新核对")
+            if content_changed and not formatting and not explicit_id and not revise:
+                raise ValueError("同锚点题干或答案不同；若为跨年/跨卷新题请补充 year/paper/question_no/exam_code/source 定位，若为修订原题请传入 id 或设 revise=true")
             if not old or (content_changed and not formatting):
                 q["version"] = old["version"] + 1 if old else 1
                 q["changed_on"] = when
@@ -187,8 +271,8 @@ def execute(store, request):
                     q.setdefault("versions", []).append({k: copy.deepcopy(old[k]) for k in
                                                         ("version", "changed_on", "question", "answer")})
                     for field in ("hint", "aid", "suspected", "task"):
-                        q[field] = incoming.get(field, "")
-                    q["state"] = incoming.get("state", "暂停" if old.get("state") == "暂停" else "未开始") if q["answer"].strip() else "待核对"
+                        q[field] = normalized_in.get(field, "")
+                    q["state"] = normalized_in.get("state", "暂停" if old.get("state") == "暂停" else "未开始") if q["answer"].strip() else "待核对"
             store["questions"][key] = q
             if q != old:
                 changed.append(key)
@@ -209,13 +293,17 @@ def execute(store, request):
             row = {"id": key, "title": q["title"], "url": q["url"],
                    "summary": summarize(store, key, events_by_q.get(key, [])),
                    "version": q["version"], "suspected": q.get("suspected", "")}
+            for sf in STRUCT_FIELDS:
+                if q.get(sf):
+                    row[sf] = q[sf]
             if request.get("include_source"):
                 row.update({k: q.get(k) for k in ("question", "answer", "wrong_choices", "task", "hint", "aid")})
             result.append(row)
         return result
     if op == "plan":
         when = day(request["date"]).isoformat()
-        minutes = positive(request.get("minutes", 30))
+        _, default_minutes = _profile_defaults()
+        minutes = positive(request.get("minutes", default_minutes))
         pid = request["plan_id"]
         require(isinstance(pid, str) and pid, "需要计划 ID")
         rehearsals = request.get("rehearsal_ids", [])
@@ -307,11 +395,11 @@ def execute(store, request):
                 mark = "整题" if t["whole"] else "分段"
                 lines.append(f"{i}. **{t['title']}**（{t['minutes']} 分钟，{mark}） — {t['task']}")
             return {"markdown": "\n".join(lines) + "\n", "plan_id": plan["plan_id"]}
-        lines = ["# 专业课背诵总览", "", "| 题目 | 章节 | 题型 | 状态 | 最近自评 | 下次复习 | 问题日数 |", "| --- | --- | --- | --- | --- | --- | --- |"]
+        lines = ["# 专业课背诵总览", "", "| 题目 | 年份 | 章节 | 题型 | 状态 | 最近自评 | 下次复习 | 问题日数 |", "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for key in sorted(store["questions"]):
             q = store["questions"][key]
             s = summarize(store, key, events_by_q.get(key, []))
-            lines.append(f"| {q['title']} | {q['chapter']} | {q['kind']} | {s['state']} | {s['rating'] or '-'} | {s['next_review']} | {s['problem_count']} |")
+            lines.append(f"| {q['title']} | {q.get('year') or '-'} | {q['chapter']} | {q['kind']} | {s['state']} | {s['rating'] or '-'} | {s['next_review']} | {s['problem_count']} |")
         return {"markdown": "\n".join(lines) + "\n", "count": len(store["questions"])}
     if op == "diff":
         rows = []
@@ -348,7 +436,10 @@ def run(path, request):
     path = Path(path)
     require(isinstance(request, dict), "请求需要 JSON 对象")
     mutating = request.get("op") not in {"inspect", "diff", "export-md"}
-    require(path.parent.is_dir(), "存储目录不存在；先定位已有学习目录")
+    if not mutating and not path.exists():
+        return execute(fresh(), request)
+    if mutating:
+        path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(path.suffix + ".lock")
     locked = False
     try:

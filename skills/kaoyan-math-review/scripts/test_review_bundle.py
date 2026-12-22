@@ -301,10 +301,62 @@ def run():
         (body_dir / "2024-math2~第1题.md").write_text("# 深讲\n\n测试正文。\n", encoding="utf-8")
         c2 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--check"], capture_output=True, text=True, encoding="utf-8")
         assert c2.returncode == 0, c2.stdout + c2.stderr
-        c3 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--score", "2024", "118", "126", "2026-10-11", "--basis", "测试"], capture_output=True, text=True, encoding="utf-8")
+        c3 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--score", "2024", "118", "126", "2026-10-11", "--exam", "数学二", "--basis", "测试"], capture_output=True, text=True, encoding="utf-8")
         assert c3.returncode == 0 and (store / "真题估分.csv").exists(), c3.stdout + c3.stderr
         assert not (store / "真题估分.csv").read_bytes().startswith(b"\xef\xbb\xbf")
-    checks.append("pure-local store save, BOM-free CSV, score, and body check")
+        # Same-year Math I and Math II scores must coexist without overwriting
+        c4 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(store), "--score", "2024", "105", "115", "2026-10-12", "--exam", "数学一", "--basis", "数一测试"], capture_output=True, text=True, encoding="utf-8")
+        assert c4.returncode == 0, c4.stdout + c4.stderr
+        score_txt = (store / "真题估分.csv").read_text(encoding="utf-8")
+        assert "数学一" in score_txt and "数学二" in score_txt
+    checks.append("pure-local store save, BOM-free CSV, dual-exam scores, and body check")
+
+    # Math III probability module + exam-aware summary heading + empty-dir manifest save + idempotency
+    prob_batch, prob_live, prob_key = fixture()
+    prob_batch["exam"] = "数学三"
+    prob_batch["questions"][0].update(
+        module="概率统计",
+        chapter="随机变量的数字特征",
+        exam="数学三",
+        stem="设随机变量 $X$ 服从参数为 $\\lambda$ 的泊松分布，求 $E(X^2)$。",
+        observation=observation(outcome="做错"),
+        prior_attempts=[],
+        diagnosis=diagnosis(),
+        diagnosis_confirmed=True,
+        mastery=r.C,
+        recurrence=None,
+        deep_dive="#### 完整推导\n\n利用方差公式 $E(X^2)=D(X)+[E(X)]^2=\\lambda+\\lambda^2$。",
+    )
+    prob_live["rows"][prob_key] = []
+    prob_summary = summary()
+    prob_summary.update(exam="数学三", covered_questions=["2026数学三-1"], submitted_questions=["2026数学三-1"], personal_questions=["2026数学三-1"], coverage_note="仅覆盖 2026 数学三第 1 题。")
+    prob_batch["summaries"] = [prob_summary]
+    prob_live["pages"]["paper"] = {"page_id": "paper", "title": "2026 数学三", "url": "sources/2026-m3.md", "parent_id": "root", "properties": {}, "body": "试卷原页。"}
+    prob_manifest = r.build_manifest(prob_batch, prob_live)
+    assert prob_manifest["operations"][0]["property_patch"]["模块"] == "概率论与数理统计"
+    assert prob_manifest["operations"][0]["property_patch"]["卷种"] == "数学三"
+    assert "## 数学三真题归纳" in prob_manifest["operations"][1]["entry"]
+    with test_directory() as tmp:
+        mpath = tmp / "manifest.json"
+        mpath.write_text(json.dumps(prob_manifest, ensure_ascii=False), encoding="utf-8")
+        empty_store = tmp / "empty-math-db"
+        ls = Path(r.__file__).with_name("local_store.py")
+        m1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
+        assert m1.returncode == 0, m1.stdout + m1.stderr
+        # Body, pure stem, report must ALL exist automatically without manual creation
+        assert (empty_store / "正文" / "错题" / "source~第 1 题.md").is_file()
+        assert (empty_store / "正文" / "题干" / "source~第 1 题.md").is_file()
+        assert "完整推导" not in (empty_store / "正文" / "题干" / "source~第 1 题.md").read_text(encoding="utf-8")
+        assert (empty_store / "正文" / "报告" / "paper.md").is_file()
+        # Re-apply manifest idempotently
+        m2 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
+        assert m2.returncode == 0, m2.stdout + m2.stderr
+        snap = json.loads((empty_store / "记录快照.json").read_text(encoding="utf-8"))
+        assert len(snap["tables"][0]["rows"]) == 1
+        assert snap["tables"][0]["rows"][0]["date:首次复盘:start"] == "2026-09-09"
+        c_chk = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--check"], capture_output=True, text=True, encoding="utf-8")
+        assert c_chk.returncode == 0, c_chk.stdout + c_chk.stderr
+    checks.append("Math III probability module, exam-aware summary heading, full --manifest save, pure stem isolation, and idempotency")
     return {"status": "PASS", "count": len(checks), "checks": checks}
 
 

@@ -11,7 +11,8 @@ description: 复盘考研政治选择题（单选、多选），支持任意习�
 
 ## 本地目录与扩展参考
 
-- 数据根目录默认 `<skill>/data`（含 `questions.csv`、`attempts.csv`、`summary.md` 及可选 `chapter-map.csv`），建议通过环境变量 `KAOYAN_POLITICS_DATA_DIR` 指向用户自己的独立学习目录。
+- 存储根目录发现顺序：`KAOYAN_POLITICS_DATA_DIR` → 活动 `profile.json` 的 `paths.politics_dir` → `<skill>/data`（含 `questions.csv`、`attempts.csv`、`summary.md` 及可选 `chapter-map.csv`）。
+- 单技能独立安装时同样完整支持选择题入库、重做与统计；若需主观分析题模板辅导可按需安装 `kaoyan-politics-essay`。
 - 所有命令在本技能目录运行：`python -X utf8 scripts/politics.py <命令>`。
 - **可选章节映射**：若用户有自用习题集与讲义的对应表，可参照 [chapter-source.example.csv](references/chapter-source.example.csv) 填写 `chapter-source.csv` 与 `config.json` 后运行 `build-map` 和 `lookup`；**不配置映射表也可正常入库、统计、重练与导出总结**。
 - **参考讲义**：复盘时可直接附上用户自己的背诵手册/讲义摘录，未涵盖的政策讲话与时政表述须注明需核对当年权威官方原文（如 `gov.cn`、`news.cn`、`qstheory.cn`、`12371.cn`）。

@@ -5,7 +5,7 @@ description: 批改并规范考研英语写作（英语一 / 英语二，Part A 
 
 # 考研英语写作批改
 
-不依赖 Notion 或任何外部笔记软件。**内置六套写作模板与素材库**（[templates-and-bank.md](references/templates-and-bank.md)），同时支持用户自带模板或无模板通用批改，兼容英语一（201）与英语二（204）。
+不依赖 Notion 或任何外部笔记软件。英语一六套通用模板与素材库作为可选预设包置于仓库根目录 [templates-and-bank.md](../../presets/english/writing-en1/templates-and-bank.md)（单技能拷贝未附带时自动降级为无模板通用批改或用户自带模板模式），兼容英语一（201）与英语二（204）。
 
 目标是让用户下一次写得更好，而不是替他写一篇范文：保留用户自己的内容和思路，只改错的、缺的、明显可升级的地方。
 
@@ -13,7 +13,7 @@ description: 批改并规范考研英语写作（英语一 / 英语二，Part A 
 
 1. 接受用户在对话中直接粘贴的习作、图片或指定的本地 `.md` / `.txt` 文件，并核对题目要求（原题文字或图表图片）。缺题目又无法推断时先问。
 2. 选择批改模式：
-   - **内置模板对照模式**（默认用于英语一套用内置模板时）：对照 [templates-and-bank.md](references/templates-and-bank.md) 判断所用模板（邀请 1、通知 2、建议 3、图画 4、图表/表格 5、对象推荐 6），只读相关模板与素材库板块。
+   - **内置模板对照模式**（仓库存在 [templates-and-bank.md](../../presets/english/writing-en1/templates-and-bank.md) 且英语一套用预设模板时）：判断所用模板（邀请 1、通知 2、建议 3、图画 4、图表/表格 5、对象推荐 6），只读相关模板与素材库板块。
    - **自定义模板模式**：用户提供自己的模板文件或范文时，以用户模板为唯一句型依据。
    - **无模板通用批改模式**（适合英语二、信息回复邮件或自由写作）：按题目交际要求、逻辑连贯、语言准确与字数评分，不强行套模板检查。
 3. 清理仅属排版的 `<br>`、对齐空格与多余空行，不算作错误；称呼、落款、署名与日期本身是否正确仍须核查。
@@ -52,7 +52,7 @@ python -X utf8 scripts/essay_check.py <文件> --part A|B [--exam en1|en2]
 
 ## 记录与薄弱点统计
 
-纯本地记录文件位于 `<KAOYAN_WRITING_DATA_DIR>/records.csv`（未设置时默认本技能下 `data/records.csv`，也兼容旧环境变量 `WRITING_DATA_DIR`）。一篇习作一行：
+纯本地记录文件位置发现顺序：`KAOYAN_WRITING_DATA_DIR`（兼容 `WRITING_DATA_DIR`）→ 活动 `profile.json` 的 `paths.writing_dir` → 本技能下 `data/records.csv`。一篇习作一行：
 
 1. 批改末尾列出拟记录内容（年份、Part、模板、词数、估分、问题类型码、下次重点），请用户确认或修正。
 2. 确认后运行：

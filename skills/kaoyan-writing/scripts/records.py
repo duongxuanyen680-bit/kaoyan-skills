@@ -7,16 +7,55 @@ python -X utf8 records.py stats [--part A|B] [--last N]
 import argparse
 import csv
 import datetime
+import json
 import os
 from collections import Counter
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(
-    os.environ.get("KAOYAN_WRITING_DATA_DIR")
-    or os.environ.get("WRITING_DATA_DIR")
-    or (SKILL_ROOT / "data")
-)
+
+
+def _load_active_profile():
+    candidates = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("KAOYAN_WRITING_DATA_DIR") or os.environ.get("WRITING_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        rel = (cfg.get("paths") or {}).get("writing_dir")
+        if rel:
+            target = Path(str(rel)).expanduser()
+            return target if target.is_absolute() else (prof_path.parent / target).resolve()
+    return SKILL_ROOT / "data"
+
+
+DATA_DIR = _resolve_data_dir()
 DATA = DATA_DIR / "records.csv"
 FIELDS = ["date", "year", "part", "template", "words", "score", "issues", "focus", "note", "source"]
 ISSUES = {

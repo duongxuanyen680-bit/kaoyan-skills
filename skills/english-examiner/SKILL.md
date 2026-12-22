@@ -9,17 +9,17 @@ description: 分析考研英语（英语一 201 / 英语二 204）真题的命�
 
 命题设计是基于题面的结构推断，区分原文可证结论、参考解析与个人推断，不把推断包装成官方命题意图。
 
-## 内置预设与扩展入口
+## 可选预设与扩展入口
 
-- **英语一（201）内置预设**（基于 2009—2025 年 17 套真题归纳，位于 `references/presets/english1/`）：
-  - 题源、答案核验状态、材料陷阱与七条主线速览：[patterns-and-sources.md](references/presets/english1/patterns-and-sources.md)
-  - 阅读 A 节（设问原型、干扰机制、取证流程）：[reading.md](references/presets/english1/reading.md)
-  - 完形与新题型（排序、七选五、小标题、观点匹配）：[cloze-and-new-types.md](references/presets/english1/cloze-and-new-types.md)
-  - 翻译六步流程：[translation.md](references/presets/english1/translation.md)
-  - 大小作文审题与结构：[writing.md](references/presets/english1/writing.md)
-  - 高价值错题筛选、变式设计与预测边界：[selection-and-variants.md](references/presets/english1/selection-and-variants.md)
-- **英语二（204）差异对照**：[english2-differences.md](references/english2-differences.md)（分析英二时必读，不混用英一频次或分值）。
-- **自定义材料**：直接把任意年份真题文字、PDF 或图片发在对话中即可分析；无需依赖任何固定本地目录。也可按 `presets/english1/` 目录结构自行补充 `references/presets/english2/` 或新年度材料。
+- **英语一（201）预设包**（基于 2009—2025 年 17 套真题归纳，位于仓库根目录 `presets/english/english1-2009-2025/`；单技能拷贝未附带时自动降级为仅按本文件 7 步通用分析）：
+  - 题源、答案核验状态、材料陷阱与七条主线速览：[patterns-and-sources.md](../../presets/english/english1-2009-2025/patterns-and-sources.md)
+  - 阅读 A 节（设问原型、干扰机制、取证流程）：[reading.md](../../presets/english/english1-2009-2025/reading.md)
+  - 完形与新题型（排序、七选五、小标题、观点匹配）：[cloze-and-new-types.md](../../presets/english/english1-2009-2025/cloze-and-new-types.md)
+  - 翻译六步流程：[translation.md](../../presets/english/english1-2009-2025/translation.md)
+  - 大小作文审题与结构：[writing.md](../../presets/english/english1-2009-2025/writing.md)
+  - 高价值错题筛选、变式设计与预测边界：[selection-and-variants.md](../../presets/english/english1-2009-2025/selection-and-variants.md)
+- **英语二（204）差异对照**：[english2-differences.md](../../presets/english/english2-notes/english2-differences.md)（分析英二时必读，不混用英一频次或分值；单卷输入时不强做跨年趋势）。
+- **自定义材料**：直接把任意年份真题文字、PDF 或图片发在对话中即可分析；无需依赖任何固定本地目录。也可按相同结构自行补充 `presets/english/english2/` 或新年度材料。
 
 ## 七类任务与完成标准
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic storage, migration, and statistics for Kaoyan English I review."""
+"""Deterministic storage, migration, and statistics for Kaoyan English (en1/en2) review."""
 
 from __future__ import annotations
 
@@ -12,14 +12,16 @@ import shutil
 import sys
 import tempfile
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse
 
 
+EXAMS = ["en1", "en2", "待确认"]
 ERROR_FIELDS = [
     "attempt_id",
+    "exam",
     "year",
     "module",
     "unit",
@@ -38,6 +40,7 @@ ERROR_FIELDS = [
 ]
 ATTEMPT_FIELDS = [
     "attempt_id",
+    "exam",
     "year",
     "module",
     "unit",
@@ -49,6 +52,8 @@ ATTEMPT_FIELDS = [
     "score_high",
     "review_page",
 ]
+PREV_ERROR_FIELDS = [f for f in ERROR_FIELDS if f != "exam"]
+PREV_ATTEMPT_FIELDS = [f for f in ATTEMPT_FIELDS if f != "exam"]
 LEGACY_FIELDS = [
     "year",
     "text",
@@ -70,7 +75,61 @@ REDO_STATUSES = ["未重做", "重做已对", "重做仍错"]
 READING_UNITS = ["Text 1", "Text 2", "Text 3", "Text 4"]
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get("KAOYAN_READING_DATA_DIR", SKILL_ROOT / "data")).expanduser()
+
+
+def _load_active_profile() -> tuple[dict, Path] | None:
+    candidates: list[Path] = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("KAOYAN_READING_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        rel = (cfg.get("paths") or {}).get("reading_dir")
+        if rel:
+            target = Path(str(rel)).expanduser()
+            return target if target.is_absolute() else (prof_path.parent / target).resolve()
+    return SKILL_ROOT / "data"
+
+
+def _today_local() -> date:
+    loaded = _load_active_profile()
+    tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai") if loaded else "Asia/Shanghai"
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(tz_name)).date()
+    except Exception:
+        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "CST"}:
+            return datetime.now(timezone(timedelta(hours=8))).date()
+        return date.today()
+
+
+DATA_DIR = _resolve_data_dir()
 ERRORS_PATH = DATA_DIR / "errors.csv"
 ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
 
@@ -123,6 +182,15 @@ def _read_csv(path: Path, expected: list[str]) -> list[dict[str, str]]:
 
 def _clean(raw: dict[str, object], fields: list[str]) -> dict[str, str]:
     return {name: str(raw.get(name, "")).strip() for name in fields}
+
+
+def _normalize_exam(value: str, *, context: str) -> str:
+    raw = value.strip() or "待确认"
+    aliases = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
+    raw = aliases.get(raw, raw)
+    if raw not in EXAMS:
+        raise DataError(f"{context}: exam 必须是 {EXAMS}，收到 {raw!r}")
+    return raw
 
 
 def _positive_item(value: object, *, context: str) -> str:
@@ -194,6 +262,7 @@ def normalize_attempt(raw: dict[str, object], *, context: str) -> dict[str, str]
     if missing:
         raise DataError(f"{context}: 缺少字段 {', '.join(missing)}")
     record = _clean(raw, ATTEMPT_FIELDS)
+    record["exam"] = _normalize_exam(record["exam"], context=context)
     if not record["attempt_id"] or len(record["attempt_id"]) > 128 or re.search(r"\s", record["attempt_id"]):
         raise DataError(f"{context}: attempt_id 必须为不含空白的 1-128 字符稳定标识")
     if not re.fullmatch(r"\d{4}", record["year"]):
@@ -214,11 +283,12 @@ def normalize_attempt(raw: dict[str, object], *, context: str) -> dict[str, str]
 def normalize_error(raw: dict[str, object], *, context: str) -> dict[str, str]:
     if not isinstance(raw, dict):
         raise DataError(f"{context}: 记录必须是 JSON 对象")
-    optional = {"variant", "issue_details", "redo_status", "review_page", "error_group"}
+    optional = {"exam", "variant", "issue_details", "redo_status", "review_page", "error_group"}
     missing = [name for name in ERROR_FIELDS if name not in raw and name not in optional]
     if missing:
         raise DataError(f"{context}: 缺少字段 {', '.join(missing)}")
     record = _clean(raw, ERROR_FIELDS)
+    record["exam"] = _normalize_exam(record["exam"], context=context)
     if not record["attempt_id"]:
         raise DataError(f"{context}: attempt_id 不能为空")
     if not re.fullmatch(r"\d{4}", record["year"]):
@@ -245,14 +315,15 @@ def normalize_error(raw: dict[str, object], *, context: str) -> dict[str, str]:
     return record
 
 
-def error_key(row: dict[str, str]) -> tuple[str, str, str, str, str]:
-    return row["year"], row["module"], row["unit"], row["variant"], row["item"]
+def error_key(row: dict[str, str]) -> tuple[str, str, str, str, str, str]:
+    return row["exam"], row["year"], row["module"], row["unit"], row["variant"], row["item"]
 
 
-def _error_sort(row: dict[str, str]) -> tuple[int, int, str, str, int]:
+def _error_sort(row: dict[str, str]) -> tuple[int, int, int, str, str, int]:
+    exam_index = EXAMS.index(row["exam"]) if row["exam"] in EXAMS else len(EXAMS)
     module_index = MODULES.index(row["module"])
     unit = READING_UNITS.index(row["unit"]) if row["module"] == "阅读" else 0
-    return int(row["year"]), module_index, str(unit), row["variant"], int(row["item"])
+    return int(row["year"]), exam_index, module_index, str(unit), row["variant"], int(row["item"])
 
 
 def _assert_unique(rows: list[dict[str, str]], key_fn, *, context: str) -> None:
@@ -281,6 +352,8 @@ def ensure_storage() -> tuple[bool, bool]:
 
 def read_attempts() -> list[dict[str, str]]:
     ensure_storage()
+    if _header(ATTEMPTS_PATH) == PREV_ATTEMPT_FIELDS:
+        raise DataError("attempts.csv 缺少 exam 列；请先运行 migrate")
     rows = [normalize_attempt(row, context=f"attempts.csv 第{i}行") for i, row in enumerate(_read_csv(ATTEMPTS_PATH, ATTEMPT_FIELDS), 2)]
     _assert_unique(rows, lambda row: row["attempt_id"], context="attempts.csv")
     return rows
@@ -288,7 +361,8 @@ def read_attempts() -> list[dict[str, str]]:
 
 def read_errors() -> list[dict[str, str]]:
     ensure_storage()
-    if _header(ERRORS_PATH) == LEGACY_FIELDS:
+    hdr = _header(ERRORS_PATH)
+    if hdr in (LEGACY_FIELDS, PREV_ERROR_FIELDS):
         raise DataError("errors.csv 仍是旧版结构；请先运行 migrate")
     rows = [normalize_error(row, context=f"errors.csv 第{i}行") for i, row in enumerate(_read_csv(ERRORS_PATH, ERROR_FIELDS), 2)]
     _assert_unique(rows, error_key, context="errors.csv")
@@ -296,7 +370,7 @@ def read_errors() -> list[dict[str, str]]:
 
 
 def write_attempts(rows: list[dict[str, str]]) -> None:
-    ordered = sorted(rows, key=lambda row: (row["date"], row["attempt_id"]))
+    ordered = sorted(rows, key=lambda row: (row["date"], row["exam"], row["attempt_id"]))
     _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, ordered)
 
 
@@ -344,77 +418,103 @@ def cmd_init(_: argparse.Namespace) -> None:
 
 
 def cmd_migrate(_: argparse.Namespace) -> None:
-    if not ERRORS_PATH.exists():
-        ensure_storage()
-        print("无需迁移：已创建新版空数据文件")
-        return
-    header = _header(ERRORS_PATH)
-    if header == ERROR_FIELDS:
-        ensure_storage()
+    ensure_storage()
+    err_header = _header(ERRORS_PATH)
+    att_header = _header(ATTEMPTS_PATH)
+
+    if err_header == ERROR_FIELDS and att_header == ATTEMPT_FIELDS:
         read_errors()
         read_attempts()
         print("无需迁移：数据已经是新版结构")
         return
-    if header != LEGACY_FIELDS:
-        raise DataError(f"无法迁移未知 errors.csv 表头：{header}")
 
-    legacy = _read_csv(ERRORS_PATH, LEGACY_FIELDS)
-    backup = _backup(ERRORS_PATH)
-    attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
+    backups: list[str] = []
+    migrated_attempts: list[dict[str, str]] = []
+    if att_header == ATTEMPT_FIELDS:
+        migrated_attempts = read_attempts()
+    elif att_header == PREV_ATTEMPT_FIELDS:
+        backups.append(str(_backup(ATTEMPTS_PATH)))
+        prev_att = _read_csv(ATTEMPTS_PATH, PREV_ATTEMPT_FIELDS)
+        migrated_attempts = [
+            normalize_attempt({**row, "exam": "待确认"}, context=f"旧 attempts.csv 第{i}行")
+            for i, row in enumerate(prev_att, 2)
+        ]
+    else:
+        raise DataError(f"无法迁移未知 attempts.csv 表头：{att_header}")
+
+    attempts_by_id = {row["attempt_id"]: row for row in migrated_attempts}
     errors: list[dict[str, str]] = []
-    for index, raw in enumerate(legacy, 2):
-        context = f"旧 errors.csv 第{index}行"
-        if raw["text"] not in READING_UNITS:
-            raise DataError(f"{context}: text 必须是 {READING_UNITS}")
-        if raw["cause"] not in ROOT_CAUSES[:-1]:
-            raise DataError(f"{context}: cause 无法迁移：{raw['cause']!r}")
-        attempt_id = _legacy_attempt_id(raw)
-        attempts_by_id.setdefault(
-            attempt_id,
-            normalize_attempt(
-                {
-                    "attempt_id": attempt_id,
-                    "year": raw["year"],
-                    "module": "阅读",
-                    "unit": raw["text"],
-                    "variant": "",
-                    "date": raw["date"],
-                    "time_minutes": "",
-                    "score_actual": "",
-                    "score_low": "",
-                    "score_high": "",
-                    "review_page": raw["review_page"],
-                },
-                context=context,
-            ),
-        )
-        errors.append(
-            normalize_error(
-                {
-                    "attempt_id": attempt_id,
-                    "year": raw["year"],
-                    "module": "阅读",
-                    "unit": raw["text"],
-                    "variant": "",
-                    "item": raw["question"],
-                    "item_type": raw["qtype"],
-                    "root_cause": raw["cause"],
-                    "detail_cause": raw["qtype"],
-                    "result": raw["result"],
-                    "issue_details": "",
-                    "lesson": raw["lesson"],
-                    "date": raw["date"],
-                    "redo_status": raw["redo_status"],
-                    "review_page": raw["review_page"],
-                    "error_group": "",
-                },
-                context=context,
+
+    if err_header == ERROR_FIELDS:
+        errors = read_errors()
+    elif err_header == PREV_ERROR_FIELDS:
+        backups.append(str(_backup(ERRORS_PATH)))
+        prev_err = _read_csv(ERRORS_PATH, PREV_ERROR_FIELDS)
+        for i, raw in enumerate(prev_err, 2):
+            errors.append(normalize_error({**raw, "exam": "待确认"}, context=f"旧 errors.csv 第{i}行"))
+    elif err_header == LEGACY_FIELDS:
+        backups.append(str(_backup(ERRORS_PATH)))
+        legacy = _read_csv(ERRORS_PATH, LEGACY_FIELDS)
+        for index, raw in enumerate(legacy, 2):
+            context = f"旧 errors.csv 第{index}行"
+            if raw["text"] not in READING_UNITS:
+                raise DataError(f"{context}: text 必须是 {READING_UNITS}")
+            if raw["cause"] not in ROOT_CAUSES[:-1]:
+                raise DataError(f"{context}: cause 无法迁移：{raw['cause']!r}")
+            attempt_id = _legacy_attempt_id(raw)
+            attempts_by_id.setdefault(
+                attempt_id,
+                normalize_attempt(
+                    {
+                        "attempt_id": attempt_id,
+                        "exam": "待确认",
+                        "year": raw["year"],
+                        "module": "阅读",
+                        "unit": raw["text"],
+                        "variant": "",
+                        "date": raw["date"],
+                        "time_minutes": "",
+                        "score_actual": "",
+                        "score_low": "",
+                        "score_high": "",
+                        "review_page": raw["review_page"],
+                    },
+                    context=context,
+                ),
             )
-        )
+            errors.append(
+                normalize_error(
+                    {
+                        "attempt_id": attempt_id,
+                        "exam": "待确认",
+                        "year": raw["year"],
+                        "module": "阅读",
+                        "unit": raw["text"],
+                        "variant": "",
+                        "item": raw["question"],
+                        "item_type": raw["qtype"],
+                        "root_cause": raw["cause"],
+                        "detail_cause": raw["qtype"],
+                        "result": raw["result"],
+                        "issue_details": "",
+                        "lesson": raw["lesson"],
+                        "date": raw["date"],
+                        "redo_status": raw["redo_status"],
+                        "review_page": raw["review_page"],
+                        "error_group": "",
+                    },
+                    context=context,
+                )
+            )
+    else:
+        raise DataError(f"无法迁移未知 errors.csv 表头：{err_header}")
+
     _assert_unique(errors, error_key, context="迁移结果")
+    _assert_unique(list(attempts_by_id.values()), lambda row: row["attempt_id"], context="迁移尝试结果")
     write_attempts(list(attempts_by_id.values()))
     write_errors(errors)
-    print(f"迁移完成：错误 {len(errors)} 条，尝试 {len(attempts_by_id)} 条；备份 {backup}")
+    backup_note = "；备份 " + "、".join(backups) if backups else ""
+    print(f"迁移完成：错误 {len(errors)} 条，尝试 {len(attempts_by_id)} 条（旧行 exam 标为 待确认）{backup_note}")
 
 
 def cmd_validate(_: argparse.Namespace) -> None:
@@ -454,55 +554,74 @@ def cmd_upsert_attempt(args: argparse.Namespace) -> None:
 def cmd_upsert(args: argparse.Namespace) -> None:
     incoming = _load_jsonl(Path(args.input), normalize_error)
     _assert_unique(incoming, error_key, context="输入 JSONL")
-    known_attempts = {row["attempt_id"] for row in read_attempts()}
-    missing = sorted({row["attempt_id"] for row in incoming} - known_attempts)
+    attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
+    missing = sorted({row["attempt_id"] for row in incoming} - set(attempts_by_id))
     if missing:
         raise DataError(f"请先写入对应 attempt：{', '.join(missing)}")
+    for row in incoming:
+        att = attempts_by_id[row["attempt_id"]]
+        if att["exam"] != row["exam"]:
+            raise DataError(f"error {error_key(row)} 的 exam={row['exam']} 与 attempt {att['attempt_id']} 的 exam={att['exam']} 不一致")
     rows, added, updated, unchanged = _upsert(read_errors(), incoming, error_key)
     write_errors(rows)
     print(f"error upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
 
 
-def _target_from_args(args: argparse.Namespace) -> tuple[str, str, str, str, str]:
+def _target_from_args(args: argparse.Namespace) -> tuple[str | None, str, str, str, str, str]:
+    exam = _normalize_exam(args.exam, context="update-redo") if args.exam else None
     legacy = args.text is not None or args.question is not None
     if legacy:
         if args.text is None or args.question is None:
             raise DataError("旧阅读调用必须同时提供 --text 和 --question")
         if any(value is not None for value in [args.module, args.unit, args.item]) or args.variant:
             raise DataError("不能混用旧版与新版定位参数")
-        return str(args.year), "阅读", args.text, "", str(args.question)
+        return exam, str(args.year), "阅读", args.text, "", str(args.question)
     if args.module is None or args.unit is None or args.item is None:
         raise DataError("新版调用必须提供 --module、--unit 和 --item")
-    return str(args.year), args.module, args.unit, args.variant or "", str(args.item)
+    return exam, str(args.year), args.module, args.unit, args.variant or "", str(args.item)
 
 
 def cmd_update_redo(args: argparse.Namespace) -> None:
     rows = read_errors()
-    target = _target_from_args(args)
-    matches = [row for row in rows if error_key(row) == target]
+    exam, year, module, unit, variant, item = _target_from_args(args)
+    if exam is not None:
+        target = (exam, year, module, unit, variant, item)
+        matches = [row for row in rows if error_key(row) == target]
+    else:
+        tail = (year, module, unit, variant, item)
+        matches = [row for row in rows if error_key(row)[1:] == tail]
+        if len(matches) > 1:
+            exams = sorted({row["exam"] for row in matches})
+            raise DataError(f"命中多卷同题记录（{', '.join(exams)}），请显式传入 --exam")
     if len(matches) != 1:
-        raise DataError(f"目标记录数量应为 1，实际 {len(matches)}：{'|'.join(target)}")
+        desc = "|".join([exam or "*", year, module, unit, variant, item])
+        raise DataError(f"目标记录数量应为 1，实际 {len(matches)}：{desc}")
     old = matches[0]["redo_status"]
     matches[0]["redo_status"] = args.status
     write_errors(rows)
-    print(f"{'|'.join(target)}：{old} -> {args.status}")
+    print(f"{'|'.join(error_key(matches[0]))}：{old} -> {args.status}")
 
 
-def _filter_module(rows: list[dict[str, str]], module: str | None) -> list[dict[str, str]]:
-    return rows if module is None else [row for row in rows if row["module"] == module]
+def _filter_rows(rows: list[dict[str, str]], module: str | None, exam: str | None) -> list[dict[str, str]]:
+    out = rows if module is None else [row for row in rows if row["module"] == module]
+    if exam is not None:
+        norm_exam = _normalize_exam(exam, context="filter")
+        out = [row for row in out if row["exam"] == norm_exam]
+    return out
 
 
-def _unit_key(row: dict[str, str]) -> tuple[str, str, str, str]:
-    return row["year"], row["module"], row["unit"], row["variant"]
+def _unit_key(row: dict[str, str]) -> tuple[str, str, str, str, str]:
+    return row["exam"], row["year"], row["module"], row["unit"], row["variant"]
 
 
-def _unit_name(key: tuple[str, str, str, str]) -> str:
-    year, module, unit, variant = key
+def _unit_name(key: tuple[str, str, str, str, str]) -> str:
+    exam, year, module, unit, variant = key
+    prefix = {"en1": "英一 ", "en2": "英二 "}.get(exam, "")
     if module == "阅读":
-        return f"{year} {unit}"
+        return f"{prefix}{year} {unit}"
     if module == "新题型":
-        return f"{year} 新题型（{variant}）"
-    return f"{year} {module}"
+        return f"{prefix}{year} 新题型（{variant}）"
+    return f"{prefix}{year} {module}"
 
 
 def _distribution(rows: list[dict[str, str]], field: str) -> str:
@@ -529,15 +648,15 @@ def _problem_score(rows: list[dict[str, str]]) -> float:
     return score
 
 
-def _group_units(rows: list[dict[str, str]]) -> dict[tuple[str, str, str, str], list[dict[str, str]]]:
-    grouped: dict[tuple[str, str, str, str], list[dict[str, str]]] = {}
+def _group_units(rows: list[dict[str, str]]) -> dict[tuple[str, str, str, str, str], list[dict[str, str]]]:
+    grouped: dict[tuple[str, str, str, str, str], list[dict[str, str]]] = {}
     for row in rows:
         grouped.setdefault(_unit_key(row), []).append(row)
     return grouped
 
 
 def cmd_compare(args: argparse.Namespace) -> None:
-    grouped = _group_units(_filter_module(read_errors(), args.module))
+    grouped = _group_units(_filter_rows(read_errors(), args.module, args.exam))
     ordered = sorted(grouped.items(), key=lambda pair: (max(row["date"] for row in pair[1]), pair[0]))
     if not ordered:
         print("暂无匹配的问题记录")
@@ -559,10 +678,10 @@ def _translation_score_summary(attempts: list[dict[str, str]]) -> str | None:
 
 
 def cmd_stats(args: argparse.Namespace) -> None:
-    errors = _filter_module(read_errors(), args.module)
-    attempts = _filter_module(read_attempts(), args.module)
+    errors = _filter_rows(read_errors(), args.module, args.exam)
+    attempts = _filter_rows(read_attempts(), args.module, args.exam)
     if args.week:
-        today = date.today()
+        today = _today_local()
         monday = today - timedelta(days=today.weekday())
         last_monday = monday - timedelta(days=7)
         for label, start, end in [("本周", monday, None), ("上周", last_monday, monday)]:
@@ -580,7 +699,7 @@ def cmd_stats(args: argparse.Namespace) -> None:
 
 
 def cmd_worst(args: argparse.Namespace) -> None:
-    grouped = _group_units(_filter_module(read_errors(), args.module))
+    grouped = _group_units(_filter_rows(read_errors(), args.module, args.exam))
     ranked = sorted(grouped.items(), key=lambda pair: (-_problem_score(pair[1]), -max(date.fromisoformat(row["date"]).toordinal() for row in pair[1]), pair[0]))
     if not ranked:
         print("暂无匹配的问题记录")
@@ -590,7 +709,7 @@ def cmd_worst(args: argparse.Namespace) -> None:
 
 
 def cmd_trend(args: argparse.Namespace) -> None:
-    errors = _filter_module(read_errors(), args.module)
+    errors = _filter_rows(read_errors(), args.module, args.exam)
     if args.module:
         years = sorted({row["year"] for row in errors}, key=int)
         details = sorted({row["detail_cause"] for row in errors})
@@ -610,7 +729,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="考研英语（英一/英二）综合复盘数据与统计工具")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("init", help="创建新版 errors.csv 与 attempts.csv").set_defaults(func=cmd_init)
-    sub.add_parser("migrate", help="幂等迁移旧阅读 errors.csv，并先创建备份").set_defaults(func=cmd_migrate)
+    sub.add_parser("migrate", help="幂等迁移旧表（含补齐 exam 列），并先创建备份").set_defaults(func=cmd_migrate)
     sub.add_parser("validate", help="校验两个 CSV、唯一键和引用").set_defaults(func=cmd_validate)
 
     upsert = sub.add_parser("upsert", help="写入已确认的问题明细 JSONL")
@@ -621,6 +740,7 @@ def build_parser() -> argparse.ArgumentParser:
     upsert_attempt.set_defaults(func=cmd_upsert_attempt)
 
     redo = sub.add_parser("update-redo", help="更新单项重做状态")
+    redo.add_argument("--exam", choices=EXAMS, help="卷种：en1 / en2 / 待确认（多卷同题时必填）")
     redo.add_argument("--year", required=True)
     redo.add_argument("--module", choices=MODULES)
     redo.add_argument("--unit")
@@ -638,14 +758,17 @@ def build_parser() -> argparse.ArgumentParser:
         command = sub.add_parser(name, help=help_text)
         command.add_argument(f"--{count_name}", type=int, default=default)
         command.add_argument("--module", choices=MODULES)
+        command.add_argument("--exam", choices=EXAMS)
         command.set_defaults(func=function)
 
     stats = sub.add_parser("stats", help="输出全量或周统计")
     stats.add_argument("--week", action="store_true")
     stats.add_argument("--module", choices=MODULES)
+    stats.add_argument("--exam", choices=EXAMS)
     stats.set_defaults(func=cmd_stats)
     trend = sub.add_parser("trend", help="跨模块根因或模块内细因趋势")
     trend.add_argument("--module", choices=MODULES)
+    trend.add_argument("--exam", choices=EXAMS)
     trend.set_defaults(func=cmd_trend)
     return parser
 

@@ -45,6 +45,6 @@
 ## 高分范文要求
 
 - 目标第五档：任务要点全覆盖、语言准确自然、字数分段符合对应考试要求（先跑 `essay_check.py` 核对）。
-- 模板模式以内置 [templates-and-bank.md](templates-and-bank.md) 或用户自定义模板为骨架，保留合理原意；可补合理细节，不得与题面冲突或编造真实数据与名人名言。
+- 模板模式以仓库预设 [templates-and-bank.md](../../../presets/english/writing-en1/templates-and-bank.md) 或用户自定义模板为骨架，保留合理原意；可补合理细节，不得与题面冲突或编造真实数据与名人名言。
 - 每篇标 4–6 个亮点，覆盖结构、句式、用词、衔接与任务细节。
 - 遵守模板句式错开原则：Part A 与 Part B 同卷不重复同一高阶句式。

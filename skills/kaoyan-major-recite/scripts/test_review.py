@@ -38,7 +38,35 @@ def main():
                         entries=[{"id": qid, "rating": rating, "complete": complete, **extra}])
 
         assert call("inspect")["count"] == 0 and not path.exists()
+        # Read-only ops must work even when the parent directory does not yet exist.
+        missing_store = Path(directory) / "nonexistent-sub" / "recite-store.json"
+        assert r.run(missing_store, {"op": "inspect"})["count"] == 0
+        assert r.run(missing_store, {"op": "diff"})["changes"] == []
+        assert "专业课背诵总览" in r.run(missing_store, {"op": "export-md", "scope": "index"})["markdown"]
+        assert not missing_store.parent.exists()
         rejects(lambda: r.run(path, []))
+
+        # Cross-year 408 Q1 with same source_page/source_key coexist when year differs.
+        ds_2024 = {"source_page": "数据结构", "source_key": "第1题", "exam_code": "408", "year": "2024",
+                   "question_no": "1", "title": "2024-408 数据结构第1题", "chapter": "栈与队列",
+                   "kind": "选择题", "question": "2024 栈出栈序列？", "answer": "C"}
+        ds_2025 = {"source_page": "数据结构", "source_key": "第1题", "exam_code": "408", "year": "2025",
+                   "question_no": "1", "title": "2025-408 数据结构第1题", "chapter": "栈与队列",
+                   "kind": "选择题", "question": "2025 队列操作复杂度？", "answer": "A"}
+        cross_store = Path(directory) / "cross-year" / "recite-store.json"
+        c_ids = r.run(cross_store, {"op": "upsert", "date": "2026-09-16", "questions": [ds_2024, ds_2025]})["changed"]
+        assert len(c_ids) == 2 and c_ids[0] != c_ids[1]
+
+        # Same anchor with different question/answer and NO id/revise/year distinction must be rejected.
+        legacy_a = {"source_page": "数据结构", "source_key": "第1题", "title": "A", "chapter": "栈", "kind": "选择题", "question": "题干A", "answer": "A"}
+        legacy_b = {"source_page": "数据结构", "source_key": "第1题", "title": "B", "chapter": "栈", "kind": "选择题", "question": "题干B", "answer": "B"}
+        col_store = Path(directory) / "collision.json"
+        r.run(col_store, {"op": "upsert", "date": "2026-09-16", "questions": [legacy_a]})
+        rejects(lambda: r.run(col_store, {"op": "upsert", "date": "2026-09-17", "questions": [legacy_b]}))
+        # Explicit revise=True allows intentional revision.
+        r.run(col_store, {"op": "upsert", "date": "2026-09-17", "questions": [{**legacy_b, "revise": True}]})
+        assert r.run(col_store, {"op": "inspect"})["count"] == 1
+
         questions = [{"source_page": "ch01", "source_key": "b" + str(i), "title": "第" + str(i) + "题",
                       "chapter": "晶体缺陷", "kind": "简答/论述", "url": f"notes/ch01.md#q{i}",
                       "question": "题干" + str(i), "answer": "条件 A，原因 B。", "minutes": 5,
@@ -141,7 +169,7 @@ def main():
         assert "今日专业课背诵计划" in md_today["markdown"]
         md_idx = call("export-md", scope="index")
         assert md_idx["count"] == 3 and "专业课背诵总览" in md_idx["markdown"]
-    print("PASS: scheduling, partial/rest feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/rest feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
 
 
 if __name__ == "__main__":

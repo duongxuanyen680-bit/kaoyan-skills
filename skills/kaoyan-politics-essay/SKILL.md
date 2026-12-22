@@ -1,27 +1,26 @@
 ---
 name: kaoyan-politics-essay
-description: >-
-  Coach and break down Kaoyan politics subjective material-analysis questions (第34-38题分析题)
-  from uploaded question photos, screenshots, or pasted prompts using the built-in essay
-  methodology index and 34-template recitation handbook (codes 34-1 to 38-7). Supports swapping
-  or extending the handbook for any exam year. Excludes single and multiple-choice questions
-  (1-33), which belong to kaoyan-politics.
+description: 辅导与拆解考研政治第 34–38 题主观材料分析题（支持图片、截图或文字），完成设问四要素拆分、模板编号检索、材料脱抄改写、四层高分示范与草稿六项诊断。预设手册置于仓库 presets/politics/essay-2027/，也可随时替换自定义手册。选择题（1–33 题）交 kaoyan-politics；命题规律与高频研究交 politics-examiner。
 ---
 
 # 考研政治分析题教练
 
-从图片、截图或文字拆解考研政治第 34–38 题材料分析题，完成设问拆解、模板编号匹配、材料脱抄改写、四层高分示范与草稿六项诊断。**所有方法论与 34 套模板均已内化到 `references/` 目录**，不依赖任何外部 PDF 或软件；用户也可以随时替换成自己的背诵手册或当年时政资料。
+从图片、截图或文字拆解考研政治第 34–38 题材料分析题，完成设问拆解、模板编号匹配、材料脱抄改写、四层高分示范与草稿六项诊断。核心方法论置于 `references/` 目录，34 套通用模板基线置于仓库预设包 `presets/politics/essay-2027/recitation-handbook.md`，不依赖任何外部 PDF 或软件；用户也可以随时替换成自己的背诵手册或当年时政资料。
 
-## 内置参考与自定义扩展
+## 参考预设与自定义扩展
 
-- 内置 34 套模板背诵手册：[recitation-handbook.md](references/recitation-handbook.md)（统一编号 `34-1`～`38-7`）
+- 仓库内置 34 套模板基线：`presets/politics/essay-2027/recitation-handbook.md`（统一编号 `34-1`～`38-7`；单技能拷贝时若未附带该文件，请按下方方式指定或直接粘贴模板）
 - 方法论、六大设问动作与路由索引：[methodology-and-index.md](references/methodology-and-index.md)
 - 模板精准检索脚本：[lookup_template.py](scripts/lookup_template.py)
-- **替换或追加参考资料**：用户可将自用背诵手册整理为相同 `### [34-1] 标题` 结构，通过 `--handbook <路径>` 或环境变量 `KAOYAN_POLITICS_ESSAY_HANDBOOK` 覆盖内置手册；当年新增时政讲话或政策文件也可直接粘贴在对话中供分析引用。
+- **加载与降级顺序**：`--handbook <路径>` → 环境变量 `KAOYAN_POLITICS_ESSAY_HANDBOOK` → 活动 `profile.json` 的 `presets.politics_essay` → 仓库 `presets/politics/essay-2027/recitation-handbook.md` → 本技能 `references/recitation-handbook.md`。若均未找到，降级为按 [methodology-and-index.md](references/methodology-and-index.md) 的四层结构与设问动作直接拆题，并提示用户导入手册。
+- **职责分工**：
+  - `kaoyan-politics`：第 1–33 题单选/多选错题复盘与本地台账。
+  - `politics-examiner`：真题命题规律、高频考点、条件边界与变式研究。
+  - 本技能（`kaoyan-politics-essay`）：第 34–38 题实战解题、调取背诵模板与草稿批改。
 
 ## 职责边界
 
-仅处理第 34–38 题主观材料分析题（34 马原、35 新思想、36 毛特/史纲、37 思修法治、38 当代）。如果输入仅为第 1–33 题单选或多选，交回 `kaoyan-politics` 处理。
+仅处理第 34–38 题主观材料分析题（34 马原、35 新思想、36 毛特/史纲、37 思修法治、38 当代）。如果输入仅为第 1–33 题单选或多选，交回 `kaoyan-politics` 处理；若用户仅做跨年命题规律、考点边界或变式研究，交 `politics-examiner` 处理。
 
 ## 读题与清晰度检查
 

@@ -1,6 +1,6 @@
 ---
 name: kaoyan-weekly-review
-description: 从本地各科复盘库（数学、英语难词与阅读/完形/新题型/翻译、政治、专业课）自动按优先级与 14 天冷却规则抽题，生成独立的纯本地 Markdown 周复盘练习页与答案隔离清单，并支持批改后回写指导。科目可插拔、配额可配置，零外部软件依赖。
+description: 从本地各科复盘库（数学一/二/三含概率统计、英语一/二难词与阅读/完形/新题型/翻译、政治、专业课）自动按优先级与冷却规则抽题，生成独立的纯本地 Markdown 周复盘练习页与答案隔离清单，并支持批改后回写指导。科目可插拔、配额可配置，零外部软件依赖。
 ---
 
 # 考研跨科周复盘生成器
@@ -9,35 +9,36 @@ description: 从本地各科复盘库（数学、英语难词与阅读/完形/�
 
 ## 快速命令
 
-在本技能目录下运行：
+在本技能目录下运行（若已执行 `init_workspace.py --set-default`，可省略 `--config`）：
 
 ```bash
-# 1. 只读检查各科可用候选数
-python -X utf8 scripts/weekly_review.py inspect-local --config <workspace.json>
+# 1. 只读检查各科可用候选数（写作记录仅作状态展示，不抽入周练卷）
+python -B scripts/weekly_review.py inspect-local [--config <profile.json>]
 
 # 2. 预览抽题计划（不落盘练习页）
-python -X utf8 scripts/weekly_review.py plan --config <workspace.json>
+python -B scripts/weekly_review.py plan [--config <profile.json>]
 
 # 3. 生成周练 Markdown + manifest JSON
-python -X utf8 scripts/weekly_review.py build --config <workspace.json> --output-dir <输出目录>
+python -B scripts/weekly_review.py build [--config <profile.json>] --output-dir <输出目录>
 
 # 4. 校验答案隔离与数量一致
-python -X utf8 scripts/weekly_review.py validate --manifest <manifest.json> --page <weekly-review.md>
+python -B scripts/weekly_review.py validate --manifest <manifest.json> --page <weekly-review.md>
 
 # 5. 隔离自测
-python -X utf8 scripts/weekly_review.py self-test
+python -B scripts/weekly_review.py self-test
 ```
 
-支持通过 `config/workspace.json`、环境变量（`KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR`）或 CLI 参数传入路径与配额（`--quotas`）。
+配置发现顺序：`--config <path>` → 环境变量 `KAOYAN_PROFILE` → 当前目录 `./profile.json` → 活动配置指针（`KAOYAN_PROFILE_POINTER` 或 `~/.config/kaoyan-skills/active-profile.json`）；单科路径可由 CLI 参数或 `KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR` 覆盖。
 
 ## 选题与答案隔离规则
 
 - 详见 [题源与选择规则](references/source-contract.md) 与 [页面与校验规则](references/page-contract.md)。
-- 默认配额：高数 5、线代 5、难词 20、阅读单元 1、政治 10、专业课 1。可用 `--quotas` 或 `workspace.json` 自由调整。
-- 扫描输出目录下近 `cooldown_days` 天（默认 14 天）的 `manifest-*.json`，自动跳过近期已出过的题目，避免短期重复刷题。
-- **严格答案隔离**：题面区在 `## 参考答案与历史诊断（作答后再核对）` 分隔线之前，自动剥离数学错题正文中的答案/诊断/错因段落；`validate` 会阻止任何答案泄露。
+- 支持 `weekly_review.quotas.math_modules` 按数学模块自由配置（如数一/数三可设 `{"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}`，兼容旧版 `math_calculus`/`math_linear_algebra` 扁平键）。
+- 默认配额：高数 5、线代 5、难词 20、阅读单元 1、政治 10、专业课 1。可用 `--quotas` 或 `profile.json` 调整；时区默认读 `profile.json` 的 `timezone`（缺省 `Asia/Shanghai`）。
+- 冷却键包含卷种维度（数学 `math:<卷种>|<标识>`、阅读 `reading:<exam>|<year>|<module>|<unit>|<variant>`），确保英一/英二同题号与跨卷数学记录互不干扰。
+- **严格独立纯题干白名单**：题面区按 `正文/题干/*.md` → CSV `题干` 字段 → `正文/错题/*.md` 中显式 `## 原题`/`### 原题` 区块的顺序取纯题干，绝不从复盘正文反向剔除；无纯题干时只显示安全回看提示。`validate` 会拦截分隔线前的 `#### 完整推导`、`**深讲**`、`### 作答记录`、`解：` 及常见诊断/答案标记。
 
 ## 批改与确认后写回
 
 - 批改阶段只批用户实际提交的作答，不改动原周练文件。
-- 需要把周练结果写回各科库时，按 [分科写回契约](references/writeback-contract.md) 展示精确变更预览，**取得用户明确确认后**再调用各姊妹技能自己的本地脚本执行（数学 `local_store.py`、词汇 `review.py`、阅读 `stats.py`、政治 `politics.py`、专业课 `review.py`），绝不直接手改原始 CSV/JSON。
+- 需要把周练结果写回各科库时，按 [分科写回契约](references/writeback-contract.md) 展示精确变更预览，**取得用户明确确认后**再调用各姊妹技能自己的本地脚本执行；缺少某姊妹技能时，仅交付可独立完成的批改反馈并说明未写回的科目，绝不直接手改原始 CSV/JSON。

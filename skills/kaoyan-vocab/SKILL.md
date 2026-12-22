@@ -23,7 +23,7 @@ description: 处理用户圈出的考研英语难词、截图和真题语境，�
 
 ## 本地数据与参考扩展
 
-- 在本技能目录下运行 `python -X utf8 scripts/review.py`。默认数据目录为本技能下的 `data/`（含 `vocab.csv` 与 `review_log.csv`），强烈建议用户通过环境变量 `KAOYAN_VOCAB_DATA_DIR` 指向自己的独立学习目录，以免升级技能时覆盖记录。
+- 在本技能目录下运行 `python -B scripts/review.py`。存储目录发现顺序：`KAOYAN_VOCAB_DATA_DIR` → 活动 `profile.json` 的 `paths.vocab_dir` → 本技能下的 `data/`。默认每批词数可由 `profile.json` 的 `defaults.vocab_batch_size` 配置（单技能独立安装时可直接传 `--count`）。
 - 选词、判分、重试和验收始终使用同一数据目录。只在首次设置时执行 `init`，不为出题或导出初始化真实库。测试请把 `KAOYAN_VOCAB_DATA_DIR` 指向隔离临时目录。
 - 用户可自带词书摘录、真题语境或个人易混词表作为参考材料，本技能按用户当次提供的文本与截图制卡和出题，不要求预先导入任何外部词库。
 - 掌握度沿用 `新词`、`模糊`、`基本掌握`、`已熟练`。易错类型沿用 `形近词`、`义近混淆`、`一词多义`、`熟词僻义`、`搭配`、`发音`。

@@ -157,7 +157,34 @@ OUTCOMES = {"独立做对", "提示后做对", "蒙对", "做错", "卡住", "�
 A, B, C, D = sorted(MASTERY_LEVELS)
 NEW_VALIDATED = "已通过新题验证"
 DIAGNOSIS_FIELDS = {"错误类型", "深层错因", "核心诊断", "错因机制指纹"}
+MODULES = {"高等数学", "线性代数", "概率论与数理统计"}
+MODULE_ALIASES = {"概率统计": "概率论与数理统计", "概率论": "概率论与数理统计", "概率": "概率论与数理统计", "高数": "高等数学", "微积分": "高等数学", "线代": "线性代数"}
+MATH_EXAMS = {"数学一", "数学二", "数学三", "数学"}
+EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 ROW_FIELDS = {"题目", "题目标识", "模块", "章节", "题号", "来源页", "错误类型", "深层错因", "掌握等级", "重复状态", "高价值题", "首次复盘", "最近复盘", "复盘次数", "核心诊断", "最近报告", "错因机制指纹"}
+OPTIONAL_ROW_FIELDS = {"卷种", "题干"}
+
+
+def normalize_module(value):
+    text_val = (value or "").strip()
+    return MODULE_ALIASES.get(text_val, text_val)
+
+
+def normalize_exam(value):
+    text_val = (value or "").strip()
+    if not text_val:
+        return ""
+    return EXAM_ALIASES.get(text_val, text_val)
+
+
+def infer_summary_exam(summary_obj):
+    explicit = normalize_exam(summary_obj.get("exam"))
+    if explicit:
+        need(explicit in MATH_EXAMS, "invalid summary.exam")
+        return explicit
+    hay = " ".join(summary_obj.get("covered_questions", [])) + " " + str(summary_obj.get("coverage_note", ""))
+    hits = [ex for ex in ("数学一", "数学二", "数学三") if ex in hay]
+    return hits[0] if len(hits) == 1 else "数学"
 
 
 def need(condition, message):
@@ -273,7 +300,10 @@ def gate(batch):
         keys.add(key)
         for field in ("title", "stem", "feedback", "old_cause_change", "next_action"):
             public(q.get(field), key + "." + field)
-        need(q.get("module") in {"高等数学", "线性代数"}, "invalid module")
+        q_mod = normalize_module(q.get("module"))
+        need(q_mod in MODULES, f"invalid module: {q.get('module')!r} (expected one of {sorted(MODULES)})")
+        if q.get("exam") is not None:
+            need(normalize_exam(q.get("exam")) in MATH_EXAMS, "invalid question.exam")
         text(q.get("chapter"), "chapter")
         need(type(q.get("write")) is bool, "question.write must be explicit")
         if q.get("source"):
@@ -413,7 +443,7 @@ def build_manifest(batch, live):
         token = old["page_id"] if old else "new:" + key
         need(token not in used and token not in readonly, "duplicate or readonly mutation target: " + token)
         used.add(token)
-        need(set(property_patch) <= ROW_FIELDS, "unapproved database field")
+        need(set(property_patch) <= (ROW_FIELDS | OPTIONAL_ROW_FIELDS), "unapproved database field")
         operations.append({"key": key, "kind": kind, "page_id": old["page_id"] if old else None,
             "stable_key": match_key, "before": old, "expected": expected, "property_patch": property_patch,
             "entry": entry, "before_hash": sha256_json(old), "expected_hash": sha256_json(expected)})
@@ -449,9 +479,15 @@ def build_manifest(batch, live):
         props = copy.deepcopy(old["properties"]) if old else copy.deepcopy(live.get("new_row_defaults", {}))
         patch = {}
         if old is None:
-            patch.update({"题目": q["title"], "题目标识": key, "模块": q["module"], "章节": q["chapter"],
-                "题号": q["source"]["question_label"], "来源页": q["source"]["url"], "高价值题": False,
+            q_exam = normalize_exam(q.get("exam") or batch.get("exam")) or "数学"
+            patch.update({"题目": q["title"], "题目标识": key, "卷种": q_exam, "模块": normalize_module(q["module"]), "章节": q["chapter"],
+                "题号": q["source"]["question_label"], "来源页": q["source"]["url"], "题干": q["stem"], "高价值题": False,
                 "首次复盘": o["attempt_at"][:10], "最近报告": None, "重复状态": None})
+        else:
+            if q.get("exam") or batch.get("exam"):
+                patch["卷种"] = normalize_exam(q.get("exam") or batch.get("exam"))
+            if q.get("stem"):
+                patch["题干"] = q["stem"]
         count = props.get("复盘次数", 0)
         need(type(count) is int and count >= 0, "invalid old review count")
         patch["复盘次数"] = count + (q["event"] == "new")
@@ -525,7 +561,8 @@ def build_manifest(batch, live):
         old = copy.deepcopy(live["pages"].get(s["page_id"]))
         snapshot_check(old)
         need(old["page_id"] == s["page_id"], "summary target mismatch")
-        heading = "## 数学二真题归纳" if s["kind"] == "paper" else "## 数学二跨年归纳"
+        exam_label = infer_summary_exam(s)
+        heading = f"## {exam_label}真题归纳" if s["kind"] == "paper" else f"## {exam_label}跨年归纳"
         entry = heading + "\n" + s["coverage_note"] + "\n" + s["body"]
         need(not re.search(r"(?m)^#{1,2} ", s["body"]), "summary body cannot introduce peer/parent headings")
         expected = copy.deepcopy(old)

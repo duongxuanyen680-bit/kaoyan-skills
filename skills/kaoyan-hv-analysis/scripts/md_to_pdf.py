@@ -4,10 +4,12 @@
 
 用法:
   python md_to_pdf.py 报告.md [-o 报告.pdf] [--author 作者] [--subtitle 副标题] [--browser 浏览器路径]
-  python md_to_pdf.py 报告.md --html-only [-o 报告.html]  # 无需浏览器，仅生成带 KaTeX 公式的独立 HTML
-  python md_to_pdf.py --check 已有.pdf                    # 只检查（LaTeX 等其他链路产出的 PDF 也可用）
+  python md_to_pdf.py 报告.md --html-only [-o 报告.html]            # 无需浏览器，默认加载 jsDelivr CDN 的 KaTeX/marked
+  python md_to_pdf.py 报告.md --html-only --offline [-o 报告.html]  # 零 CDN、纯标准库离线 HTML（公式保留原文）
+  python md_to_pdf.py --check 已有.pdf                              # 只检查（LaTeX 等其他链路产出的 PDF 也可用）
 
-依赖: Python 标准库；--html-only 无需浏览器，PDF 导出需要 Edge/Chrome/Chromium（支持 CHROME_PATH 环境变量）。
+依赖: Python 标准库；--html-only 默认引用 jsDelivr CDN 渲染 KaTeX/marked，加 --offline 可输出零外部请求的纯离线 HTML。
+PDF 导出需要 Edge/Chrome/Chromium（支持 CHROME_PATH 环境变量）。
 自检需要 PyMuPDF（pip 包名 pymupdf），缺失时跳过自检并以状态 3 退出。
 同名 PDF 或 HTML 已存在时请换输出名。检查页面图写入新目录。
 """
@@ -110,7 +112,149 @@ def find_browser(explicit):
     sys.exit("[ERR] 找不到 Edge/Chrome/Chromium，请用 --browser 指定路径、设置 CHROME_PATH，或加 --html-only 仅导出 HTML")
 
 
-def build_html(md_text, title, subtitle, author):
+OFFLINE_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>%(title)s</title>
+<style>%(css)s
+.offline-note { font-size: 9pt; color: #5b6775; background: #f6f8fa; border: 0.5pt solid #c8d0d8; padding: 2mm 3mm; margin: 4mm 0; }
+.math-display { display: block; font-family: Consolas, "Courier New", monospace; background: #f8f9fb; padding: 2mm 3mm; margin: 2mm 0; overflow-x: auto; }
+.math-inline { font-family: Consolas, "Courier New", monospace; background: #f8f9fb; padding: 0 1mm; }
+</style></head><body>
+<div class="cover"><h1>%(title)s</h1><div class="sub">%(subtitle)s</div>%(meta)s<hr>%(author)s</div>
+%(toc)s
+<main id="content">
+<p class="offline-note">离线模式：零外部 CDN 请求；LaTeX 公式保留原文以便离线阅读或配合本地排版工具编译。</p>
+%(body)s
+</main></body></html>"""
+
+
+def _render_inline_offline(text):
+    esc = html.escape
+    placeholders = []
+
+    def stash(fragment):
+        key = f"\x00P{len(placeholders)}\x00"
+        placeholders.append(fragment)
+        return key
+
+    text = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{esc(m.group(1))}</code>"), text)
+    text = re.sub(r"\$\$(.+?)\$\$", lambda m: stash(f'<span class="math-display">{esc(m.group(1))}</span>'), text)
+    text = re.sub(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)", lambda m: stash(f'<span class="math-inline">${esc(m.group(1))}$</span>'), text)
+    text = esc(text)
+    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+|[^)\s]+)\)", lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
+    text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
+    text = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", text)
+    for i, frag in enumerate(placeholders):
+        text = text.replace(f"\x00P{i}\x00", frag)
+    return text
+
+
+def _md_to_html_offline(md_text):
+    lines = md_text.splitlines()
+    out, toc = [], []
+    in_code = False
+    code_buf = []
+    in_ul = False
+    in_ol = False
+    table_buf = []
+
+    def close_lists():
+        nonlocal in_ul, in_ol
+        if in_ul:
+            out.append("</ul>")
+            in_ul = False
+        if in_ol:
+            out.append("</ol>")
+            in_ol = False
+
+    def flush_table():
+        if not table_buf:
+            return
+        rows = [[c.strip() for c in r.strip().strip("|").split("|")] for r in table_buf]
+        table_buf.clear()
+        if len(rows) >= 2 and all(re.fullmatch(r":?-+:?", c) for c in rows[1] if c):
+            head, body = rows[0], rows[2:]
+        else:
+            head, body = rows[0], rows[1:]
+        out.append("<table><thead><tr>" + "".join(f"<th>{_render_inline_offline(c)}</th>" for c in head) + "</tr></thead><tbody>")
+        for r in body:
+            out.append("<tr>" + "".join(f"<td>{_render_inline_offline(c)}</td>" for c in r) + "</tr>")
+        out.append("</tbody></table>")
+
+    for line in lines:
+        if line.strip().startswith("```"):
+            flush_table()
+            close_lists()
+            if in_code:
+                out.append("<pre><code>" + html.escape("\n".join(code_buf)) + "</code></pre>")
+                code_buf.clear()
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code_buf.append(line)
+            continue
+        if line.strip().startswith("|") and "|" in line.strip()[1:]:
+            close_lists()
+            table_buf.append(line)
+            continue
+        flush_table()
+        stripped = line.strip()
+        if not stripped:
+            close_lists()
+            continue
+        m_h = re.match(r"^(#{1,4})\s+(.+)$", line)
+        if m_h:
+            close_lists()
+            lvl = len(m_h.group(1))
+            content = m_h.group(2).strip()
+            rendered = _render_inline_offline(content)
+            if lvl in (2, 3):
+                sec_id = f"s{len(toc)}"
+                toc.append((lvl, sec_id, rendered))
+                out.append(f'<h{lvl} id="{sec_id}">{rendered}</h{lvl}>')
+            else:
+                out.append(f"<h{lvl}>{rendered}</h{lvl}>")
+            continue
+        if stripped.startswith(">"):
+            close_lists()
+            out.append(f"<blockquote>{_render_inline_offline(stripped[1:].strip())}</blockquote>")
+            continue
+        if re.match(r"^[-*]\s+", stripped):
+            if in_ol:
+                out.append("</ol>")
+                in_ol = False
+            if not in_ul:
+                out.append("<ul>")
+                in_ul = True
+            item_text = re.sub(r"^[-*]\s+", "", stripped)
+            out.append(f"<li>{_render_inline_offline(item_text)}</li>")
+            continue
+        if re.match(r"^\d+\.\s+", stripped):
+            if in_ul:
+                out.append("</ul>")
+                in_ul = False
+            if not in_ol:
+                out.append("<ol>")
+                in_ol = True
+            item_text = re.sub(r"^\d+\.\s+", "", stripped)
+            out.append(f"<li>{_render_inline_offline(item_text)}</li>")
+            continue
+        close_lists()
+        out.append(f"<p>{_render_inline_offline(stripped)}</p>")
+
+    if in_code:
+        out.append("<pre><code>" + html.escape("\n".join(code_buf)) + "</code></pre>")
+    flush_table()
+    close_lists()
+    toc_html = ""
+    if toc:
+        items = "".join(f'<li class="l{lvl}"><a href="#{sid}">{txt}</a></li>' for lvl, sid, txt in toc)
+        toc_html = f'<nav class="toc"><h2>目录</h2><ul>{items}</ul></nav>'
+    return "\n".join(out), toc_html
+
+
+def build_html(md_text, title, subtitle, author, offline=False):
     lines = md_text.splitlines()
     meta = []
     for i, line in enumerate(lines):  # 第一个 H1 上封面，紧随其后的 > 行作为封面元信息
@@ -125,12 +269,19 @@ def build_html(md_text, title, subtitle, author):
             break
     title = title or "真题横纵分析报告"
     esc = html.escape
+    css = CSS % {"mt": MARGIN_MM[0], "mr": MARGIN_MM[1], "mb": MARGIN_MM[2], "ml": MARGIN_MM[3],
+                 "header": f"{title}  |  {subtitle}".replace("\\", "").replace('"', "'")}
+    meta_html = "".join(f'<div class="meta">{esc(m)}</div>' for m in meta)
+    author_html = f'<div class="meta">作者：{esc(author)}</div>' if author else ""
+    if offline:
+        body_html, toc_html = _md_to_html_offline("\n".join(lines))
+        return OFFLINE_PAGE % {
+            "title": esc(title), "subtitle": esc(subtitle), "css": css,
+            "meta": meta_html, "author": author_html, "toc": toc_html, "body": body_html,
+        }
     return PAGE % {
-        "cdn": CDN, "title": esc(title), "subtitle": esc(subtitle),
-        "css": CSS % {"mt": MARGIN_MM[0], "mr": MARGIN_MM[1], "mb": MARGIN_MM[2], "ml": MARGIN_MM[3],
-                      "header": f"{title}  |  {subtitle}".replace("\\", "").replace('"', "'")},
-        "meta": "".join(f'<div class="meta">{esc(m)}</div>' for m in meta),
-        "author": f'<div class="meta">作者：{esc(author)}</div>' if author else "",
+        "cdn": CDN, "title": esc(title), "subtitle": esc(subtitle), "css": css,
+        "meta": meta_html, "author": author_html,
         "md": json.dumps("\n".join(lines), ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--"),
     }
 
@@ -227,7 +378,8 @@ def main():
     ap.add_argument("--subtitle", default="考研真题横纵分析报告")
     ap.add_argument("--author", default="", help="报告作者；不填则封面不写作者")
     ap.add_argument("--browser", help="Edge/Chrome/Chromium 可执行文件路径（也可设 CHROME_PATH）")
-    ap.add_argument("--html-only", action="store_true", help="仅生成带 KaTeX 公式的独立 HTML，不调用浏览器")
+    ap.add_argument("--html-only", action="store_true", help="仅生成独立 HTML，不调用浏览器")
+    ap.add_argument("--offline", action="store_true", help="纯标准库零 CDN 离线 HTML 模式（公式保留原文）")
     ap.add_argument("--check", action="store_true", help="只检查已有 PDF")
     a = ap.parse_args()
     src = Path(a.input)
@@ -239,7 +391,7 @@ def main():
             ap.error("使用 --html-only 时输出文件名应以 .html 结尾")
         if html_path.exists() or html_path.is_symlink():
             ap.error(f"输出已存在，请用 -o 指定新文件名：{html_path}")
-        markup = build_html(src.read_text(encoding="utf-8-sig"), a.title, a.subtitle, a.author)
+        markup = build_html(src.read_text(encoding="utf-8-sig"), a.title, a.subtitle, a.author, offline=a.offline)
         with html_path.open("x", encoding="utf-8") as dst:
             dst.write(markup)
         print(f"[OK] HTML：{html_path}")
@@ -252,7 +404,7 @@ def main():
         if path.exists() or path.is_symlink():
             ap.error(f"输出已存在，请用 -o 指定新文件名：{path}")
     browser = find_browser(a.browser)
-    markup = build_html(src.read_text(encoding="utf-8-sig"), a.title, a.subtitle, a.author)
+    markup = build_html(src.read_text(encoding="utf-8-sig"), a.title, a.subtitle, a.author, offline=a.offline)
     with html_path.open("x", encoding="utf-8") as dst:
         dst.write(markup)
     print(f"[OK] HTML：{html_path}")

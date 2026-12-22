@@ -1,0 +1,56 @@
+{
+  "schema": "kaoyan-skills-profile-v1",
+  "exam_profile": {
+    "math": null,
+    "english": "en1",
+    "major_name": "专业基础综合",
+    "school": "",
+    "target_year": 2027
+  },
+  "timezone": "Asia/Shanghai",
+  "enabled_subjects": [
+    "vocab",
+    "reading",
+    "writing",
+    "politics",
+    "major"
+  ],
+  "paths": {
+    "math_dir": "./data/math",
+    "vocab_dir": "./data/vocab",
+    "reading_dir": "./data/reading",
+    "writing_dir": "./data/writing",
+    "politics_dir": "./data/politics",
+    "major_store": "./data/major/recite-store.json",
+    "weekly_output_dir": "./weekly-reviews"
+  },
+  "presets": {
+    "math_index": null,
+    "english_notes": null,
+    "writing_templates": null,
+    "politics_essay": null,
+    "major_index": null
+  },
+  "defaults": {
+    "vocab_batch_size": 25,
+    "major_daily_minutes": 45,
+    "major_intervals": [1, 2, 5, 10, 21],
+    "explanation_depth": "standard"
+  },
+  "weekly_review": {
+    "enabled_modules": [
+      "vocab",
+      "reading",
+      "politics",
+      "major"
+    ],
+    "cooldown_days": 14,
+    "quotas": {
+      "math_modules": {},
+      "vocab": 25,
+      "reading_passages": 1,
+      "politics": 12,
+      "major": 2
+    }
+  }
+}

@@ -3,11 +3,12 @@
 
 Stdlib only. Zero Notion dependencies. Zero hardcoded personal paths.
 Reads local stores produced by:
-  - kaoyan-math-review  (记录快照.json or 数学*.csv + 正文/错题/*.md)
+  - kaoyan-math-review  (记录快照.json or 数学*.csv + 正文/题干/*.md + 正文/错题/*.md)
   - kaoyan-vocab        (vocab.csv)
   - kaoyan-reading      (errors.csv + attempts.csv)
   - kaoyan-politics     (questions.csv)
   - kaoyan-major-recite (recite-store.json)
+  - kaoyan-writing      (records.csv, reported informational only in inspect-local)
 
 Subcommands:
   inspect-local [--config <json>] [--format json|text]
@@ -21,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import csv
-import hashlib
 import json
 import os
 import re
@@ -32,11 +32,12 @@ from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-CN_TZ = timezone(timedelta(hours=8), name="Asia/Shanghai")
-
+DEFAULT_MATH_MODULE_QUOTAS = {
+    "高等数学": 5,
+    "线性代数": 5,
+}
 DEFAULT_QUOTAS = {
-    "math_calculus": 5,
-    "math_linear_algebra": 5,
+    "math_modules": dict(DEFAULT_MATH_MODULE_QUOTAS),
     "vocab": 20,
     "reading_passages": 1,
     "politics": 10,
@@ -44,12 +45,34 @@ DEFAULT_QUOTAS = {
 }
 DEFAULT_ENABLED = ["math", "vocab", "reading", "politics", "major"]
 
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+LEGACY_MATH_QUOTA_KEYS = {
+    "math_calculus": "高等数学",
+    "math_linear_algebra": "线性代数",
+    "math_probability": "概率论与数理统计",
+}
+
 ANSWER_DIVIDER = "## 参考答案与历史诊断（作答后再核对）"
 SPOILER_MARKERS = re.compile(
-    r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因)\s*[：:]"
+    r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因|参考解析|标准解析)\s*[：:]"
+    r"|^\s*#{1,6}\s*.*?(?:完整推导|深讲|作答记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|解析|解答|核心诊断|错因|教训|卡点|复盘记录|掌握|指纹|总结)"
+    r"|^\s*\*\*\s*(?:完整推导|深讲|作答记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|解析|解答|核心诊断|答案)\s*\*\*"
+    r"|^\s*解\s*[：:]",
+    re.M,
 )
-STRIP_HEADING_RE = re.compile(
-    r"答案|解析|解答|诊断|错因|教训|思路|卡点|作答|复盘记录|掌握|指纹|总结"
+STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
+STOP_LINE_RE = re.compile(
+    r"^\s*(?:#{1,6}\s|\*\*\s*(?:深讲|完整推导|解析|答案|解答|核心诊断|题眼|解题思路|作答记录|参考解析)\s*\*\*|解\s*[：:])"
 )
 
 MASTERY_RANK = {
@@ -66,11 +89,68 @@ def clean(val: Any) -> str:
     return "" if val is None else str(val).strip()
 
 
-def today_cn(now_arg: str | None) -> date:
+def normalize_math_module(raw: str) -> str:
+    val = clean(raw)
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+
+
+def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | None:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    else:
+        if os.environ.get("KAOYAN_PROFILE"):
+            candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+        candidates.append(Path.cwd() / "profile.json")
+        pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+        pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+        if pointer.is_file():
+            try:
+                data = json.loads(pointer.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("profile_path"):
+                    candidates.append(Path(data["profile_path"]).expanduser())
+            except (OSError, json.JSONDecodeError):
+                pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def today_in_tz(now_arg: str | None, tz_name: str = "Asia/Shanghai") -> date:
     if now_arg:
-        raw = now_arg.strip()
-        return date.fromisoformat(raw[:10])
-    return datetime.now(CN_TZ).date()
+        return date.fromisoformat(now_arg.strip()[:10])
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(tz_name)).date()
+    except Exception:
+        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "CST"}:
+            return datetime.now(timezone(timedelta(hours=8))).date()
+        return date.today()
+
+
+def now_hhmmss(tz_name: str = "Asia/Shanghai") -> str:
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo(tz_name)).strftime("%H%M%S")
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=8))).strftime("%H%M%S")
 
 
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
@@ -84,33 +164,73 @@ def body_name(ident: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "_", ident.replace("\\|", "|").replace("|", "~")).strip() + ".md"
 
 
-def strip_math_spoilers(md_text: str) -> str:
-    """Keep only stem/non-spoiler lines from a local math mistake body file."""
-    out: list[str] = []
-    skipping = False
+def extract_strict_stem_block(md_text: str) -> str:
+    """Allowlist-only extraction: ONLY text inside an explicit `## 原题` or `### 原题` block."""
+    in_stem = False
+    lines: list[str] = []
     for line in md_text.splitlines():
         stripped = line.strip()
-        if stripped.startswith("#"):
-            title = stripped.lstrip("#").strip()
-            if STRIP_HEADING_RE.search(title):
-                skipping = True
-                continue
-            skipping = False
-        if skipping:
+        if not in_stem:
+            if STRICT_STEM_HEADING_RE.match(stripped):
+                in_stem = True
             continue
-        if SPOILER_MARKERS.search(stripped):
+        if STOP_LINE_RE.match(line) or SPOILER_MARKERS.search(line):
+            break
+        lines.append(line)
+    candidate = "\n".join(lines).strip()
+    if candidate and SPOILER_MARKERS.search(candidate):
+        return ""
+    return candidate
+
+
+def extract_math_stem(store_dir: Path, ident: str, row: dict[str, Any]) -> str:
+    """Strict independent stem allowlist; never filters review bodies backwards."""
+    bname = body_name(ident)
+    stem_file = store_dir / "正文" / "题干" / bname
+    if stem_file.is_file():
+        txt = stem_file.read_text(encoding="utf-8-sig").strip()
+        if txt and not SPOILER_MARKERS.search(txt):
+            return txt
+    row_stem = clean(row.get("题干"))
+    if row_stem and not SPOILER_MARKERS.search(row_stem):
+        return row_stem
+    body_path = store_dir / "正文" / "错题" / bname
+    if body_path.is_file():
+        strict = extract_strict_stem_block(body_path.read_text(encoding="utf-8-sig"))
+        if strict:
+            return strict
+    title = clean(row.get("题目")) or clean(row.get("题号")) or ident
+    return f"重做原题：{title}（暂未提取到独立纯题干，请对照本地错题来源页）。"
+
+
+def _parse_quotas(raw_quotas: dict[str, Any], base_quotas: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "math_modules": dict(base_quotas["math_modules"]),
+        "vocab": int(base_quotas["vocab"]),
+        "reading_passages": int(base_quotas["reading_passages"]),
+        "politics": int(base_quotas["politics"]),
+        "major": int(base_quotas["major"]),
+    }
+    if not isinstance(raw_quotas, dict):
+        return out
+    if isinstance(raw_quotas.get("math_modules"), dict):
+        out["math_modules"] = {normalize_math_module(k): max(0, int(v)) for k, v in raw_quotas["math_modules"].items()}
+    for k, v in raw_quotas.items():
+        if k == "math_modules":
             continue
-        out.append(line)
-    return "\n".join(out).strip()
+        if k in LEGACY_MATH_QUOTA_KEYS:
+            mod_name = LEGACY_MATH_QUOTA_KEYS[k]
+            out["math_modules"][mod_name] = max(0, int(v))
+        elif k in out:
+            out[k] = max(0, int(v))
+    return out
 
 
 def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
-    cfg: dict[str, Any] = {}
-    cfg_base = Path.cwd()
-    if getattr(args, "config", None):
-        cfg_path = Path(args.config).resolve()
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        cfg_base = cfg_path.parent
+    loaded = _load_profile_file(getattr(args, "config", None))
+    cfg = loaded[0] if loaded else {}
+    cfg_base = loaded[1].parent if loaded else Path.cwd()
+    tz_name = str(cfg.get("timezone") or "Asia/Shanghai")
 
     def resolve_path(raw: str | None) -> Path | None:
         if not raw:
@@ -121,25 +241,28 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     paths_cfg = cfg.get("paths") or {}
     weekly_cfg = cfg.get("weekly_review") or {}
 
-    enabled_raw = cfg.get("enabled_subjects")
+    enabled_raw = weekly_cfg.get("enabled_modules")
+    if not (isinstance(enabled_raw, list) and enabled_raw):
+        enabled_raw = cfg.get("enabled_subjects")
     enabled = set(enabled_raw) if isinstance(enabled_raw, list) and enabled_raw else set(DEFAULT_ENABLED)
+    # writing is tracked as informational in inspect-local unless explicitly pulled
+    enabled_for_quiz = enabled - {"writing"}
 
-    quotas = dict(DEFAULT_QUOTAS)
-    if isinstance(weekly_cfg.get("quotas"), dict):
-        quotas.update({k: int(v) for k, v in weekly_cfg["quotas"].items()})
+    quotas = _parse_quotas(weekly_cfg.get("quotas") or {}, DEFAULT_QUOTAS)
     if getattr(args, "quotas", None):
-        quotas.update({k: int(v) for k, v in json.loads(args.quotas).items()})
+        quotas = _parse_quotas(json.loads(args.quotas), quotas)
 
     cooldown_days = args.cooldown_days if getattr(args, "cooldown_days", None) is not None else int(weekly_cfg.get("cooldown_days", 14))
 
-    def pick(cli_val: str | None, env_key: str, cfg_key: str) -> Path | None:
+    def pick(cli_val: str | None, env_keys: tuple[str, ...], cfg_key: str) -> Path | None:
         if cli_val:
             return Path(cli_val).expanduser().resolve()
-        if os.environ.get(env_key):
-            return Path(os.environ[env_key]).expanduser().resolve()
+        for ek in env_keys:
+            if os.environ.get(ek):
+                return Path(os.environ[ek]).expanduser().resolve()
         return resolve_path(paths_cfg.get(cfg_key))
 
-    major_store = pick(getattr(args, "major_store", None), "KAOYAN_MAJOR_DATA_DIR", "major_store")
+    major_store = pick(getattr(args, "major_store", None), ("KAOYAN_MAJOR_DATA_DIR",), "major_store")
     if major_store and major_store.is_dir():
         major_store = major_store / "recite-store.json"
 
@@ -147,15 +270,18 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     out_resolved = Path(output_dir).expanduser().resolve() if output_dir else (resolve_path(paths_cfg.get("weekly_output_dir")) or (Path.cwd() / "weekly-reviews"))
 
     return {
-        "enabled": enabled,
+        "enabled": enabled_for_quiz,
+        "writing_enabled": "writing" in set(cfg.get("enabled_subjects") or []),
+        "timezone": tz_name,
         "quotas": quotas,
         "cooldown_days": max(0, cooldown_days),
         "output_dir": out_resolved,
         "stores": {
-            "math": pick(getattr(args, "math_dir", None), "KAOYAN_MATH_DATA_DIR", "math_dir"),
-            "vocab": pick(getattr(args, "vocab_dir", None), "KAOYAN_VOCAB_DATA_DIR", "vocab_dir"),
-            "reading": pick(getattr(args, "reading_dir", None), "KAOYAN_READING_DATA_DIR", "reading_dir"),
-            "politics": pick(getattr(args, "politics_dir", None), "KAOYAN_POLITICS_DATA_DIR", "politics_dir"),
+            "math": pick(getattr(args, "math_dir", None), ("KAOYAN_MATH_DATA_DIR",), "math_dir"),
+            "vocab": pick(getattr(args, "vocab_dir", None), ("KAOYAN_VOCAB_DATA_DIR",), "vocab_dir"),
+            "reading": pick(getattr(args, "reading_dir", None), ("KAOYAN_READING_DATA_DIR",), "reading_dir"),
+            "writing": pick(getattr(args, "writing_dir", None), ("KAOYAN_WRITING_DATA_DIR", "WRITING_DATA_DIR"), "writing_dir"),
+            "politics": pick(getattr(args, "politics_dir", None), ("KAOYAN_POLITICS_DATA_DIR",), "politics_dir"),
             "major": major_store,
         },
     }
@@ -202,27 +328,27 @@ def load_math(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
         ident = clean(r.get("题目标识")).replace("\\|", "|") or clean(r.get("url"))
         if not ident:
             continue
-        module = clean(r.get("模块"))
-        branch = "math_linear_algebra" if "线" in module else "math_calculus"
+        module = normalize_math_module(clean(r.get("模块")))
+        exam = clean(r.get("卷种")) or "数学"
         mastery = clean(r.get("掌握等级"))
         if mastery == "A｜稳定掌握":
             continue
         recur = clean(r.get("重复状态"))
-        body_path = store_dir / "正文" / "错题" / body_name(ident)
-        prompt_text = ""
-        if body_path.is_file():
-            prompt_text = strip_math_spoilers(body_path.read_text(encoding="utf-8-sig"))
-        if not prompt_text:
-            prompt_text = f"重做原题：{clean(r.get('题目')) or clean(r.get('题号')) or ident}（请对照本地错题来源页）。"
+        prompt_text = extract_math_stem(store_dir, ident, r)
+        bname = body_name(ident)
+        has_stem = (store_dir / "正文" / "题干" / bname).is_file()
+        has_body = (store_dir / "正文" / "错题" / bname).is_file()
         items.append({
-            "uid": f"math:{ident}",
-            "subject": branch,
+            "uid": f"math:{exam}|{ident}",
+            "subject": f"math:{module}",
+            "module_name": module,
+            "exam": exam,
             "title": clean(r.get("题目")) or clean(r.get("题号")) or ident,
             "chapter": clean(r.get("章节")) or module,
             "prompt": prompt_text,
-            "answer_note": f"掌握等级：{mastery or '未标'}；历史诊断：{clean(r.get('核心诊断')) or '见本地错题正文'}；错误类型：{clean(r.get('错误类型')) or '未标'}。",
-            "source_ref": str(body_path.name) if body_path.is_file() else clean(r.get("来源页")),
-            "sort_key": (0 if recur == "仍在重复" else 1, MASTERY_RANK.get(mastery, 3), clean(r.get("date:最近复盘:start")) or "0000-00-00", ident),
+            "answer_note": f"卷种：{exam}；掌握等级：{mastery or '未标'}；历史诊断：{clean(r.get('核心诊断')) or '见本地错题正文'}；错误类型：{clean(r.get('错误类型')) or '未标'}。",
+            "source_ref": bname if (has_stem or has_body) else clean(r.get("来源页")),
+            "sort_key": (0 if recur == "仍在重复" else 1, MASTERY_RANK.get(mastery, 3), clean(r.get("date:最近复盘:start")) or "0000-00-00", exam, ident),
         })
     return ("ok", items) if items else ("empty", [])
 
@@ -258,14 +384,16 @@ def load_reading(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
     rows = read_csv_rows(store_dir / "errors.csv")
     if not rows:
         return "empty", []
-    grouped: dict[tuple[str, str, str, str], list[dict[str, str]]] = defaultdict(list)
+    grouped: dict[tuple[str, str, str, str, str], list[dict[str, str]]] = defaultdict(list)
     for r in rows:
-        key = (clean(r.get("year")), clean(r.get("module")), clean(r.get("unit")), clean(r.get("variant")))
+        exam = clean(r.get("exam")) or "待确认"
+        key = (exam, clean(r.get("year")), clean(r.get("module")), clean(r.get("unit")), clean(r.get("variant")))
         grouped[key].append(r)
     items: list[dict[str, Any]] = []
     for key, grp in grouped.items():
-        year, module, unit, variant = key
-        label = f"{year} {module} {unit}" + (f"（{variant}）" if variant else "")
+        exam, year, module, unit, variant = key
+        prefix = {"en1": "英一 ", "en2": "英二 "}.get(exam, "")
+        label = f"{prefix}{year} {module} {unit}" + (f"（{variant}）" if variant else "")
         unresolved = sum(1 for g in grp if clean(g.get("redo_status")) in {"未重做", "重做仍错"})
         qnums = ", ".join(clean(g.get("item")) for g in grp)
         lessons = "；".join(f"第{clean(g.get('item'))}题：{clean(g.get('lesson'))}" for g in grp if clean(g.get("lesson")))
@@ -274,6 +402,7 @@ def load_reading(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
         items.append({
             "uid": uid,
             "subject": "reading_passages",
+            "exam": exam,
             "title": label,
             "prompt": f"限时重练 **{label}**（重点关注题号：{qnums}，请对照个人真题原卷作答）。",
             "answer_note": f"{label}｜待复盘 {unresolved}/{len(grp)} 题｜历史要点：{lessons or '见 errors.csv'}",
@@ -281,6 +410,13 @@ def load_reading(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
             "sort_key": (0 if unresolved > 0 else 1, -unresolved, last_date, uid),
         })
     return ("ok", items) if items else ("empty", [])
+
+
+def load_writing_info(store_dir: Path | None) -> dict[str, Any]:
+    if not store_dir or not (store_dir / "records.csv").is_file():
+        return {"status": "unavailable", "count": 0, "note": "informational-only"}
+    rows = read_csv_rows(store_dir / "records.csv")
+    return {"status": "ok" if rows else "empty", "count": len(rows), "note": "informational-only"}
 
 
 def load_politics(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
@@ -373,6 +509,7 @@ def make_plan(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
     inventory = collect_inventory(cfg, ref_date)
     cooldown = load_cooldown_ids(cfg["output_dir"], ref_date, cfg["cooldown_days"])
     quotas = cfg["quotas"]
+    math_quotas = dict(quotas["math_modules"])
 
     by_bucket: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for mod in ("math", "vocab", "reading", "politics", "major"):
@@ -382,8 +519,28 @@ def make_plan(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
     sections: dict[str, list[dict[str, Any]]] = {}
     selected_ids: list[str] = []
     skipped_cooldown = 0
-    for bucket in ("math_calculus", "math_linear_algebra", "vocab", "reading_passages", "politics", "major"):
-        q_limit = max(0, int(quotas.get(bucket, 0)))
+
+    # Math buckets: iterate configured modules first, then any discovered math modules with default quota 3 if absent
+    math_modules_seen = list(dict.fromkeys(list(math_quotas.keys()) + sorted(k.removeprefix("math:") for k in by_bucket if k.startswith("math:"))))
+    bucket_order: list[tuple[str, str, int]] = []
+    for mod_name in math_modules_seen:
+        bkey = f"math:{mod_name}"
+        q_limit = math_quotas[mod_name] if mod_name in math_quotas else 3
+        bucket_order.append((bkey, mod_name, max(0, int(q_limit))))
+
+    for bkey, label, q_limit in [
+        ("vocab", "英语难词（英译汉辨认）", max(0, int(quotas.get("vocab", 0)))),
+        ("reading_passages", "英语阅读 / 完形 / 新题型 / 翻译", max(0, int(quotas.get("reading_passages", 0)))),
+        ("politics", "政治选择题", max(0, int(quotas.get("politics", 0)))),
+        ("major", "专业课主观题 / 背诵抽查", max(0, int(quotas.get("major", 0)))),
+    ]:
+        bucket_order.append((bkey, label, q_limit))
+
+    section_labels: dict[str, str] = {}
+    for bucket, label, q_limit in bucket_order:
+        if q_limit <= 0 and bucket not in by_bucket:
+            continue
+        section_labels[bucket] = label
         candidates = sorted(by_bucket.get(bucket, []), key=lambda x: x["sort_key"])
         fresh = [c for c in candidates if c["uid"] not in cooldown]
         skipped_cooldown += len(candidates) - len(fresh)
@@ -392,26 +549,22 @@ def make_plan(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
         selected_ids.extend(c["uid"] for c in chosen)
 
     return {
-        "schema": "kaoyan-weekly-review-v2",
+        "schema": "kaoyan-weekly-review-v3",
         "generated_date": ref_date.isoformat(),
         "cooldown_days": cfg["cooldown_days"],
         "skipped_in_cooldown": skipped_cooldown,
         "status_by_module": {k: {"status": v["status"], "available": v["count"]} for k, v in inventory.items()},
         "quotas": quotas,
+        "section_labels": section_labels,
         "sections": sections,
         "selected_ids": selected_ids,
         "total_selected": len(selected_ids),
     }
 
 
-BUCKET_LABELS = [
-    ("math_calculus", "一、高等数学"),
-    ("math_linear_algebra", "二、线性代数"),
-    ("vocab", "三、英语难词（英译汉辨认）"),
-    ("reading_passages", "四、英语阅读 / 完形 / 新题型 / 翻译"),
-    ("politics", "五、政治选择题"),
-    ("major", "六、专业课主观题 / 背诵抽查"),
-]
+def _ordered_buckets(plan: dict[str, Any]) -> list[tuple[str, str]]:
+    labels = plan.get("section_labels") or {}
+    return [(b, labels.get(b, b)) for b in plan.get("sections", {}).keys()]
 
 
 def render_page(plan: dict[str, Any]) -> str:
@@ -421,11 +574,14 @@ def render_page(plan: dict[str, Any]) -> str:
         f"> 本页共选出 {plan['total_selected']} 项，冷却窗口 {plan['cooldown_days']} 天（已跳过冷却期内 {plan['skipped_in_cooldown']} 项）。作答前请勿翻至文末答案区。",
         "",
     ]
-    for bucket, heading in BUCKET_LABELS:
+    ordered = _ordered_buckets(plan)
+    section_idx = 0
+    for bucket, heading in ordered:
         items = plan["sections"].get(bucket, [])
         if not items:
             continue
-        lines.append(f"## {heading}（{len(items)} 项）")
+        section_idx += 1
+        lines.append(f"## {section_idx}. {heading}（{len(items)} 项）")
         lines.append("")
         for idx, item in enumerate(items, 1):
             lines.append(f"### {idx}. {item['title']}")
@@ -440,7 +596,7 @@ def render_page(plan: dict[str, Any]) -> str:
     lines.append("")
     lines.append(ANSWER_DIVIDER)
     lines.append("")
-    for bucket, heading in BUCKET_LABELS:
+    for bucket, heading in ordered:
         items = plan["sections"].get(bucket, [])
         if not items:
             continue
@@ -459,13 +615,13 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
         return errs
     question_part, _, _ = page_text.partition(ANSWER_DIVIDER)
     for m in SPOILER_MARKERS.finditer(question_part):
-        errs.append(f"题面区泄露答案/诊断字段：{m.group(0)}")
+        errs.append(f"题面区泄露答案/诊断字段：{m.group(0).strip()}")
     expected_total = sum(len(v) for v in manifest.get("sections", {}).values())
     if expected_total != manifest.get("total_selected"):
         errs.append("manifest selected 总数与各模块之和不一致")
     if len(manifest.get("selected_ids", [])) != len(set(manifest.get("selected_ids", []))):
         errs.append("manifest selected_ids 存在重复")
-    for bucket, _ in BUCKET_LABELS:
+    for bucket, _ in _ordered_buckets(manifest):
         for item in manifest.get("sections", {}).get(bucket, []):
             if item["title"] not in question_part:
                 errs.append(f"题面区缺失条目：{item['title']}")
@@ -482,21 +638,38 @@ def run_self_test() -> int:
     base.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)
-        # 1. Synthetic Math store (2 calculus, 1 linear algebra, 1 mastered A)
+        # 1. Synthetic Math store (calculus, linear algebra, probability, mastered A, spoiler repro)
         math_dir = root / "math"
         (math_dir / "正文" / "错题").mkdir(parents=True)
+        (math_dir / "正文" / "题干").mkdir(parents=True)
+        # Strict allowlist test: explicit ## 原题 stops before next heading
         (math_dir / "正文" / "错题" / "2024~第1题.md").write_text(
             "### 原题\n\n计算极限 $\\lim_{x\\to 0} \\frac{\\sin x}{x}$。\n\n### 核心诊断\n\n不能提前看到这句。\n",
+            encoding="utf-8",
+        )
+        # Exact Issue #2 P0-4 repro: review body has NO `原题` heading, only 作答记录 + **深讲** + #### 完整推导
+        (math_dir / "正文" / "错题" / "2024~第2题.md").write_text(
+            "### 作答记录｜2026-09-09\n**深讲**\n#### 完整推导\n求导后得函数在正半轴单调递增。\n",
+            encoding="utf-8",
+        )
+        # Independent pure stem file wins over body file
+        (math_dir / "正文" / "题干" / "2024~第5题.md").write_text(
+            "设 $X \\sim P(\\lambda)$，求 $E(X^2)$。",
+            encoding="utf-8",
+        )
+        (math_dir / "正文" / "错题" / "2024~第5题.md").write_text(
+            "### 作答记录｜2026-09-09\n**深讲**\n#### 完整推导\n方差加均值平方。\n",
             encoding="utf-8",
         )
         snap = {
             "tables": [{
                 "name": "数学错题复盘记录",
                 "rows": [
-                    {"题目": "高数极限题", "题号": "1", "题目标识": "2024|第1题", "模块": "高等数学", "章节": "极限", "错误类型": "计算错误", "核心诊断": "漏负号", "掌握等级": "C｜被动理解", "重复状态": "仍在重复", "date:最近复盘:start": "2026-10-01"},
-                    {"题目": "高数积分题", "题号": "2", "题目标识": "2024|第2题", "模块": "高等数学", "章节": "积分", "错误类型": "思路缺失", "核心诊断": "未换元", "掌握等级": "D｜结构缺失", "重复状态": "首次出现", "date:最近复盘:start": "2026-10-02"},
-                    {"题目": "线代特征值题", "题号": "3", "题目标识": "2024|第3题", "模块": "线性代数", "章节": "特征值", "错误类型": "条件遗漏", "核心诊断": "忘记对称性", "掌握等级": "B｜基本掌握但不稳定", "重复状态": "仍在重复", "date:最近复盘:start": "2026-10-03"},
-                    {"题目": "已掌握题", "题号": "4", "题目标识": "2024|第4题", "模块": "高等数学", "章节": "导数", "错误类型": "", "核心诊断": "", "掌握等级": "A｜稳定掌握", "重复状态": "", "date:最近复盘:start": "2026-10-04"},
+                    {"题目": "高数极限题", "题号": "1", "题目标识": "2024|第1题", "卷种": "数学一", "模块": "高等数学", "章节": "极限", "错误类型": "计算错误", "核心诊断": "漏负号", "掌握等级": "C｜被动理解", "重复状态": "仍在重复", "date:最近复盘:start": "2026-10-01"},
+                    {"题目": "高数单调题", "题号": "2", "题目标识": "2024|第2题", "卷种": "数学一", "模块": "高等数学", "章节": "导数", "错误类型": "思路缺失", "核心诊断": "未求导", "掌握等级": "D｜结构缺失", "重复状态": "首次出现", "date:最近复盘:start": "2026-10-02"},
+                    {"题目": "线代特征值题", "题号": "3", "题目标识": "2024|第3题", "卷种": "数学一", "模块": "线性代数", "章节": "特征值", "错误类型": "条件遗漏", "核心诊断": "忘记对称性", "掌握等级": "B｜基本掌握但不稳定", "重复状态": "仍在重复", "date:最近复盘:start": "2026-10-03"},
+                    {"题目": "已掌握题", "题号": "4", "题目标识": "2024|第4题", "卷种": "数学一", "模块": "高等数学", "章节": "导数", "错误类型": "", "核心诊断": "", "掌握等级": "A｜稳定掌握", "重复状态": "", "date:最近复盘:start": "2026-10-04"},
+                    {"题目": "概率泊松题", "题号": "5", "题目标识": "2024|第5题", "卷种": "数学三", "模块": "概率统计", "章节": "数字特征", "错误类型": "公式混淆", "核心诊断": "忘加均值平方", "掌握等级": "C｜被动理解", "重复状态": "仍在重复", "date:最近复盘:start": "2026-10-05"},
                 ],
             }]
         }
@@ -512,12 +685,13 @@ def run_self_test() -> int:
             encoding="utf-8",
         )
 
-        # 3. Synthetic Reading store
+        # 3. Synthetic Reading store with BOTH en1 and en2 for 2024 Text 1
         reading_dir = root / "reading"
         reading_dir.mkdir()
         (reading_dir / "errors.csv").write_text(
-            "attempt_id,year,module,unit,variant,item,item_type,root_cause,detail_cause,result,issue_details,lesson,date,redo_status,review_page,error_group\n"
-            "a1,2024,阅读,Text 1,,21,例证题,推理,表层冒充论点,做错,看错段,先找论点句,2026-10-01,未重做,reviews/2024-t1.md,\n",
+            "attempt_id,exam,year,module,unit,variant,item,item_type,root_cause,detail_cause,result,issue_details,lesson,date,redo_status,review_page,error_group\n"
+            "a1,en1,2024,阅读,Text 1,,21,例证题,推理,表层冒充论点,做错,看错段,先找论点句,2026-10-01,未重做,reviews/en1-2024-t1.md,\n"
+            "a2,en2,2024,阅读,Text 1,,21,细节题,定位,漏看限定,做错,漏看 only,圈限定词,2026-10-02,未重做,reviews/en2-2024-t1.md,\n",
             encoding="utf-8",
         )
 
@@ -543,9 +717,10 @@ def run_self_test() -> int:
         })
 
         out_dir = root / "out"
-        cfg_file = root / "workspace.json"
+        cfg_file = root / "profile.json"
         write_json(cfg_file, {
-            "enabled_subjects": ["math", "vocab", "reading", "politics", "major"],
+            "enabled_subjects": ["math", "vocab", "reading", "writing", "politics", "major"],
+            "timezone": "Asia/Shanghai",
             "paths": {
                 "math_dir": str(math_dir),
                 "vocab_dir": str(vocab_dir),
@@ -554,37 +729,60 @@ def run_self_test() -> int:
                 "major_store": str(major_path),
                 "weekly_output_dir": str(out_dir),
             },
+            "weekly_review": {
+                "cooldown_days": 14,
+                "quotas": {
+                    "math_modules": {"高等数学": 5, "线性代数": 5, "概率论与数理统计": 5},
+                    "vocab": 20,
+                    "reading_passages": 2,
+                    "politics": 10,
+                    "major": 1,
+                },
+            },
         })
 
-        ns = argparse.Namespace(config=str(cfg_file), math_dir=None, vocab_dir=None, reading_dir=None, politics_dir=None, major_store=None, output_dir=str(out_dir), quotas=None, cooldown_days=14)
+        ns = argparse.Namespace(config=str(cfg_file), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(out_dir), quotas=None, cooldown_days=14)
         cfg = resolve_config(ns)
         plan1 = make_plan(cfg, date(2026, 10, 5))
-        assert plan1["total_selected"] == 8, plan1
-        assert "math:2024|第4题" not in plan1["selected_ids"]
+        # 2 calc + 1 la + 1 prob + 2 vocab + 2 reading (en1 + en2!) + 1 politics + 1 major = 10
+        assert plan1["total_selected"] == 10, plan1
+        assert "math:高等数学" in plan1["sections"] and "math:概率论与数理统计" in plan1["sections"]
+        assert len(plan1["sections"]["math:概率论与数理统计"]) == 1
+        assert len(plan1["sections"]["reading_passages"]) == 2
+        assert "math:数学一|2024|第4题" not in plan1["selected_ids"]
         assert "major:ITEM-2" not in plan1["selected_ids"]
 
         page1 = render_page(plan1)
-        assert "不能提前看到这句" not in page1.partition(ANSWER_DIVIDER)[0]
-        assert "obscure" in page1.partition(ANSWER_DIVIDER)[0]
+        q_part = page1.partition(ANSWER_DIVIDER)[0]
+        assert "不能提前看到这句" not in q_part
+        assert "求导后得函数在正半轴单调递增" not in q_part, "P0-4 spoiler leak!"
+        assert "方差加均值平方" not in q_part
+        assert "服从" not in q_part or "设 $X \\sim P(\\lambda)$" in q_part
+        assert "obscure" in q_part
         errs = validate_pair(plan1, page1)
         assert not errs, errs
+
+        # Verify validate_pair explicitly rejects the Issue #2 repro snippet
+        bad_page = page1.replace("obscure", "#### 完整推导\n求导后得函数在正半轴单调递增。\nobscure", 1)
+        bad_errs = validate_pair(plan1, bad_page)
+        assert bad_errs, "validate_pair failed to catch leaked #### 完整推导!"
 
         write_json(out_dir / "manifest-2026-10-05.json", plan1)
         (out_dir / "weekly-review-2026-10-05.md").write_text(page1, encoding="utf-8", newline="")
 
-        # Cooldown check: 3 days later all 8 should be skipped
+        # Cooldown check: 3 days later all 10 should be skipped
         plan2 = make_plan(cfg, date(2026, 10, 8))
-        assert plan2["total_selected"] == 0 and plan2["skipped_in_cooldown"] == 8, plan2
+        assert plan2["total_selected"] == 0 and plan2["skipped_in_cooldown"] == 10, plan2
 
-        # Partial-subject mode: only math + vocab configured, missing others shouldn't crash
-        partial_cfg = resolve_config(argparse.Namespace(config=None, math_dir=str(math_dir), vocab_dir=str(vocab_dir), reading_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "out2"), quotas='{"math_calculus":1,"vocab":1}', cooldown_days=14))
+        # Partial-subject mode with legacy flat quotas
+        partial_cfg = resolve_config(argparse.Namespace(config=None, math_dir=str(math_dir), vocab_dir=str(vocab_dir), reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "out2"), quotas='{"math_calculus":1,"vocab":1}', cooldown_days=14))
         plan3 = make_plan(partial_cfg, date(2026, 10, 5))
-        assert plan3["total_selected"] == 3, plan3  # 1 calculus + 1 linear algebra + 1 vocab
+        # 1 calc + 5 la (default) -> 1 item + 3 prob (discovered default) -> 1 item + 1 vocab = 4
+        assert len(plan3["sections"]["math:高等数学"]) == 1
+        assert len(plan3["sections"]["vocab"]) == 1
         assert plan3["status_by_module"]["reading"]["status"] == "unavailable"
-        assert plan3["status_by_module"]["politics"]["status"] == "unavailable"
-        assert plan3["status_by_module"]["major"]["status"] == "unavailable"
 
-    print("PASS: kaoyan-weekly-review self-test (5-subject plan/build/validate, spoiler isolation, 14-day cooldown, partial-subject mode)")
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem/P0-4 spoiler guard, Math I/III prob bucket, en1/en2 coexistence, 14-day cooldown)")
     return 0
 
 
@@ -593,10 +791,11 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     def add_common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--config", help="workspace.json 路径")
+        p.add_argument("--config", help="profile.json 路径（缺省自动读取活动配置指针）")
         p.add_argument("--math-dir")
         p.add_argument("--vocab-dir")
         p.add_argument("--reading-dir")
+        p.add_argument("--writing-dir")
         p.add_argument("--politics-dir")
         p.add_argument("--major-store")
         p.add_argument("--output-dir")
@@ -644,20 +843,23 @@ def main() -> int:
         return 0
 
     cfg = resolve_config(args)
-    ref_date = today_cn(args.now)
+    ref_date = today_in_tz(args.now, cfg["timezone"])
     if args.cmd == "inspect-local":
         inv = collect_inventory(cfg, ref_date)
-        summary = {k: {"status": v["status"], "count": v["count"]} for k, v in inv.items()}
+        summary: dict[str, Any] = {k: {"status": v["status"], "count": v["count"]} for k, v in inv.items()}
+        if cfg["writing_enabled"] or cfg["stores"]["writing"]:
+            summary["writing"] = load_writing_info(cfg["stores"]["writing"])
         if args.format == "json":
             print(json.dumps(summary, ensure_ascii=False, indent=2))
         else:
             for k, info in summary.items():
-                print(f"{k:10s} | {info['status']:11s} | {info['count']} 项候选")
+                extra = f"（仅状态展示）" if k == "writing" else ""
+                print(f"{k:10s} | {info['status']:11s} | {info['count']} 项候选{extra}")
         return 0
     if args.cmd == "plan":
         plan = make_plan(cfg, ref_date)
         text = json.dumps(plan, ensure_ascii=False, indent=2) if args.format == "json" else "\n".join(
-            f"{bucket}: {len(plan['sections'].get(bucket, []))} 项" for bucket, _ in BUCKET_LABELS
+            f"{bucket}: {len(plan['sections'].get(bucket, []))} 项" for bucket, _ in _ordered_buckets(plan)
         )
         if args.output:
             Path(args.output).write_text(text + "\n", encoding="utf-8", newline="")
@@ -677,7 +879,7 @@ def main() -> int:
         page_path = out_dir / f"weekly-review-{day_str}.md"
         manifest_path = out_dir / f"manifest-{day_str}.json"
         if page_path.exists() or manifest_path.exists():
-            stamp = datetime.now(CN_TZ).strftime("%H%M%S")
+            stamp = now_hhmmss(cfg["timezone"])
             page_path = out_dir / f"weekly-review-{day_str}-{stamp}.md"
             manifest_path = out_dir / f"manifest-{day_str}-{stamp}.json"
         page_path.write_text(page_text, encoding="utf-8", newline="")

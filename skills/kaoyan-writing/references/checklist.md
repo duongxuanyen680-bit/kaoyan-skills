@@ -1,6 +1,6 @@
 # 批改判据
 
-模板模式下括号内为内置 [templates-and-bank.md](templates-and-bank.md) 的对应位置（若使用自定义模板，以用户模板为准）；无模板通用批改模式按交际任务、数据事实、语法准确性与语言连贯评判。
+模板模式下括号内为仓库预设 [templates-and-bank.md](../../../presets/english/writing-en1/templates-and-bank.md) 的对应位置（若使用自定义模板或单技能独立安装未附带预设，则以用户模板或通用标准为准）；无模板通用批改模式按交际任务、数据事实、语法准确性与语言连贯评判。
 
 ## 1. 任务覆盖
 

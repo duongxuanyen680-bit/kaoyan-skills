@@ -1,0 +1,62 @@
+{
+  "schema": "kaoyan-skills-profile-v1",
+  "exam_profile": {
+    "math": "数学三",
+    "english": "en2",
+    "major_name": "经济学专业基础",
+    "school": "",
+    "target_year": 2027
+  },
+  "timezone": "Asia/Shanghai",
+  "enabled_subjects": [
+    "math",
+    "vocab",
+    "reading",
+    "writing",
+    "politics",
+    "major"
+  ],
+  "paths": {
+    "math_dir": "./data/math",
+    "vocab_dir": "./data/vocab",
+    "reading_dir": "./data/reading",
+    "writing_dir": "./data/writing",
+    "politics_dir": "./data/politics",
+    "major_store": "./data/major/recite-store.json",
+    "weekly_output_dir": "./weekly-reviews"
+  },
+  "presets": {
+    "math_index": null,
+    "english_notes": null,
+    "writing_templates": null,
+    "politics_essay": null,
+    "major_index": null
+  },
+  "defaults": {
+    "vocab_batch_size": 20,
+    "major_daily_minutes": 30,
+    "major_intervals": [1, 3, 7, 14, 30],
+    "explanation_depth": "standard"
+  },
+  "weekly_review": {
+    "enabled_modules": [
+      "math",
+      "vocab",
+      "reading",
+      "politics",
+      "major"
+    ],
+    "cooldown_days": 14,
+    "quotas": {
+      "math_modules": {
+        "高等数学": 4,
+        "线性代数": 3,
+        "概率论与数理统计": 3
+      },
+      "vocab": 20,
+      "reading_passages": 1,
+      "politics": 10,
+      "major": 2
+    }
+  }
+}

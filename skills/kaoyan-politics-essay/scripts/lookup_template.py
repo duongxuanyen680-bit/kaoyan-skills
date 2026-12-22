@@ -1,24 +1,65 @@
 #!/usr/bin/env python3
-"""Fetch verbatim template blocks by code from the built-in or user-supplied recitation handbook."""
+"""Fetch verbatim template blocks by code from the configured or built-in recitation handbook."""
 import argparse
+import json
 import os
 import re
 import sys
+from pathlib import Path
 
-DEFAULT_HANDBOOK = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-    "references",
-    "recitation-handbook.md",
-)
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = SKILL_ROOT.parents[1] if len(SKILL_ROOT.parents) >= 2 else SKILL_ROOT
+REPO_PRESET = REPO_ROOT / "presets/politics/essay-2027/recitation-handbook.md"
+LOCAL_PRESET = SKILL_ROOT / "references/recitation-handbook.md"
 HEADER_RE = re.compile(r"^###\s+\[(3[4-8]-\d)\]\s+(.+)$")
 
 
-def parse_handbook(path: str) -> dict[str, str]:
-    with open(path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines()
+def _load_profile_handbook() -> Path | None:
+    candidates = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        val = (cfg.get("presets") or {}).get("politics_essay") if isinstance(cfg, dict) else None
+        if val:
+            target = Path(str(val)).expanduser()
+            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
+    return None
 
+
+def resolve_default_handbook() -> Path | None:
+    env_path = os.environ.get("KAOYAN_POLITICS_ESSAY_HANDBOOK")
+    if env_path:
+        return Path(env_path).expanduser()
+    prof_path = _load_profile_handbook()
+    if prof_path:
+        return prof_path
+    if REPO_PRESET.is_file():
+        return REPO_PRESET
+    if LOCAL_PRESET.is_file():
+        return LOCAL_PRESET
+    return None
+
+
+def parse_handbook(path: Path) -> dict[str, str]:
+    lines = path.read_text(encoding="utf-8").splitlines()
     blocks: dict[str, list[str]] = {}
-    current_code: str | None = None
+    current_code = None
     for line in lines:
         if line.startswith("## ") or line.strip() == "---":
             current_code = None
@@ -30,22 +71,26 @@ def parse_handbook(path: str) -> dict[str, str]:
             continue
         if current_code is not None:
             blocks[current_code].append(line)
-
     return {code: "\n".join(buf).strip() for code, buf in blocks.items()}
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Lookup Kaoyan politics essay templates by code.")
-    parser.add_argument("--handbook", default=os.environ.get("KAOYAN_POLITICS_ESSAY_HANDBOOK", DEFAULT_HANDBOOK))
+    parser.add_argument("--handbook", default=None, help="Path to recitation handbook Markdown")
     parser.add_argument("--codes", nargs="*", default=[], help="Template codes such as 34-4 37-5")
     parser.add_argument("--list", action="store_true", help="List all available template codes")
     args = parser.parse_args()
 
-    if not os.path.exists(args.handbook):
-        print(f"ERROR: handbook not found: {args.handbook}", file=sys.stderr)
+    handbook = Path(args.handbook).expanduser() if args.handbook else resolve_default_handbook()
+    if handbook is None or not handbook.is_file():
+        print(
+            "ERROR: 未找到分析题模板手册。请传入 --handbook <路径>、设置 KAOYAN_POLITICS_ESSAY_HANDBOOK、"
+            "在 profile.json 配置 presets.politics_essay，或放入 presets/politics/essay-2027/recitation-handbook.md。",
+            file=sys.stderr,
+        )
         return 2
 
-    blocks = parse_handbook(args.handbook)
+    blocks = parse_handbook(handbook)
     if args.list:
         for code in sorted(blocks):
             first_line = blocks[code].splitlines()[0]

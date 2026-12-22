@@ -19,14 +19,14 @@ description: 考研英语（英语一 / 英语二）阅读、完形（完型）�
    - [翻译](references/modules/translation.md)：按意群比对修饰、否定与限定词，接受等义表达。多个失分点放 `issue_details`，有明确评分依据才给建议区间。
 3. 先说明原文怎样支持答案，再对照用户当时的思路。缺答案、译文、思路或原文时，完成有把握部分并集中询问缺口。不凭选项反推个人根因。
 4. 客观题仅记录做错、蒙对项，翻译仅记确有问题的句段。每项给证据、用户路径、正确路径、一个暂定最早根因及细因、问题明细和一句话教训。
-5. 只将用户明确标出的难词连同原句移交 `kaoyan-vocab`，不直接改词库或导入全文词汇。
+5. 若同时安装了 `kaoyan-vocab`，仅将用户明确标出的难词连同原句移交 `kaoyan-vocab`；单独使用本技能时直接列出待背难词与原句义，不代改外部词库。
 
 ## 保存、重做与统计
 
-在本技能目录运行 `python -X utf8 scripts/stats.py`。默认数据目录为本技能 `data/`（含 `attempts.csv` 与 `errors.csv`），建议通过环境变量 `KAOYAN_READING_DATA_DIR` 指向用户的独立学习目录。
+在本技能目录运行 `python -B scripts/stats.py`。存储目录发现顺序：`KAOYAN_READING_DATA_DIR` → 活动 `profile.json` 的 `paths.reading_dir` → 本技能 `data/`。
 
-- 确认保存后按 [数据契约](references/data-contract.md) 先 `upsert-attempt` 再批量 `upsert`，最后 `validate` 并回读。全对且有把握只写 attempt（可选同时在 `data/reviews/` 保存复盘 Markdown）。同次补充或重试沿用 `attempt_id`。
-- 更新已确认的重做状态：`update-redo --year 2010 --module 完型 --unit 完型 --item 3 --status 重做已对`（新题型另给 `--variant`）。
-- 统计查询：`compare --count N`、`stats [--week]`、`worst --top N`、`trend`（均可加 `--module 模块`）。报告样本数与分母，区分尝试、明细和问题事件。
-- 首次设置时运行 `init`。测试请将 `KAOYAN_READING_DATA_DIR` 指向隔离临时目录。
+- 确认保存后按 [数据契约](references/data-contract.md) 先 `upsert-attempt` 再批量 `upsert`（每条含 `exam`: `en1` / `en2` / `待确认`），最后 `validate` 并回读。全对且有把握只写 attempt。同次补充或重试沿用 `attempt_id`。
+- 更新已确认的重做状态：`update-redo --exam en1 --year 2010 --module 完型 --unit 完型 --item 3 --status 重做已对`（新题型另给 `--variant`；省略 `--exam` 若命中多卷同题会报错拒绝）。
+- 统计查询：`compare --count N`、`stats [--week]`、`worst --top N`、`trend`（均可加 `--module 模块` 与 `--exam en1|en2|待确认`）。报告样本数与分母，区分尝试、明细和问题事件。
+- 首次设置时运行 `init`；从旧表升级运行 `migrate`（自动备份并补齐 `exam=待确认`）。测试请将 `KAOYAN_READING_DATA_DIR` 指向隔离临时目录。
 - 用户可自带任意真题文本或翻译讲义目录供复盘参考，无需依赖任何固定讲义文件。

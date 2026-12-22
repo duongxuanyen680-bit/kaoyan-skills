@@ -21,7 +21,58 @@ from typing import Any
 
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
-DATA_DIR = Path(os.environ.get("KAOYAN_VOCAB_DATA_DIR", SKILL_ROOT / "data"))
+
+
+def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
+    candidates: list[Path] = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(cfg, dict):
+                return cfg, p.resolve()
+        except (OSError, json.JSONDecodeError):
+            continue
+    return None
+
+
+def _resolve_data_dir() -> Path:
+    env_dir = os.environ.get("KAOYAN_VOCAB_DATA_DIR")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    loaded = _load_active_profile()
+    if loaded:
+        cfg, prof_path = loaded
+        rel = (cfg.get("paths") or {}).get("vocab_dir")
+        if rel:
+            target = Path(str(rel)).expanduser()
+            return target if target.is_absolute() else (prof_path.parent / target).resolve()
+    return SKILL_ROOT / "data"
+
+
+def _default_batch_size() -> int:
+    loaded = _load_active_profile()
+    if loaded:
+        val = (loaded[0].get("defaults") or {}).get("vocab_batch_size")
+        if isinstance(val, int) and val > 0:
+            return val
+    return 0
+
+
+DATA_DIR = _resolve_data_dir()
 VOCAB_PATH = DATA_DIR / "vocab.csv"
 LOG_PATH = DATA_DIR / "review_log.csv"
 
@@ -475,8 +526,11 @@ def cmd_select(args: argparse.Namespace) -> int:
         rows = sort_for_daily(rows, load_log())
     elif not args.added_date:
         rows = sort_for_review(rows)
-    if args.count > 0:
-        rows = rows[: args.count]
+    count = args.count
+    if count <= 0 and args.daily:
+        count = _default_batch_size()
+    if count > 0:
+        rows = rows[:count]
     emit_rows(rows, args.format)
     return 0
 

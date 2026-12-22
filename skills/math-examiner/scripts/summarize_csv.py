@@ -1,19 +1,69 @@
 """Validate Math question annotations and print score-normalized summaries; no source writes.
 
 Usage:
-  python -X utf8 scripts/summarize_csv.py [csv_path] [--relaxed]
+  python -B scripts/summarize_csv.py [csv_path] [--relaxed]
 
-Defaults to the built-in Math II index (references/presets/math2/question-index-2009-2025.csv).
+CSV resolution order when csv_path is omitted:
+  1. KAOYAN_MATH_INDEX_CSV environment variable
+  2. Active profile.json presets.math_index
+  3. Repo preset presets/math/math2-2009-2025/question-index-2009-2025.csv
+  4. Legacy local references/presets/math2/question-index-2009-2025.csv
 Pass --relaxed for Math I, Math III, subsets, or custom chapter schemas.
 """
 import argparse
 import csv
 import json
+import os
 import sys
 from collections import Counter
 from pathlib import Path
 
-DEFAULT_CSV = Path(__file__).resolve().parents[1] / "references/presets/math2/question-index-2009-2025.csv"
+SKILL_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = SKILL_ROOT.parents[1] if len(SKILL_ROOT.parents) >= 2 else SKILL_ROOT
+REPO_PRESET_CSV = REPO_ROOT / "presets/math/math2-2009-2025/question-index-2009-2025.csv"
+LEGACY_LOCAL_CSV = SKILL_ROOT / "references/presets/math2/question-index-2009-2025.csv"
+
+
+def _load_profile_preset() -> Path | None:
+    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
+    candidates: list[Path] = []
+    if os.environ.get("KAOYAN_PROFILE"):
+        candidates.append(Path(os.environ["KAOYAN_PROFILE"]).expanduser())
+    candidates.append(Path.cwd() / "profile.json")
+    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append(Path(data["profile_path"]).expanduser())
+        except (OSError, json.JSONDecodeError):
+            pass
+    for p in candidates:
+        if not p.is_file():
+            continue
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        val = (cfg.get("presets") or {}).get("math_index") if isinstance(cfg, dict) else None
+        if val:
+            target = Path(val).expanduser()
+            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
+    return None
+
+
+def resolve_default_csv() -> Path | None:
+    env_csv = os.environ.get("KAOYAN_MATH_INDEX_CSV")
+    if env_csv:
+        return Path(env_csv).expanduser()
+    prof_csv = _load_profile_preset()
+    if prof_csv:
+        return prof_csv
+    if REPO_PRESET_CSV.is_file():
+        return REPO_PRESET_CSV
+    if LEGACY_LOCAL_CSV.is_file():
+        return LEGACY_LOCAL_CSV
+    return None
 
 CHAPTERS = ['一 函数、极限与连续', '二 一元函数微分学', '三 微分中值定理与证明',
             '四 一元函数积分学', '五 定积分的应用', '六 多元函数微分学', '七 二重积分',
@@ -117,7 +167,7 @@ def summarize(path, relaxed=False):
             if ref not in indexed or indexed[ref]['年份'] >= row['年份']:
                 raise ValueError(f'同源引用不存在或非更早年份：{key} -> {ref}')
     phases = []
-    # 保留原报告的观察窗口。未核实结构可比性的新年份单列，避免漏计或改变旧分母。
+    # 保留 2009—2025 的基准观察窗口；结构未核可比性的新年份单列，避免漏计或改变旧分母。
     windows = [(2009, 2014), (2015, 2020), (2021, 2025)]
     extra_years = [year for year in years if not 2009 <= year <= 2025]
     windows.extend((year, year) for year in extra_years)
@@ -148,7 +198,11 @@ def summarize(path, relaxed=False):
 
 if __name__ == '__main__':
     ap = argparse.ArgumentParser(description='统计考研数学真题逐题标注 CSV')
-    ap.add_argument('csv_path', nargs='?', default=str(DEFAULT_CSV), help='逐题标注 CSV 路径（默认使用内置数二预设）')
+    ap.add_argument('csv_path', nargs='?', default=None, help='逐题标注 CSV 路径（缺省依次读环境变量、profile.json 与仓库预设）')
     ap.add_argument('--relaxed', action='store_true', help='宽松模式：支持数一、数三、子集或自定义章节表')
     args = ap.parse_args()
-    print(json.dumps(summarize(args.csv_path, relaxed=args.relaxed), ensure_ascii=False, indent=2))
+    target = Path(args.csv_path) if args.csv_path else resolve_default_csv()
+    if target is None or not target.is_file():
+        print('ERROR: 未找到逐题标注 CSV。请显式传入路径、设置 KAOYAN_MATH_INDEX_CSV，或在 profile.json 中配置 presets.math_index。', file=sys.stderr)
+        raise SystemExit(2)
+    print(json.dumps(summarize(target, relaxed=args.relaxed), ensure_ascii=False, indent=2))

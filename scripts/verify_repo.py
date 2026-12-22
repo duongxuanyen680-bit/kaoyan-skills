@@ -20,39 +20,41 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = ROOT / "skills"
 
-EXPECTED_SKILLS = [
-    "english-examiner",
-    "kaoyan-hv-analysis",
-    "kaoyan-major-recite",
-    "kaoyan-math-review",
-    "kaoyan-politics",
-    "kaoyan-politics-essay",
-    "kaoyan-reading",
-    "kaoyan-vocab",
-    "kaoyan-weekly-review",
-    "kaoyan-writing",
-    "major-examiner",
-    "math-examiner",
-    "politics-examiner",
-    "study-image-capture",
-]
-
 FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("hardcoded E:/考研 path", re.compile(r"E:[/\\]+考研", re.I)),
-    ("hardcoded C:/Users/12247 path", re.compile(r"C:[/\\]+Users[/\\]+12247", re.I)),
+    ("personal Windows user path", re.compile(r"[A-Za-z]:[/\\]+Users[/\\]+(?!<|your|example|alice|bob|user\b)[A-Za-z0-9._-]+", re.I)),
+    ("personal macOS/Linux home path", re.compile(r"(?:/Users/|/home/)(?!<|your|example|alice|bob|user\b)[A-Za-z0-9._-]+[/\\]")),
+    ("hardcoded non-system Windows drive path", re.compile(r"(?<![A-Za-z])[D-Z]:[/\\]+[^\s`'\")]+", re.I)),
     ("Notion URL or protocol", re.compile(r"(?:app\.notion\.com|www\.notion\.so|notion\.so/|collection://|notion://|notion-fetch)", re.I)),
-    ("third-party source leak", re.compile(r"考研斯基")),
+    ("third-party source leak", re.compile(r"考研斯基|皮皮考研")),
     ("personal website lock-in", re.compile(r"背诵网站|研忆")),
     ("client-specific path", re.compile(r"(?:\.codex[/\\]|\.gemini[/\\]|openai\.yaml|\$kaoyan-)", re.I)),
     ("hyphenated UUID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)),
     ("stray 32-hex ID", re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")),
-    ("personal email or token", re.compile(r"(?:ntn_|ghp_|gho_|sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{15,})")),
+    ("personal token", re.compile(r"(?:ntn_|ghp_|gho_|sk-[A-Za-z0-9]{16,}|Bearer\s+[A-Za-z0-9._-]{15,})")),
+    ("leftover local draft filename", re.compile(r"(?:25年真题\.md|勘误说明\.md|external_2024_kaoyan\.pdf|原题核验记录\.md)")),
+    ("external OCR tool env leak", re.compile(r"MINERU_(?:API_)?TOKEN")),
 ]
 
-# Non-secret git commit hash / public documentation exception list (empty by default; add only verified public refs).
 TEXT_SUFFIXES = {".md", ".py", ".json", ".csv", ".yaml", ".yml", ".txt", ".toml"}
 LINK_RE = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)]+)\)")
 FENCE_RE = re.compile(r"```.*?```", re.S)
+
+
+def load_local_patterns() -> list[tuple[str, re.Pattern[str]]]:
+    extra: list[tuple[str, re.Pattern[str]]] = []
+    cfg = ROOT / ".verify-local-patterns.txt"
+    if not cfg.is_file():
+        return extra
+    for line in cfg.read_text(encoding="utf-8").splitlines():
+        raw = line.strip()
+        if not raw or raw.startswith("#"):
+            continue
+        extra.append(("local custom pattern", re.compile(raw)))
+    return extra
+
+
+def discover_skills() -> list[str]:
+    return sorted(d.name for d in SKILLS_DIR.iterdir() if d.is_dir() and not d.name.startswith("."))
 
 
 def parse_frontmatter(text: str) -> dict[str, str] | None:
@@ -81,14 +83,22 @@ def is_text_file(p: Path) -> bool:
     return p.suffix.lower() in TEXT_SUFFIXES or p.name in {".gitignore", "LICENSE"}
 
 
+def _is_readme_install_hint(rel: str, label: str, line_text: str) -> bool:
+    if rel != "README.md" or label != "client-specific path":
+        return False
+    allowed = ("~/.codex/skills/", "~/.gemini/config/skills/", "~/.gemini/antigravity/skills/", ".codex/skills/")
+    return any(tok in line_text for tok in allowed)
+
+
 def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str]:
     errors: list[str] = []
+    patterns = FORBIDDEN_PATTERNS + load_local_patterns()
 
     # 1. Cleanliness
     for p in ROOT.rglob("__pycache__"):
         errors.append(f"CLEANLINESS: __pycache__ found: {p.relative_to(ROOT)}")
     for p in ROOT.rglob("*"):
-        if not p.is_file():
+        if not p.is_file() or ".git" in p.relative_to(ROOT).parts:
             continue
         rel = p.relative_to(ROOT).as_posix()
         if p.suffix.lower() in {".pyc", ".pyo", ".pyd"}:
@@ -104,14 +114,11 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             if selected_skills is None or parts[1] in selected_skills:
                 errors.append(f"PRIVACY: personal data file under skills/*/data/: {rel}")
 
-    # 2. Skill folders check
-    if selected_skills is None:
-        actual = sorted(d.name for d in SKILLS_DIR.iterdir() if d.is_dir())
-        if actual != EXPECTED_SKILLS:
-            errors.append(f"STRUCTURE: expected skills {EXPECTED_SKILLS}, got {actual}")
-        target_skills = actual
-    else:
-        target_skills = selected_skills
+    # 2. Dynamic skill discovery
+    discovered = discover_skills()
+    if not discovered:
+        errors.append("STRUCTURE: no skill directories found under skills/")
+    target_skills = discovered if selected_skills is None else selected_skills
 
     # 3. Frontmatter & links per target skill
     md_files_to_check: list[Path] = []
@@ -140,14 +147,17 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
                 if p.suffix.lower() == ".md":
                     md_files_to_check.append(p)
 
+    # Include presets/, profiles/, scripts/, .github/, root docs when running full repo check
     if full_repo:
         for p in sorted(ROOT.rglob("*")):
             if not p.is_file():
                 continue
             parts = p.relative_to(ROOT).parts
-            if parts[0] == "skills":
+            if ".git" in parts or parts[0] == "skills":
                 continue
             if p.resolve() == Path(__file__).resolve():
+                continue
+            if p.name == ".verify-local-patterns.txt":
                 continue
             scan_files.append(p)
             if p.suffix.lower() == ".md":
@@ -169,13 +179,11 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             continue
         if p.suffix.lower() == ".py":
             py_files.append(p)
-        for label, rx in FORBIDDEN_PATTERNS:
+        for label, rx in patterns:
             for m in rx.finditer(text):
                 line_no = text.count("\n", 0, m.start()) + 1
                 line_text = text.splitlines()[line_no - 1]
-                if rel == "README.md" and label == "client-specific path" and "~/.codex/skills/" in line_text or (
-                    rel == "README.md" and label == "client-specific path" and "~/.gemini/config/skills/" in line_text
-                ):
+                if _is_readme_install_hint(rel, label, line_text):
                     continue
                 snippet = m.group(0)[:60]
                 errors.append(f"FORBIDDEN [{label}]: {rel}:L{line_no} -> {snippet!r}")
@@ -192,10 +200,7 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             if target.startswith("<") and target.endswith(">"):
                 target = target[1:-1]
             target_path = target.split("#", 1)[0].split("?", 1)[0].strip()
-            if not target_path:
-                continue
-            # Ignore placeholder paths like <file>
-            if "<" in target_path or ">" in target_path:
+            if not target_path or "<" in target_path or ">" in target_path:
                 continue
             resolved = (md.parent / target_path).resolve()
             if not resolved.exists():
@@ -230,14 +235,14 @@ def run_cmd(label: str, cmd: list[str], env: dict[str, str] | None = None, stdin
     ok = proc.returncode == 0
     detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
     summary = " | ".join(detail.splitlines()[-2:]) if detail else "(no output)"
-    return ok, f"[{label}] rc={proc.returncode} :: {summary[:200]}"
+    return ok, f"[{label}] rc={proc.returncode} :: {summary[:240]}"
 
 
 def run_tests() -> list[str]:
     failures: list[str] = []
     py = sys.executable
 
-    unit_tests = [
+    unit_tests: list[tuple[str, list[str], dict[str, str] | None, str | None]] = [
         ("kaoyan-math-review", [py, "-B", str(SKILLS_DIR / "kaoyan-math-review/scripts/test_review_bundle.py")], None, None),
         ("kaoyan-vocab", [py, "-B", str(SKILLS_DIR / "kaoyan-vocab/scripts/test_review.py")], None, None),
         ("kaoyan-reading", [py, "-B", str(SKILLS_DIR / "kaoyan-reading/scripts/test_stats.py")], None, None),
@@ -248,59 +253,71 @@ def run_tests() -> list[str]:
 
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        # Smoke: kaoyan-politics-essay
+        iso_pointer = tmp / "active-profile.json"
+        base_env = {"KAOYAN_PROFILE_POINTER": str(iso_pointer)}
+
         unit_tests.append((
             "kaoyan-politics-essay lookup",
             [py, "-B", str(SKILLS_DIR / "kaoyan-politics-essay/scripts/lookup_template.py"), "--codes", "34-4", "37-5"],
-            None,
+            base_env,
             None,
         ))
-        # Smoke: math-examiner summarize_csv
         unit_tests.append((
             "math-examiner summarize_csv",
             [py, "-B", str(SKILLS_DIR / "math-examiner/scripts/summarize_csv.py")],
-            None,
+            base_env,
             None,
         ))
-        # Smoke: politics-examiner summarize_questions
         sample_politics = '[{"source_id":"demo","year":2025,"number":1,"source_kind":"真题","concept_status":"可判断","concepts":["实践"],"points":1}]'
         unit_tests.append((
             "politics-examiner summarize_questions",
             [py, "-B", str(SKILLS_DIR / "politics-examiner/scripts/summarize_questions.py"), "-"],
-            None,
+            base_env,
             sample_politics,
         ))
-        # Smoke: kaoyan-hv-analysis md_to_pdf --html-only
         md_sample = tmp / "sample.md"
         md_sample.write_text("# Demo\n\n> Meta\n\n## Section\n\nInline $x^2+1$.\n", encoding="utf-8")
         unit_tests.append((
             "kaoyan-hv-analysis md_to_pdf html-only",
             [py, "-B", str(SKILLS_DIR / "kaoyan-hv-analysis/scripts/md_to_pdf.py"), str(md_sample), "--html-only", "-o", str(tmp / "sample.html")],
-            None,
+            base_env,
             None,
         ))
-        # Smoke: kaoyan-weekly-review self-test
+        unit_tests.append((
+            "kaoyan-hv-analysis md_to_pdf offline",
+            [py, "-B", str(SKILLS_DIR / "kaoyan-hv-analysis/scripts/md_to_pdf.py"), str(md_sample), "--html-only", "--offline", "-o", str(tmp / "sample-offline.html")],
+            base_env,
+            None,
+        ))
         weekly_tmp = tmp / "weekly-self-test"
         weekly_tmp.mkdir()
         unit_tests.append((
             "kaoyan-weekly-review self-test",
             [py, "-B", str(SKILLS_DIR / "kaoyan-weekly-review/scripts/weekly_review.py"), "self-test"],
-            {"KAOYAN_WEEKLY_REVIEW_TEST_ROOT": str(weekly_tmp)},
+            {**base_env, "KAOYAN_WEEKLY_REVIEW_TEST_ROOT": str(weekly_tmp)},
             None,
         ))
-        # Smoke: init_workspace.py + weekly_review.py inspect-local
+        e2e_script = ROOT / "scripts/test_e2e_scenarios.py"
+        if e2e_script.is_file():
+            unit_tests.append((
+                "e2e scenarios (4 combos)",
+                [py, "-B", str(e2e_script)],
+                base_env,
+                None,
+            ))
+
         ws_dir = tmp / "fresh-workspace"
         init_script = ROOT / "scripts/init_workspace.py"
         if init_script.is_file():
-            ok, msg = run_cmd("init_workspace", [py, "-B", str(init_script), "--dir", str(ws_dir)])
+            ok, msg = run_cmd("init_workspace", [py, "-B", str(init_script), "--dir", str(ws_dir)], env=base_env)
             print(msg)
             if not ok:
                 failures.append(msg)
             else:
                 unit_tests.append((
                     "weekly inspect fresh workspace",
-                    [py, "-B", str(SKILLS_DIR / "kaoyan-weekly-review/scripts/weekly_review.py"), "inspect-local", "--config", str(ws_dir / "workspace.json"), "--format", "json"],
-                    None,
+                    [py, "-B", str(SKILLS_DIR / "kaoyan-weekly-review/scripts/weekly_review.py"), "inspect-local", "--config", str(ws_dir / "profile.json"), "--format", "json"],
+                    base_env,
                     None,
                 ))
         else:
@@ -316,6 +333,15 @@ def run_tests() -> list[str]:
             ok, msg = run_cmd(label, cmd, env=env, stdin_text=stdin_text)
             print(msg)
             if not ok:
+                failures.append(msg)
+
+        # Verify --offline HTML contains zero CDN references
+        offline_html = tmp / "sample-offline.html"
+        if offline_html.is_file():
+            text = offline_html.read_text(encoding="utf-8")
+            if "cdn.jsdelivr.net" in text or "<script" in text:
+                msg = "[kaoyan-hv-analysis md_to_pdf offline] unexpected CDN or <script> tag in offline HTML"
+                print(msg)
                 failures.append(msg)
 
     return failures
@@ -337,7 +363,7 @@ def main() -> int:
         for err in static_errors:
             print("  -", err)
         return 1
-    print(f"STATIC CHECK PASSED (skills={selected or EXPECTED_SKILLS})")
+    print(f"STATIC CHECK PASSED (skills={selected or discover_skills()})")
 
     if args.scope == "all":
         test_failures = run_tests()
