@@ -1,6 +1,6 @@
 ---
 name: kaoyan-dashboard
-description: 将本地各科复盘库（数学、阅读、难词、写作、政治、专业课与周复盘卷）只读聚合为纯离线、零 CDN、内置 KaTeX 的单文件网页版「考研工作台 · 学习库」，提供今日安排、类 Notion 多表筛选与抽屉预览、学习趋势、薄弱点下钻和资料入口。零外部 App 依赖，可选预留 Notion/Obsidian/Anki 配置位。
+description: 将本地各科复盘库（数学、阅读、难词、写作、政治、专业课与周复盘卷）只读聚合为纯离线、零 CDN、内置 KaTeX 的单文件网页版「考研工作台 · 学习库」，提供今日安排、类 Notion 多表筛选与抽屉预览、学习趋势、薄弱点下钻和资料入口。仅用于只读可视化浏览；如需按配额与冷却抽题生成新周练卷或管理写回，请使用 kaoyan-weekly-review。零外部 App 依赖，可选预留 Notion/Obsidian/Anki 配置位。
 ---
 
 # 考研工作台与本地学习库
@@ -22,7 +22,17 @@ python -B scripts/dashboard.py build [--config <profile.json>] [--output <path>]
 python -B scripts/dashboard.py self-test
 ```
 
-全仓安装时也可直接从仓库根运行 `python -B scripts/dashboard.py <子命令>`。初始化新工作区时附加 `--with-dashboard` 即可补齐默认 `dashboard` 与禁用态 `integrations` 配置段，可选 `--exam-date YYYY-MM-DD` 开启倒计时。
+全仓安装时也可直接从仓库根运行 `python -B scripts/dashboard.py <子命令>`。初始化新工作区请运行：
+
+```bash
+python -B scripts/init_workspace.py --dir <工作区> --with-dashboard --set-default [--exam-date YYYY-MM-DD]
+```
+
+即可补齐默认 `dashboard` 与禁用态 `integrations` 配置段，并可选开启考试倒计时。
+
+**环境变量覆盖**：配置发现顺序为 `--config` → `KAOYAN_PROFILE` → `./profile.json` → `KAOYAN_PROFILE_POINTER`（默认 `~/.config/kaoyan-skills/active-profile.json`）。单科目录支持以下 7 个环境变量覆盖（仅对 `enabled_subjects` 中已启用科目生效）：`KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR`。
+
+**纯聊天模式说明**：生成单文件 HTML 看板需要本地 Python 环境执行 `scripts/dashboard.py`。在无本地命令执行的纯聊天环境中，无法渲染 HTML 看板，请直接上传或粘贴本地 CSV / Markdown 记录由对话直接核查统计。
 
 ## 五个视图
 

@@ -2,20 +2,20 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 ALL_SUBJECTS = ("math", "vocab", "reading", "writing", "politics", "major")
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
 INTEGRATION_NAMES = ("notion", "obsidian", "anki")
-PROFILE_STRUCTURE_KEYS = {
-    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
-    "defaults", "weekly_review", "dashboard", "integrations",
-}
+_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "math": ("KAOYAN_MATH_DATA_DIR",),
@@ -44,31 +44,109 @@ def clean(val: Any) -> str:
     return "" if val is None else str(val).strip()
 
 
-def _validate_profile_obj(data: Any, p: Path, *, explicit: bool, strict_label: str) -> dict[str, Any] | None:
-    if not isinstance(data, dict):
+# >>> SHARED: profile_validation >>>
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
+
+
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
+    if not isinstance(cfg, dict):
         if explicit:
-            raise ConfigError(f"错误：{strict_label}内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
-    if "schema" in data and data["schema"] not in (None, ""):
-        if not (isinstance(data["schema"], str) and data["schema"].startswith("kaoyan-skills-profile")):
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise ConfigError(
-                    f"错误：{p} 的 schema 为 {data['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                raise error_cls(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
-    is_profile = bool(set(data) & PROFILE_STRUCTURE_KEYS)
-    if "profile_path" in data and not is_profile:
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise ConfigError(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
-                f"请将 --config / KAOYAN_PROFILE 指向 {data['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise ConfigError(f"错误：{strict_label}不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
         return None
-    return data
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
+        return None
+    return cfg
+# <<< SHARED: profile_validation <<<
+
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
 
 
 def _parse_json_object(p: Path, *, strict_label: str) -> dict[str, Any]:
@@ -76,7 +154,7 @@ def _parse_json_object(p: Path, *, strict_label: str) -> dict[str, Any]:
         data = json.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"错误：{strict_label}无法解析：{p}（{exc}）") from exc
-    valid = _validate_profile_obj(data, p, explicit=True, strict_label=strict_label)
+    valid = _validate_profile_obj(data, p, explicit=True, error_cls=ConfigError)
     assert valid is not None
     return valid
 
@@ -121,7 +199,7 @@ def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
             raw_cfg = json.loads(rp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        valid_cfg = _validate_profile_obj(raw_cfg, rp, explicit=False, strict_label="profile.json")
+        valid_cfg = _validate_profile_obj(raw_cfg, rp, explicit=False, error_cls=ConfigError)
         if valid_cfg is not None:
             found.append((valid_cfg, rp, origin))
 
@@ -135,25 +213,22 @@ def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
 
 def resolve_as_of(now_arg: str | None, tz_name: str) -> tuple[date, str]:
     """Resolve local benchmark date using profile timezone or explicit --now."""
-    if now_arg:
-        raw = now_arg.strip()[:10]
+    if now_arg is not None:
+        raw = str(now_arg).strip()
+        if not _ISO_DATE_RE.fullmatch(raw):
+            raise ConfigError(f"无效的 --now 日期：{now_arg!r}（应为严格 YYYY-MM-DD）")
         try:
             d = date.fromisoformat(raw)
         except ValueError as exc:
             raise ConfigError(f"无效的 --now 日期：{now_arg!r}（应为 YYYY-MM-DD）") from exc
         return d, d.isoformat()
-    try:
-        from zoneinfo import ZoneInfo
-
-        now_dt = datetime.now(ZoneInfo(tz_name))
-        return now_dt.date(), now_dt.strftime("%Y-%m-%d %H:%M")
-    except Exception:
-        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "CST"}:
-            now_dt = datetime.now(timezone(timedelta(hours=8)))
-            return now_dt.date(), now_dt.strftime("%Y-%m-%d %H:%M")
+    tz = _resolve_tz(tz_name)
+    if tz is None:
         raise ConfigError(
             f"无法解析时区 {tz_name!r}，请显式传入 --now YYYY-MM-DD。"
         )
+    now_dt = datetime.now(timezone.utc).astimezone(tz)
+    return now_dt.date(), now_dt.strftime("%Y-%m-%d %H:%M")
 
 
 def _resolve_rel(raw: str | None, base_dir: Path) -> Path | None:
@@ -165,10 +240,10 @@ def _resolve_rel(raw: str | None, base_dir: Path) -> Path | None:
 
 def _parse_exam_date(raw: Any) -> str | None:
     txt = clean(raw)
-    if not txt:
+    if not txt or not _ISO_DATE_RE.fullmatch(txt):
         return None
     try:
-        return date.fromisoformat(txt[:10]).isoformat()
+        return date.fromisoformat(txt).isoformat()
     except ValueError:
         return None
 
@@ -186,15 +261,16 @@ def _normalize_integrations(raw_cfg: Any, enabled_set: set[str]) -> list[dict[st
             if isinstance(raw_subjs, list)
             else []
         )
+        has_target = bool(clean(entry.get("target_ref")))
         items.append(
             {
                 "name": name,
                 "enabled": enabled,
                 "mode": mode,
                 "subjects": subjs,
-                "target_ref": clean(entry.get("target_ref")) or "",
+                "has_target_ref": has_target,
                 "has_credential_ref": bool(clean(entry.get("credential_ref"))),
-                "status": ("configured" if (enabled and clean(entry.get("target_ref"))) else ("pending_target" if enabled else "disabled")),
+                "status": ("configured" if (enabled and has_target) else ("pending_target" if enabled else "disabled")),
             }
         )
     return items
@@ -302,18 +378,26 @@ def resolve_config(
     }
 
     dash_raw = raw_cfg.get("dashboard") if isinstance(raw_cfg.get("dashboard"), dict) else {}
-    out_raw = output_override or clean(dash_raw.get("output")) or "./views/dashboard.html"
+    cli_out = clean(output_override)
+    out_raw = cli_out or clean(dash_raw.get("output")) or "./views/dashboard.html"
     output_path = Path(out_raw).expanduser()
     if not output_path.is_absolute():
         output_path = (base_dir / output_path).resolve()
     else:
         output_path = output_path.resolve()
+    if not cli_out and not output_path.is_relative_to(base_dir.resolve()):
+        raise ConfigError(
+            f"错误：profile.json 中的 dashboard.output 必须位于工作区目录内：{out_raw!r} -> {output_path}"
+        )
 
     saved_views = dash_raw.get("views") if isinstance(dash_raw.get("views"), list) else []
     safe_views = [
         v for v in saved_views
         if isinstance(v, dict) and clean(v.get("label")) and clean(v.get("subject")) in (*enabled_subjects, "weekly")
     ]
+    integrations_digest = hashlib.sha256(
+        json.dumps(raw_cfg.get("integrations") or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
     return {
         "profile_path": prof_path,
@@ -359,6 +443,6 @@ def resolve_config(
                 "resources": dash_raw.get("resources") or [],
                 "views": safe_views,
             },
-            "integrations": raw_cfg.get("integrations") or {},
+            "integrations_digest": integrations_digest,
         },
     }

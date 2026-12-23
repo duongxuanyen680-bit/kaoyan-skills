@@ -59,8 +59,8 @@ def snapshot_tree(root: Path) -> dict[str, str]:
 def extract_data(html: str) -> dict:
     m = re.search(r"window\.DATA = (\{.*?\});</script>", html, re.S)
     assert m, "missing window.DATA JSON block"
-    raw = m.group(1).replace("<\\/", "</").replace("<\\!--", "<!--")
-    return json.loads(raw)
+    # Must be strict valid JSON with zero custom string unescaping needed.
+    return json.loads(m.group(1))
 
 
 def hashed_name(ident: str) -> str:
@@ -197,7 +197,7 @@ def seed_full_workspace(ws: Path) -> None:
         encoding="utf-8",
     )
 
-    # Weekly review: valid exact-suffix pair generated 2026-10-01 (cooldown 14 => active on 2026-10-15, released 2026-10-16)
+    # Weekly review: valid exact-suffix pair generated 2026-10-01 (cooldown 14 => active through 2026-10-14, released 2026-10-15)
     wk = ws / "weekly-reviews"
     wk.mkdir(parents=True)
     m_obj = {
@@ -267,7 +267,7 @@ def main() -> int:
         assert "window.katex" in html or "katex" in html
         assert not re.search(r"https?://(?:cdn|unpkg|jsdelivr|fonts\.googleapis|fonts\.gstatic)", html, re.I), "CDN leak detected!"
         assert "</script><img src=x onerror=alert(1)>" not in html, "unescaped XSS payload!"
-        assert "<\\/script>" in html
+        assert "\\u003c/script\\u003e" in html
 
         model = extract_data(html)
         assert len(model["tables"]["math"]) == 3  # decoy CSV not summed!
@@ -280,7 +280,7 @@ def main() -> int:
         assert model["tables"]["writing"][0]["score_display"] == "12"
         assert len(model["today"]["plan"]) == 1  # saved today plan Q1
         assert len(model["weekly"]["sheets"]) == 1 and model["weekly"]["sheets"][0]["status"] == "valid"
-        assert model["weekly"]["cooldown"][0]["release_date"] == "2026-10-16"
+        assert model["weekly"]["cooldown"][0]["release_date"] == "2026-10-15"
 
         # 2. Reading event_group vs item count check
         rcard = next(c for c in model["cards"] if c["subject"] == "reading")
@@ -294,10 +294,14 @@ def main() -> int:
         k2_body.write_text("二阶导变号新注。", encoding="utf-8")  # changed same byte len!
         r_md = run_dash(["build", "--config", str(ws / "profile.json"), "--if-stale", "--now", "2026-10-06"], no_ptr)
         assert r_md.returncode == 0 and r_md.stdout.startswith("BUILT:"), r_md.stdout + r_md.stderr
-        r_day = run_dash(["build", "--config", str(ws / "profile.json"), "--if-stale", "--now", "2026-10-16"], no_ptr)
+        r_day13 = run_dash(["build", "--config", str(ws / "profile.json"), "--if-stale", "--now", "2026-10-14"], no_ptr)
+        assert r_day13.returncode == 0 and r_day13.stdout.startswith("BUILT:"), r_day13.stdout + r_day13.stderr
+        m_d13 = extract_data(out_html.read_text(encoding="utf-8"))
+        assert len(m_d13["weekly"]["cooldown"]) == 1  # still active on D+13
+        r_day = run_dash(["build", "--config", str(ws / "profile.json"), "--if-stale", "--now", "2026-10-15"], no_ptr)
         assert r_day.returncode == 0 and r_day.stdout.startswith("BUILT:"), r_day.stdout + r_day.stderr
         m_rel = extract_data(out_html.read_text(encoding="utf-8"))
-        assert m_rel["weekly"]["cooldown"] == []  # released on D+15!
+        assert m_rel["weekly"]["cooldown"] == []  # released on D+14!
 
         # 4. Refuse to overwrite foreign HTML without generator marker
         foreign = base / "foreign.html"
@@ -579,7 +583,624 @@ def main() -> int:
         r_iso = run_dash(["build", "--config", str(ws / "profile.json"), "--output", str(base / "独立 输出" / "dashboard.html"), "--now", "2026-10-06"], no_ptr, script=iso / "scripts/dashboard.py")
         assert r_iso.returncode == 0 and (base / "独立 输出" / "dashboard.html").is_file(), r_iso.stdout + r_iso.stderr
 
-    print("PASS: kaoyan-dashboard (read-only/64-subsets/zero-CDN/KaTeX-inline/XSS/if-stale/cooldown/standalone/overwrite-guard)")
+        # 8. P0 HTML comment XSS + template placeholder hijacking via dashboard.title
+        xss_ws = base / "xss-title"
+        seed_full_workspace(xss_ws)
+        xss_prof_p = xss_ws / "profile.json"
+        xss_prof = json.loads(xss_prof_p.read_text(encoding="utf-8"))
+        evil_title = "恶标题 --> <script>alert(9)</script> <!--DATA--> /*KATEX_JS*/"
+        xss_prof["dashboard"]["title"] = evil_title
+        xss_prof_p.write_text(json.dumps(xss_prof, ensure_ascii=False), encoding="utf-8")
+        r_xss = run_dash(["build", "--config", str(xss_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_xss.returncode == 0 and r_xss.stdout.startswith("BUILT:"), r_xss.stdout + r_xss.stderr
+        xss_html = (xss_ws / "views/dashboard.html").read_text(encoding="utf-8")
+        assert "--> <script>" not in xss_html, "HTML comment breakout via dashboard.title!"
+        meta_m = re.search(r"<!-- KAOYAN-DASHBOARD-META: (\{.*?\}) -->", xss_html, re.S)
+        assert meta_m, "missing META comment"
+        assert json.loads(meta_m.group(1))["workspace_name"] == evil_title
+        xss_model = extract_data(xss_html)
+        assert xss_model["workspace_name"] == evil_title
+        assert xss_html.count("window.DATA = ") == 1, "<!--DATA--> placeholder hijacked!"
+        r_xss_stale = run_dash(["build", "--config", str(xss_prof_p), "--if-stale", "--now", "2026-10-06"], no_ptr)
+        assert r_xss_stale.returncode == 0 and r_xss_stale.stdout.startswith("UP_TO_DATE:"), r_xss_stale.stdout + r_xss_stale.stderr
+
+        # 9. P1 Config dashboard.output path containment + directory output rejection + stale-lock recovery
+        out_ws = base / "out-contain"
+        seed_full_workspace(out_ws)
+        out_prof_p = out_ws / "profile.json"
+        out_prof = json.loads(out_prof_p.read_text(encoding="utf-8"))
+        out_prof["dashboard"]["output"] = "../outside.html"
+        out_prof_p.write_text(json.dumps(out_prof, ensure_ascii=False), encoding="utf-8")
+        r_escape = run_dash(["build", "--config", str(out_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_escape.returncode == 2 and not (base / "outside.html").exists(), r_escape.stdout + r_escape.stderr
+        # Explicit CLI --output may still target outside workspace
+        cli_out = base / "explicit-outside.html"
+        r_cli_out = run_dash(["build", "--config", str(out_prof_p), "--output", str(cli_out), "--now", "2026-10-06"], no_ptr)
+        assert r_cli_out.returncode == 0 and cli_out.is_file(), r_cli_out.stdout + r_cli_out.stderr
+        # Directory output fails fast with code 2
+        dir_target = base / "dir-output"
+        dir_target.mkdir()
+        r_dir = run_dash(["build", "--config", str(out_prof_p), "--output", str(dir_target), "--now", "2026-10-06"], no_ptr)
+        assert r_dir.returncode == 2, r_dir.stdout + r_dir.stderr
+        # Stale lock (dead PID) is reclaimed cleanly
+        out_prof["dashboard"]["output"] = "./views/dashboard.html"
+        out_prof_p.write_text(json.dumps(out_prof, ensure_ascii=False), encoding="utf-8")
+        (out_ws / "views").mkdir(parents=True, exist_ok=True)
+        (out_ws / "views" / ".dashboard.lock").write_text('{"pid": 99999999, "created": 1}\n', encoding="utf-8")
+        r_reclaim = run_dash(["build", "--config", str(out_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_reclaim.returncode == 0 and (out_ws / "views/dashboard.html").is_file(), r_reclaim.stdout + r_reclaim.stderr
+
+        # 10. P1 Integrations privacy (target_ref / credential_ref never in HTML)
+        priv_ws = base / "priv-int"
+        seed_full_workspace(priv_ws)
+        priv_prof_p = priv_ws / "profile.json"
+        priv_prof = json.loads(priv_prof_p.read_text(encoding="utf-8"))
+        priv_prof["integrations"] = {
+            "notion": {
+                "enabled": True,
+                "mode": "mirror",
+                "subjects": ["math"],
+                "target_ref": "PRIVATE_TARGET_REF_SECRET_987",
+                "credential_ref": "env:PRIVATE_CRED_REF_654",
+            }
+        }
+        priv_prof_p.write_text(json.dumps(priv_prof, ensure_ascii=False), encoding="utf-8")
+        r_priv = run_dash(["build", "--config", str(priv_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_priv.returncode == 0, r_priv.stdout + r_priv.stderr
+        priv_html = (priv_ws / "views/dashboard.html").read_text(encoding="utf-8")
+        assert "PRIVATE_TARGET_REF_SECRET_987" not in priv_html
+        assert "PRIVATE_CRED_REF_654" not in priv_html
+        priv_m = extract_data(priv_html)
+        n_int = next(x for x in priv_m["integrations"] if x["name"] == "notion")
+        assert n_int["has_target_ref"] is True and n_int["has_credential_ref"] is True and n_int["status"] == "configured"
+        assert "target_ref" not in n_int
+
+        # 11. P1 Timezone UTC / Asia/Taipei / UTC+8 without --now + strict --now & exam_date + strict profile field types
+        tz_ws = base / "tz-test"
+        seed_full_workspace(tz_ws)
+        tz_prof_p = tz_ws / "profile.json"
+        tz_prof = json.loads(tz_prof_p.read_text(encoding="utf-8"))
+        for tz_val in ("UTC", "Asia/Taipei", "Etc/GMT-8", "UTC+8"):
+            tz_prof["timezone"] = tz_val
+            tz_prof["exam_profile"]["exam_date"] = "2026-12-19garbage"
+            tz_prof_p.write_text(json.dumps(tz_prof, ensure_ascii=False), encoding="utf-8")
+            r_tz = run_dash(["inspect", "--config", str(tz_prof_p), "--format", "json"], no_ptr)
+            assert r_tz.returncode == 0, f"tz={tz_val} failed: {r_tz.stderr}"
+        # Garbage --now rejected
+        r_bad_now = run_dash(["inspect", "--config", str(tz_prof_p), "--now", "2026-10-06xyz"], no_ptr)
+        assert r_bad_now.returncode == 2, r_bad_now.stdout + r_bad_now.stderr
+        # Garbage exam_date does not truncate to valid date
+        r_ex = run_dash(["build", "--config", str(tz_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_ex.returncode == 0
+        m_ex = extract_data((tz_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        assert m_ex["exam_profile"]["exam_date"] is None and m_ex["days_left"] is None
+        # Malformed profile dict/list types rejected cleanly with ConfigError (rc=2)
+        bad_types_prof = base / "bad-types-profile.json"
+        bad_types_prof.write_text(json.dumps({"schema": "kaoyan-skills-profile-v1", "paths": []}), encoding="utf-8")
+        r_bt = run_dash(["inspect", "--config", str(bad_types_prof), "--now", "2026-10-06"], no_ptr)
+        assert r_bt.returncode == 2, r_bt.stdout + r_bt.stderr
+
+        # 12. P1 Non-dict JSON graceful degradation + NaN/Infinity rejection + translation score_low/high
+        deg_ws = base / "degrade"
+        seed_full_workspace(deg_ws)
+        orig_math_snap = (deg_ws / "data/math/记录快照.json").read_text(encoding="utf-8")
+        (deg_ws / "data/math/记录快照.json").write_text("[]", encoding="utf-8")
+        (deg_ws / "data/math/真题估分.csv").write_text(
+            "年份,卷种,估分下限,估分上限,口径,批改日期,依据\n"
+            "2024,数学一,NaN,120,估分,2026-10-05,坏值\n"
+            "2023,数学一,100,Infinity,估分,2026-10-04,坏值\n"
+            "2022,数学一,140,120,估分,2026-10-03,倒挂\n"
+            "2021,数学一,-5,180,估分,2026-10-02,越界\n"
+            "2020,数学一,110,120,估分,2026-10-01,正常\n",
+            encoding="utf-8",
+        )
+        (deg_ws / "data/major/recite-store.json").write_text("[]", encoding="utf-8")
+        (deg_ws / "weekly-reviews/manifest-2026-10-05.json").write_text("[]", encoding="utf-8")
+        # Also test non-dict section_labels in a manifest
+        bad_sl_m = json.loads((deg_ws / "weekly-reviews/manifest-2026-10-01-090000.json").read_text(encoding="utf-8"))
+        bad_sl_m["section_labels"] = ["not-a-dict"]
+        (deg_ws / "weekly-reviews/manifest-2026-10-01-090000.json").write_text(json.dumps(bad_sl_m, ensure_ascii=False), encoding="utf-8")
+        # Reading NaN + valid translation range + non-新题型 error_group parity
+        (deg_ws / "data/reading/attempts.csv").write_text(
+            "attempt_id,exam,year,module,unit,variant,date,time_minutes,score_actual,score_low,score_high,review_page\n"
+            "a-nan,en1,2024,阅读,Text 1,,2026-10-03,15,NaN,,,\n"
+            "a-inf,en1,2024,阅读,Text 2,,2026-10-03,15,Infinity,,,\n"
+            "a-tr,en1,2024,翻译,翻译,,2026-10-04,20,,6.5,8.0,\n"
+            "a-new,en2,2024,新题型,新题型,多项对应,2026-10-04,18,4,,,\n",
+            encoding="utf-8",
+        )
+        (deg_ws / "data/reading/errors.csv").write_text(
+            "attempt_id,exam,year,module,unit,variant,item,item_type,root_cause,detail_cause,result,issue_details,lesson,date,redo_status,review_page,error_group\n"
+            "a-nan,en1,2024,阅读,Text 1,,21,细节题,定位,漏看,做错,,回原文,2026-10-03,未重做,,g-same\n"
+            "a-nan,en1,2024,阅读,Text 1,,22,细节题,定位,漏看,做错,,回原文,2026-10-03,未重做,,g-same\n"
+            "a-new,en2,2024,新题型,新题型,多项对应,41,匹配题,定位,错位,做错,,核人名,2026-10-04,未重做,,g-shift\n"
+            "a-new,en2,2024,新题型,新题型,多项对应,42,匹配题,定位,错位,做错,,核人名,2026-10-04,未重做,,g-shift\n",
+            encoding="utf-8",
+        )
+        r_deg = run_dash(["build", "--config", str(deg_ws / "profile.json"), "--now", "2026-10-06"], no_ptr)
+        assert r_deg.returncode == 0, r_deg.stdout + r_deg.stderr
+        m_deg = extract_data((deg_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        assert m_deg["subject_status"]["math"] == "unavailable"
+        assert m_deg["subject_status"]["major"] == "unavailable"
+        assert any("数学 记录快照.json 根对象必须是 JSON 字典" in w for w in m_deg["quality_warnings"])
+        assert any("专业课台账根对象必须是 JSON 字典" in w for w in m_deg["quality_warnings"])
+        assert any("非法 score_actual" in w for w in m_deg["quality_warnings"])
+        # Restore valid math snapshot to verify math score NaN/Infinity/range filtering with valid snapshot
+        (deg_ws / "data/math/记录快照.json").write_text(orig_math_snap, encoding="utf-8")
+        r_deg2 = run_dash(["build", "--config", str(deg_ws / "profile.json"), "--now", "2026-10-06"], no_ptr)
+        assert r_deg2.returncode == 0, r_deg2.stdout + r_deg2.stderr
+        m_deg2 = extract_data((deg_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        assert any("非法或越界数值" in w for w in m_deg2["quality_warnings"])
+        math_trend = next(s for s in m_deg2["trends"]["subjects"] if s["subject"] == "math")
+        assert len(math_trend["scores"]) == 1 and math_trend["scores"][0]["year"] == "2020"
+        # Reading: 2 items in 阅读 with same error_group count as 2 events + 2 items in 新题型 with same error_group count as 1 event => 4 items / 3 events!
+        rc_deg = next(c for c in m_deg["cards"] if c["subject"] == "reading")
+        assert "4 条明细 / 3 个事件" in rc_deg["lines"][0]["v"], rc_deg
+        r_trend = next(s for s in m_deg["trends"]["subjects"] if s["subject"] == "reading")
+        assert any(sc.get("score_low") == 6.5 and sc.get("score_high") == 8.0 for sc in r_trend["scores"]), r_trend["scores"]
+        # Legacy reading CSV header warns cleanly
+        (deg_ws / "data/reading/errors.csv").write_text(
+            "year,text,question,qtype,cause,result,lesson,date,redo_status,review_page\n"
+            "2023,Text 1,21,细节,定位,做错,教训,2026-10-01,未重做,\n",
+            encoding="utf-8",
+        )
+        r_leg = run_dash(["inspect", "--config", str(deg_ws / "profile.json"), "--now", "2026-10-06", "--format", "json"], no_ptr)
+        assert r_leg.returncode == 0
+        j_leg = json.loads(r_leg.stdout)
+        assert any("表头不符合当前规范" in w for w in j_leg["quality_warnings"]), j_leg["quality_warnings"]
+
+        # 13. P1 Parity: vocab ("无" excluded, dedup, legacy 回炉 phase, no first_logs), writing (dedup issues, exam col, date-ordered latest),
+        #     math date-ordered latest score, politics legacy source_kind, major custom .lock, weekly plan excluded with paired .md, weekly heatmap active day
+        par_ws = base / "parity"
+        seed_full_workspace(par_ws)
+        # Math out-of-order scores: 2026-10-05 comes BEFORE 2026-10-01 in CSV
+        (par_ws / "data/math/真题估分.csv").write_text(
+            "年份,卷种,估分下限,估分上限,口径,批改日期,依据\n"
+            "2025,数学一,130,138,估分,2026-10-05,较新\n"
+            "2023,数学一,95,105,估分,2026-10-01,较旧\n",
+            encoding="utf-8",
+        )
+        # Vocab: duplicate error_type + "无" + blank phase with quiz_type="回炉"
+        (par_ws / "data/vocab/vocab.csv").write_text(
+            "word,meaning,pos,level,error_types,source,mnemonic,example,next_review,review_count,added_date,updated_date\n"
+            "obscure,晦涩的,adj.,新词,熟词僻义|熟词僻义|无,2024-T1,,,2026-10-05,0,2026-10-01,2026-10-05\n"
+            "resilient,有韧性的,adj.,已熟练,无,2024-T3,,,2026-10-20,3,2026-10-01,2026-10-03\n",
+            encoding="utf-8",
+        )
+        (par_ws / "data/vocab/review_log.csv").write_text(
+            "timestamp,session_id,word,quiz_type,phase,result,user_answer,expected,error_type\n"
+            "2026-10-04T09:00:00,s1,obscure,meaning,,uncertain,?,晦涩的,熟词僻义\n"
+            "2026-10-04T09:10:00,s1,obscure,回炉,,mastered,晦涩的,晦涩的,\n",
+            encoding="utf-8",
+        )
+        # Writing: out-of-order dates, duplicate issue tags, optional exam col
+        (par_ws / "data/writing/records.csv").write_text(
+            "date,exam,year,part,template,words,score,issues,focus,note,source\n"
+            "2026-10-05,英语一,2025,B,5,180,14/15,拼写;拼写,最新写作重点,,\n"
+            "2026-10-01,en2,2022,A,1,105,10/15,格式署名,旧写作重点,,\n",
+            encoding="utf-8",
+        )
+        # Politics: blank source_kind with source="肖1000"
+        (par_ws / "data/politics/data/questions.csv").write_text(
+            "question_id,source_version,source,subject,source_chapter,qtype,question_no,mapped_unit,confirmed_concept,root_cause,performance,my_answer,correct_answer,lesson,first_seen,last_seen,attempt_count,wrong_count,redo_status,last_redo_date,evidence_paths,source_kind,paper_no,question_text,analysis,event_context\n"
+            "2027|肖1000|马原|第一章|单选|1,2027,肖1000,马原,第一章,单选,1,导论,矛盾观,概念混淆,单选误选,A,B,教训,2026-10-02,2026-10-02,1,1,未重做,,p.jpg,,,题干,,\n",
+            encoding="utf-8",
+        )
+        # Major: custom non-.json store filename + matching .lock
+        custom_mj = par_ws / "data/major/recite.store"
+        custom_mj.write_text((par_ws / "data/major/recite-store.json").read_text(encoding="utf-8"), encoding="utf-8")
+        (par_ws / "data/major/recite.store.lock").write_text("lock", encoding="utf-8")
+        par_prof_p = par_ws / "profile.json"
+        par_prof = json.loads(par_prof_p.read_text(encoding="utf-8"))
+        par_prof["paths"]["major_store"] = "./data/major/recite.store"
+        par_prof_p.write_text(json.dumps(par_prof, ensure_ascii=False), encoding="utf-8")
+        # Weekly: paired artifact_kind="plan" must NEVER enter cooldown or heatmap; valid sheet on unique date 2026-09-20 MUST appear in heatmap!
+        plan_m = {
+            "schema": "kaoyan-weekly-review-v3",
+            "artifact_kind": "plan",
+            "generated_date": "2026-10-05",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"vocab": "英语难词"},
+            "sections": {"vocab": [{"uid": "vocab:plan_only", "title": "plan_only", "prompt": "`plan_only`", "answer_note": "答"}]},
+            "selected_ids": ["vocab:plan_only"],
+            "total_selected": 1,
+        }
+        (par_ws / "weekly-reviews/manifest-2026-10-05.json").write_text(json.dumps(plan_m, ensure_ascii=False), encoding="utf-8")
+        (par_ws / "weekly-reviews/weekly-review-2026-10-05.md").write_text(
+            "# 考研周复盘练习（2026-10-05）\n\n## 1. 英语难词（1 项）\n\n### 1. plan_only\n<!-- kaoyan-item: vocab:plan_only -->\n\n`plan_only`\n\n---\n\n## 参考答案与历史诊断（作答后再核对）\n\n",
+            encoding="utf-8",
+        )
+        wk_heat_m = {
+            "schema": "kaoyan-weekly-review-v3",
+            "artifact_kind": "build",
+            "generated_date": "2026-09-20",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"vocab": "英语难词"},
+            "sections": {"vocab": [{"uid": "vocab:old_sheet", "title": "old_sheet", "prompt": "`old_sheet`", "answer_note": "答"}]},
+            "selected_ids": ["vocab:old_sheet"],
+            "total_selected": 1,
+        }
+        (par_ws / "weekly-reviews/manifest-2026-09-20.json").write_text(json.dumps(wk_heat_m, ensure_ascii=False), encoding="utf-8")
+        (par_ws / "weekly-reviews/weekly-review-2026-09-20.md").write_text(
+            "# 考研周复盘练习（2026-09-20）\n\n## 1. 英语难词（1 项）\n\n### 1. old_sheet\n<!-- kaoyan-item: vocab:old_sheet -->\n\n`old_sheet`\n\n---\n\n## 参考答案与历史诊断（作答后再核对）\n\n",
+            encoding="utf-8",
+        )
+        r_par = run_dash(["build", "--config", str(par_prof_p), "--now", "2026-10-06"], no_ptr)
+        assert r_par.returncode == 0, r_par.stdout + r_par.stderr
+        m_par = extract_data((par_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        # Math latest score by date => 2025 130–138
+        mc_par = next(c for c in m_par["cards"] if c["subject"] == "math")
+        assert "2025" in mc_par["lines"][2]["v"] and "130–138" in mc_par["lines"][2]["v"], mc_par
+        # Vocab: "无" excluded, deduped, legacy 回炉 => repair=1 & first=1, no first_logs
+        vc_par = next(c for c in m_par["cards"] if c["subject"] == "vocab")
+        assert "1/1 次（回炉另计 1 次）" in vc_par["lines"][2]["v"], vc_par
+        v_bars = m_par["weaknesses"]["vocab"]["groups"][0]["bars"]
+        assert all(b["label"] != "无" and b["ratio"] <= 1.0 for b in v_bars), v_bars
+        assert all("first_logs" not in it for it in m_par["tables"]["vocab"])
+        # Writing: date-ordered latest score (14) & focus ("最新写作重点"), dedup issues <= 1.0, exam parsed
+        wc_par = next(c for c in m_par["cards"] if c["subject"] == "writing")
+        assert "14" in wc_par["lines"][1]["v"] and wc_par["lines"][2]["v"] == "最新写作重点", wc_par
+        w_bars = m_par["weaknesses"]["writing"]["groups"][0]["bars"]
+        assert all(b["ratio"] <= 1.0 for b in w_bars), w_bars
+        assert m_par["tables"]["writing"][0]["exam"] == "en1" and m_par["tables"]["writing"][0]["exam_label"] == "英语一"
+        # Politics: legacy source_kind inferred as 肖1000
+        assert m_par["tables"]["politics"][0]["source_kind"] == "肖1000"
+        # Major: custom filename lock detected
+        assert any(".lock" in w for w in m_par["quality_warnings"]), m_par["quality_warnings"]
+        # Weekly: plan excluded from cooldown & valid sheets even with paired .md; 2026-09-20 weekly sheet in heatmap
+        assert all(c["uid"] != "vocab:plan_only" for c in m_par["weekly"]["cooldown"])
+        plan_sh = next(s for s in m_par["weekly"]["sheets"] if s["suffix"] == "2026-10-05")
+        assert plan_sh["status"] == "warning" and plan_sh["practice_items"] == []
+        heat_cell = next(c for c in m_par["trends"]["activity"]["heatmap"] if c["date"] == "2026-09-20")
+        assert heat_cell["count"] == 1 and "weekly" in heat_cell["subjects"], heat_cell
+        # Weekly CLI handoff command points to real repo path
+        wk_cmd = next(c for c in m_par["resources"]["commands"] if c["subject"] == "weekly")
+        assert "skills/kaoyan-weekly-review/scripts/weekly_review.py plan" in wk_cmd["cmd"]
+
+        # 14. Node JS syntax + runtime DOM behavioral probe (when node is on PATH)
+        node_bin = shutil.which("node")
+        if node_bin:
+            probe_html = (ws / "views/dashboard.html").read_text(encoding="utf-8")
+            scripts = [m.group(1) for m in re.finditer(r"<script(?:\s[^>]*)?>(.*?)</script>", probe_html, re.S | re.I)]
+            app_js = scripts[-1]
+            app_js_path = base / "app.js"
+            app_js_path.write_text(app_js, encoding="utf-8")
+            rc_syn = subprocess.run([node_bin, "--check", str(app_js_path)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            assert rc_syn.returncode == 0, f"Node syntax check failed: {rc_syn.stderr}"
+
+            # Build data with 45 math items + escaped dollar + bold-wrapped math + rich markdown for runtime DOM test
+            rt_data = extract_data(probe_html)
+            rt_data["tables"]["math"][0]["body_md"] = (
+                "价格 \\$100 到 \\$200，不是公式。\n\n"
+                "**设 $x > 0$ 时**，有 *斜体 $y$*。\n\n"
+                "---\n\n"
+                "##### 五级标题\n\n"
+                "1. 第一项\n"
+                "  - 嵌套子项\n"
+                "2. 第二项\n\n"
+                "| 列A | 列B |\n| --- | --- |\n| 值1 | $a+b$ |\n"
+            )
+            for extra_i in range(42):
+                rt_data["tables"]["math"].append(
+                    {
+                        "id": f"math-extra-{extra_i}",
+                        "subject": "math",
+                        "title": f"批量题 {extra_i}",
+                        "qno": f"90{extra_i}",
+                        "exam": "数学一",
+                        "module": "高等数学",
+                        "chapter": "极限",
+                        "status": "B｜基本掌握但不稳定",
+                        "date": "2026-10-01",
+                        "body_md": "",
+                        "stem_md": "",
+                    }
+                )
+            rt_data_path = base / "rt_data.json"
+            rt_data_path.write_text(json.dumps(rt_data, ensure_ascii=False), encoding="utf-8")
+
+            harness_js = r"""
+const fs = require("fs");
+const vm = require("vm");
+const appJs = fs.readFileSync(process.argv[2], "utf8");
+const dataObj = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
+
+function runWithData(initialData, rawTickStorage) {
+  class MockNode {
+    constructor(tag) {
+      this.tagName = tag ? tag.toUpperCase() : "#TEXT";
+      this.childNodes = [];
+      this.attrs = {};
+      this.listeners = {};
+      this.style = {};
+      this.dataset = {};
+      this.hidden = false;
+      this.disabled = false;
+      this.checked = false;
+      this.selected = false;
+      this.value = "";
+      this.className = "";
+      this.id = "";
+      this.parentElement = null;
+      this.offsetLeft = 0;
+      this.offsetWidth = 60;
+      this.offsetParent = {};
+      this._text = "";
+    }
+    get children() { return this.childNodes.filter((c) => c.tagName !== "#TEXT"); }
+    get lastElementChild() { const ch = this.children; return ch.length ? ch[ch.length - 1] : null; }
+    get textContent() {
+      if (this.tagName === "#TEXT") return this._text;
+      return this.childNodes.map((c) => c.textContent).join("");
+    }
+    set textContent(v) {
+      if (this.tagName === "#TEXT") { this._text = String(v); return; }
+      this.childNodes = [];
+      if (v !== "" && v !== null && v !== undefined) {
+        const t = new MockNode(null);
+        t._text = String(v);
+        this.appendChild(t);
+      }
+    }
+    appendChild(child) {
+      child.parentElement = this;
+      this.childNodes.push(child);
+      return child;
+    }
+    replaceChildren(...nodes) {
+      this.childNodes = [];
+      for (const n of nodes) this.appendChild(n);
+    }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === "id") this.id = String(v);
+      if (k === "class") this.className = String(v);
+      if (k === "value") this.value = String(v);
+    }
+    getAttribute(k) {
+      if (k === "id") return this.id || null;
+      if (k === "class") return this.className || null;
+      return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null;
+    }
+    addEventListener(ev, fn) {
+      (this.listeners[ev] = this.listeners[ev] || []).push(fn);
+    }
+    dispatchEvent(evObj) {
+      const fns = this.listeners[evObj.type] || [];
+      for (const fn of fns) fn(evObj);
+    }
+    click() { this.dispatchEvent({ type: "click", target: this, preventDefault() {} }); }
+    focus() { doc.activeElement = this; }
+    remove() {}
+    scrollIntoView() {}
+    contains(other) {
+      if (this === other) return true;
+      for (const c of this.childNodes) if (c.contains && c.contains(other)) return true;
+      return false;
+    }
+    matches(sel) {
+      const parts = sel.split(",").map((s) => s.trim()).filter(Boolean);
+      return parts.some((p) => {
+        if (p.startsWith("#")) return this.id === p.slice(1);
+        const attrM = p.match(/^([a-z0-9_-]*)\[([a-z0-9_-]+)(?:="([^"]*)")?\]$/i);
+        if (attrM) {
+          const [, tg, ak, av] = attrM;
+          if (tg && this.tagName !== tg.toUpperCase()) return false;
+          const got = this.getAttribute(ak);
+          return av === undefined ? got !== null : got === av;
+        }
+        const clsM = p.match(/^([a-z0-9_-]*)\.([a-z0-9_-]+)$/i);
+        if (clsM) {
+          const [, tg, cl] = clsM;
+          if (tg && this.tagName !== tg.toUpperCase()) return false;
+          return this.className.split(/\s+/).includes(cl);
+        }
+        return this.tagName === p.toUpperCase();
+      });
+    }
+    querySelectorAll(sel) {
+      const out = [];
+      const walk = (n) => {
+        for (const c of n.children) {
+          if (c.matches(sel)) out.push(c);
+          walk(c);
+        }
+      };
+      walk(this);
+      return out;
+    }
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  }
+
+  const byId = {};
+  const mk = (tag, id, attrs = {}) => {
+    const el = new MockNode(tag);
+    if (id) { el.setAttribute("id", id); byId[id] = el; }
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  };
+  const root = mk("html");
+  const body = mk("body");
+  root.appendChild(body);
+
+  const nav = mk("nav", "nav");
+  nav.appendChild(mk("span", "nav-pill"));
+  for (const v of ["today", "lib", "trend", "weak", "res"]) {
+    nav.appendChild(mk("button", "tab-" + v, { "data-view": v, role: "tab", "aria-controls": "v-" + v }));
+  }
+  body.appendChild(nav);
+  for (const id of ["ws-sub", "dchip", "open-search", "theme-btn", "banner", "v-today", "v-lib", "v-trend", "v-weak", "v-res", "foot", "drawer-bg", "toast"]) {
+    const el = mk(id.startsWith("v-") ? "section" : "div", id);
+    if (["dchip", "banner", "v-lib", "v-trend", "v-weak", "v-res", "drawer-bg", "toast"].includes(id)) el.hidden = true;
+    body.appendChild(el);
+  }
+  const drawer = mk("aside", "drawer");
+  drawer.hidden = true;
+  for (const id of ["d-badges", "d-title", "d-prev", "d-next", "d-raw", "d-close", "d-body"]) {
+    drawer.appendChild(mk(id.startsWith("d-") && !["d-badges", "d-title", "d-body"].includes(id) ? "button" : "div", id));
+  }
+  body.appendChild(drawer);
+  const palWrap = mk("div", "pal-wrap");
+  palWrap.hidden = true;
+  const palInp = mk("input", "pal-input");
+  const palList = mk("ul", "pal-list");
+  palWrap.appendChild(palInp);
+  palWrap.appendChild(palList);
+  body.appendChild(palWrap);
+
+  const docListeners = {};
+  const doc = {
+    documentElement: root,
+    body,
+    activeElement: byId["open-search"],
+    getElementById: (id) => byId[id] || null,
+    querySelector: (sel) => {
+      const m = sel.match(/^#nav button\[data-view="([^"]+)"\]$/);
+      if (m) return byId["tab-" + m[1]] || null;
+      return root.querySelector(sel);
+    },
+    querySelectorAll: (sel) => {
+      if (sel === "#nav button[data-view]") return ["today", "lib", "trend", "weak", "res"].map((v) => byId["tab-" + v]);
+      return root.querySelectorAll(sel);
+    },
+    createElement: (tag) => new MockNode(tag),
+    createElementNS: (_ns, tag) => new MockNode(tag),
+    createTextNode: (t) => { const n = new MockNode(null); n._text = String(t); return n; },
+    addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); },
+    dispatchKey: (ev) => {
+      const full = Object.assign({ type: "keydown", target: doc.activeElement || body, preventDefault() {} }, ev);
+      for (const fn of (docListeners.keydown || [])) fn(full);
+    },
+  };
+
+  const storage = {};
+  if (rawTickStorage !== undefined) {
+    storage["kaoyan-dash-ticks-" + ((initialData && initialData.as_of) || "today")] = rawTickStorage;
+  }
+  const katexCalls = [];
+  const win = {
+    DATA: initialData,
+    katex: {
+      render(expr, node) {
+        katexCalls.push(expr);
+        node.textContent = "KATEX(" + expr + ")";
+      },
+    },
+    addEventListener() {},
+    matchMedia: () => ({ matches: false }),
+  };
+
+  const ctx = vm.createContext({
+    window: win,
+    document: doc,
+    Node: MockNode,
+    location: { hash: "" },
+    history: { replaceState() {} },
+    localStorage: {
+      getItem: (k) => (Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null),
+      setItem: (k, v) => { storage[k] = String(v); },
+    },
+    navigator: {},
+    setTimeout: (fn) => { fn(); return 1; },
+    clearTimeout() {},
+    Intl,
+    Date,
+    Math,
+    JSON,
+    Set,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    RegExp,
+    console,
+  });
+  vm.runInContext(appJs, ctx);
+  return { byId, doc, katexCalls, storage };
+}
+
+// Test A: Full data + localStorage "null" ticks + shortcuts + palette + markdown/math
+const envA = runWithData(dataObj, "null");
+if (envA.byId["v-today"].hidden) throw new Error("today view should be visible initially");
+
+// Shift+/ must NOT open search palette
+envA.doc.dispatchKey({ code: "Slash", key: "?", shiftKey: true });
+if (!envA.byId["pal-wrap"].hidden) throw new Error("Shift+/ opened search palette!");
+
+// Plain / opens search palette; empty query must include balanced subjects (not all math)
+envA.doc.dispatchKey({ code: "Slash", key: "/", shiftKey: false });
+if (envA.byId["pal-wrap"].hidden) throw new Error("Slash did not open search palette!");
+const initChips = envA.byId["pal-list"].querySelectorAll("span.chip").map((el) => el.textContent);
+const uniqueKinds = new Set(initChips);
+if (uniqueKinds.size < 3) throw new Error("Empty palette starved non-math subjects: " + [...uniqueKinds].join(","));
+
+// Search palette finds weekly sheet by filename AND item by qno="17"
+envA.byId["pal-input"].value = "weekly-review-2026-10-01";
+envA.byId["pal-input"].dispatchEvent({ type: "input", target: envA.byId["pal-input"] });
+const wkHits = envA.byId["pal-list"].querySelectorAll("button.pal-item");
+if (!wkHits.length || !wkHits[0].textContent.includes("周复盘")) throw new Error("Palette did not index weekly sheets!");
+
+envA.byId["pal-input"].value = "17";
+envA.byId["pal-input"].dispatchEvent({ type: "input", target: envA.byId["pal-input"] });
+const qnoHits = envA.byId["pal-list"].querySelectorAll("button.pal-item");
+if (!qnoHits.some((b) => b.textContent.includes("已掌握泊松题"))) throw new Error("Palette did not search qno!");
+
+// Escape closes palette and restores focus to open-search
+envA.doc.dispatchKey({ code: "Escape", key: "Escape" });
+if (!envA.byId["pal-wrap"].hidden) throw new Error("Escape did not close palette!");
+if (envA.doc.activeElement !== envA.byId["open-search"]) throw new Error("Palette did not restore focus!");
+
+// Switch to Library via 'L', open first math row (contains \$100, **设 $x > 0$ 时**, table, hr, h5, ol)
+envA.doc.dispatchKey({ code: "KeyL", key: "l" });
+if (envA.byId["v-lib"].hidden) throw new Error("KeyL did not open library!");
+const rows = envA.byId["v-lib"].querySelectorAll("tr");
+const targetRow = rows.find((r) => r.textContent.includes("极限题A"));
+if (!targetRow) throw new Error("Could not find 极限题A row!");
+if (targetRow.getAttribute("tabindex") !== "0") throw new Error("Library row missing tabindex=0!");
+targetRow.click();
+if (envA.byId["drawer"].hidden) throw new Error("Drawer did not open!");
+
+// Verify escaped \$100 到 \$200 was NOT rendered as KaTeX, while bold-wrapped $x > 0$ WAS rendered inside <strong>
+if (envA.katexCalls.some((e) => e.includes("100"))) throw new Error("Escaped \\$100 was wrongly parsed as LaTeX: " + JSON.stringify(envA.katexCalls));
+if (!envA.katexCalls.includes("x > 0")) throw new Error("Bold-wrapped $x > 0$ not parsed as LaTeX: " + JSON.stringify(envA.katexCalls));
+const strongs = envA.byId["d-body"].querySelectorAll("strong");
+if (!strongs.some((st) => st.textContent.includes("KATEX(x > 0)"))) throw new Error("Math not nested inside <strong>!");
+if (!envA.byId["d-body"].querySelector("h5")) throw new Error("Missing <h5>!");
+if (!envA.byId["d-body"].querySelector("hr")) throw new Error("Missing <hr>!");
+if (!envA.byId["d-body"].querySelector("ol")) throw new Error("Missing <ol>!");
+if (!envA.byId["d-body"].querySelector("table")) throw new Error("Missing markdown <table>!");
+
+// Shortcuts J/Q/Slash must be ignored while drawer is open!
+envA.doc.dispatchKey({ code: "KeyJ", key: "j" });
+envA.doc.dispatchKey({ code: "Slash", key: "/" });
+if (envA.byId["v-lib"].hidden || !envA.byId["v-today"].hidden) throw new Error("KeyJ switched view behind open drawer!");
+if (!envA.byId["pal-wrap"].hidden) throw new Error("Slash opened palette behind open drawer!");
+envA.doc.dispatchKey({ code: "Escape", key: "Escape" });
+if (!envA.byId["drawer"].hidden) throw new Error("Escape did not close drawer!");
+
+// Test B: Empty window.DATA = {} boots cleanly across all 5 views
+const envB = runWithData({}, "null");
+for (const v of ["today", "lib", "trend", "weak", "res"]) {
+  envB.byId["tab-" + v].click();
+}
+console.log("NODE_DOM_PROBE_OK");
+"""
+            harness_path = base / "probe.js"
+            harness_path.write_text(harness_js, encoding="utf-8")
+            rn = subprocess.run(
+                [node_bin, str(harness_path), str(app_js_path), str(rt_data_path)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            assert rn.returncode == 0 and "NODE_DOM_PROBE_OK" in rn.stdout, f"Node DOM probe failed:\nSTDOUT: {rn.stdout}\nSTDERR: {rn.stderr}"
+
+    print("PASS: kaoyan-dashboard (read-only/64-subsets/zero-CDN/KaTeX-inline/XSS/if-stale/cooldown/standalone/overwrite-guard/parity/node-dom)")
     return 0
 
 

@@ -32,6 +32,7 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
@@ -78,23 +79,50 @@ SPOILER_HEADING_RE = re.compile(
     r"^\s*#{1,6}\s+(?:[\*【\[]\s*)?(?:参考答案|标准答案|正确答案|答案|参考解析|标准解析|解析|解答|题解|完整推导|深讲|作答记录|复盘记录|题眼|解题思路|核心诊断|错因分析|错因|教训|卡点|错因机制指纹)(?:\s*[\*】\]])?(?:\s*(?:$|[｜|:：\-—（(【\[与及]))",
     re.M,
 )
+SPOILER_COMPOUND_HEADING_RE = re.compile(
+    r"^\s*#{1,6}\s*(?:[\*【\[]\s*)?(?:参考答案|标准答案|答案解析|解答过程|解题过程|解析过程|完整解析|完整推导|思路分析|证明过程|详解)(?:\s*[\*】\]])?(?=$|[\s｜|:：\-—（(【\[与及])",
+    re.M,
+)
 SPOILER_BOLD_RE = re.compile(
     r"^\s*\*\*\s*(?:完整推导|深讲|作答记录|复盘记录|题眼|解题思路|参考解析|标准解析|参考答案|标准答案|核心诊断|解析|解答|答案)\s*(?:[：:].*)?\*\*\s*$",
     re.M,
 )
+SPOILER_BRACKET_RE = re.compile(
+    r"【\s*(?:(?:参考|标准|正确)?答案|(?:试题|参考|标准|答案)?解析|解答|思路|分析|点评|证明|题解|详解)\s*】"
+)
+SPOILER_INLINE_ANSWER_RE = re.compile(
+    r"(?:^|[\s（(。；;！!？?]\s*|\d+[.、)）]\s*)(?:本题)?(?:参考|标准|正确)?答案\s*(?:为|是|[:：])\s*[A-Za-z0-9（(√×对错]|[(（]\s*(?:参考|标准|正确)?答案\s*[:：]",
+    re.M,
+)
+SPOILER_CHOICE_PROSE_RE = re.compile(
+    r"(?:因此|所以|综上|故)?\s*(?:本题)?(?:故选|应选|正确答案为|答案选)\s*[A-Da-d]{1,4}(?![A-Za-z0-9_])"
+)
+SPOILER_PROOF_RE = re.compile(
+    r"^\s*(?:[-*>]\s*)?(?:\*\*\s*)?证明\s*(?:\*\*\s*)?[:：]",
+    re.M,
+)
+SPOILER_REGEXES = (
+    SPOILER_NAMED_FIELD_RE,
+    SPOILER_LINE_FIELD_RE,
+    SPOILER_HEADING_RE,
+    SPOILER_COMPOUND_HEADING_RE,
+    SPOILER_BOLD_RE,
+    SPOILER_BRACKET_RE,
+    SPOILER_INLINE_ANSWER_RE,
+    SPOILER_CHOICE_PROSE_RE,
+    SPOILER_PROOF_RE,
+)
 STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
 ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
 ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
+SECTION_HEADING_RE = re.compile(r"^## \d+\. .+（\d+ 项）$")
 FORMAL_MANIFEST_RE = re.compile(r"^manifest-\d{4}-\d{2}-\d{2}(?:-[\w-]+)?\.json$")
-PROFILE_STRUCTURE_KEYS = {
-    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
-    "defaults", "weekly_review", "dashboard", "integrations",
-}
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def find_spoilers(text: str) -> list[str]:
     hits: list[str] = []
-    for rx in (SPOILER_NAMED_FIELD_RE, SPOILER_LINE_FIELD_RE, SPOILER_HEADING_RE, SPOILER_BOLD_RE):
+    for rx in SPOILER_REGEXES:
         for m in rx.finditer(text):
             val = m.group(0).strip()
             if val:
@@ -103,10 +131,7 @@ def find_spoilers(text: str) -> list[str]:
 
 
 def has_spoiler(text: str) -> bool:
-    return any(
-        rx.search(text)
-        for rx in (SPOILER_NAMED_FIELD_RE, SPOILER_LINE_FIELD_RE, SPOILER_HEADING_RE, SPOILER_BOLD_RE)
-    )
+    return any(rx.search(text) for rx in SPOILER_REGEXES)
 
 MASTERY_RANK = {
     "D｜结构缺失": 0,
@@ -137,31 +162,60 @@ def normalize_math_module(raw: str) -> str:
     return val
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, Any] | None:
+# >>> SHARED: profile_validation >>>
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
+
+
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
-                f"请将 --config / KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
 
 
 def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | None:
@@ -200,33 +254,53 @@ def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | No
     return None
 
 
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
 def _resolve_tz(tz_name: str):
-    name = (tz_name or "").strip()
-    if not name:
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
         return None
     try:
-        from zoneinfo import ZoneInfo
-        return ZoneInfo(name)
-    except Exception:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
         pass
-    static = {
-        "UTC": 0, "ETC/UTC": 0, "GMT": 0,
-        "ASIA/SHANGHAI": 8, "ASIA/CHONGQING": 8, "ASIA/HONG_KONG": 8,
-        "ASIA/TAIPEI": 8, "ASIA/SINGAPORE": 8, "CST": 8,
-        "PACIFIC/KIRITIMATI": 14,
-    }
-    upper = name.upper()
-    if upper in static:
-        return timezone(timedelta(hours=static[upper]))
-    m = re.fullmatch(r"ETC/GMT([+-])(\d{1,2})", upper)
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
     if m:
-        hrs = int(m.group(2)) * (-1 if m.group(1) == "+" else 1)
-        return timezone(timedelta(hours=hrs))
-    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", upper)
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
     if m:
         sign = 1 if m.group(1) == "+" else -1
-        return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3) or "0")))
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
     return None
+# <<< SHARED: resolve_tz <<<
 
 
 def today_in_tz(now_arg: str | None, tz_name: str = "Asia/Shanghai") -> date:
@@ -488,6 +562,25 @@ def _validate_manifest_structure(manifest: dict[str, Any]) -> list[str]:
     return errs
 
 
+def _validate_generated_date(raw: Any) -> str:
+    if not isinstance(raw, str) or not ISO_DATE_RE.fullmatch(raw):
+        raise ValueError(f"generated_date 格式无效：{raw!r}（需为严格 YYYY-MM-DD）")
+    try:
+        date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"generated_date 不是有效日历日期：{raw!r}") from exc
+    return raw
+
+
+def _normalize_uid(uid: str) -> str:
+    if uid.startswith("math:"):
+        rest = uid[len("math:"):]
+        ex, sep, ident = rest.partition("|")
+        if sep and ex in MATH_EXAM_ALIASES:
+            return f"math:{MATH_EXAM_ALIASES[ex]}|{ident}"
+    return uid
+
+
 def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> set[str]:
     ids: set[str] = set()
     if cooldown_days <= 0 or not output_dir.is_dir():
@@ -507,25 +600,29 @@ def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> s
         if data.get("artifact_kind") == "plan":
             continue
         try:
-            gen_date = date.fromisoformat(str(data.get("generated_date", ""))[:10])
+            gen_date = date.fromisoformat(_validate_generated_date(data.get("generated_date")))
         except ValueError:
             print(f"[WARN] 跳过无效周练清单 {mp.name}（不计入冷却）：generated_date 无效", file=sys.stderr)
             continue
         val_errs = _validate_manifest_structure(data)
         suf = mp.name.removeprefix("manifest-").removesuffix(".json")
         page_path = output_dir / f"weekly-review-{suf}.md"
-        if not val_errs and page_path.is_file():
-            try:
-                page_txt = page_path.read_text(encoding="utf-8-sig")
-                val_errs = validate_pair(data, page_txt)
-            except (OSError, UnicodeDecodeError) as exc:
-                val_errs = [f"卷页读取失败：{exc}"]
+        if not val_errs:
+            if not page_path.is_file():
+                val_errs = [f"缺少配对卷页：{page_path.name}"]
+            else:
+                try:
+                    page_txt = page_path.read_text(encoding="utf-8-sig")
+                    if ANSWER_DIVIDER not in page_txt.replace("\r\n", "\n").replace("\r", "\n"):
+                        val_errs = [f"配对卷页缺少答案分隔标题：{page_path.name}"]
+                except (OSError, UnicodeDecodeError) as exc:
+                    val_errs = [f"卷页读取失败：{exc}"]
         if val_errs:
             print(f"[WARN] 跳过异常周练清单 {mp.name}（不计入冷却）：{val_errs[0]}", file=sys.stderr)
             continue
-        if cutoff <= gen_date <= ref_date:
+        if cutoff < gen_date <= ref_date:
             for item in data["selected_ids"]:
-                ids.add(str(item))
+                ids.add(_normalize_uid(str(item)))
     return ids
 
 
@@ -556,7 +653,8 @@ def load_math(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
         if not ident:
             continue
         module = normalize_math_module(clean(r.get("模块")))
-        exam = clean(r.get("卷种")) or "数学"
+        raw_exam = clean(r.get("卷种"))
+        exam = MATH_EXAM_ALIASES.get(raw_exam, raw_exam) if raw_exam else "数学"
         mastery = clean(r.get("掌握等级"))
         if mastery == "A｜稳定掌握":
             continue
@@ -670,6 +768,13 @@ def load_politics(store_dir: Path | None) -> tuple[str, list[dict[str, Any]]]:
             else f"{clean(r.get('source'))} {clean(r.get('subject'))} {clean(r.get('source_chapter'))} {clean(r.get('qtype'))}第{clean(r.get('question_no'))}题"
         )
         prompt_text = q_text if q_text else f"重做 **{title}**（请对照对应习题册题面）。"
+        spoilers = find_spoilers(f"{title}\n{prompt_text}")
+        if spoilers:
+            print(
+                f"[WARN] 跳过政治题 {qid}（题面疑似混入答案/解析：{spoilers[0]}），以免污染周复盘题面区。",
+                file=sys.stderr,
+            )
+            continue
         items.append({
             "uid": f"politics:{qid}",
             "subject": "politics",
@@ -701,13 +806,22 @@ def load_major(store_path: Path | None, ref_date: date) -> tuple[str, list[dict[
         evs = ev_by_q.get(qid, [])
         prob_days = len({e["date"] for e in evs if e.get("rating") != "熟练"})
         worst_recent = max((MAJOR_RATINGS.get(e.get("rating", ""), 0) for e in evs), default=0)
+        title_text = clean(q.get("title")) or qid
+        prompt_text = f"**{title_text}**（{clean(q.get('chapter'))}｜{clean(q.get('kind'))}）\n\n{clean(q.get('question'))}"
+        spoilers = find_spoilers(f"{title_text}\n{prompt_text}")
+        if spoilers:
+            print(
+                f"[WARN] 跳过专业课题 {qid}（题面疑似混入答案/解析：{spoilers[0]}），以免污染周复盘题面区。",
+                file=sys.stderr,
+            )
+            continue
         items.append({
             "uid": f"major:{qid}",
             "question_id": qid,
             "answer_version": q.get("version"),
             "subject": "major",
-            "title": clean(q.get("title")) or qid,
-            "prompt": f"**{clean(q.get('title')) or qid}**（{clean(q.get('chapter'))}｜{clean(q.get('kind'))}）\n\n{clean(q.get('question'))}",
+            "title": title_text,
+            "prompt": prompt_text,
             "answer_note": f"参考答案：{clean(q.get('answer')) or '未录'}｜来源：{clean(q.get('url')) or clean(q.get('source_page'))}",
             "source_ref": clean(q.get("url")) or qid,
             "sort_key": (-prob_days, -worst_recent, q.get("changed_on", ref_date.isoformat()), qid),
@@ -875,20 +989,45 @@ def _norm_block(text: str) -> str:
     return "\n".join(lines)
 
 
-def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
-    anchors = list(ITEM_ANCHOR_RE.finditer(question_part))
-    result: list[tuple[str, str]] = []
-    for idx, m in enumerate(anchors):
-        uid = m.group(1).replace("--&gt;", "-->")
-        start = m.end()
-        end = anchors[idx + 1].start() if idx + 1 < len(anchors) else len(question_part)
-        tail = question_part[start:end]
-        boundary = re.search(r"^(?:##\s+\d+\.\s|###\s+\d+\.\s)", tail, re.M)
-        if boundary:
-            end = start + boundary.start()
-        body = _norm_block(question_part[start:end])
-        result.append((uid, body))
+def _extract_anchor_items(question_part: str) -> list[tuple[str, tuple[str, str] | None, str]]:
+    lines = question_part.split("\n")
+    anchor_lines: list[tuple[int, str]] = []
+    for line_idx, ln in enumerate(lines):
+        m = ITEM_ANCHOR_RE.fullmatch(ln)
+        if m:
+            uid = m.group(1).replace("--&gt;", "-->")
+            anchor_lines.append((line_idx, uid))
+
+    headers: list[tuple[str, str] | None] = []
+    block_starts: list[int] = []
+    for line_idx, _ in anchor_lines:
+        head_tuple: tuple[str, str] | None = None
+        b_start = line_idx
+        if line_idx > 0:
+            hm = ITEM_HEADING_RE.fullmatch(lines[line_idx - 1])
+            if hm:
+                head_tuple = (hm.group(1), hm.group(2).strip())
+                b_start = line_idx - 1
+                if head_tuple[0] == "1":
+                    probe = b_start - 1
+                    while probe >= 0 and not lines[probe].strip():
+                        probe -= 1
+                    if probe >= 0 and SECTION_HEADING_RE.fullmatch(lines[probe].strip()):
+                        b_start = probe
+        headers.append(head_tuple)
+        block_starts.append(b_start)
+
+    result: list[tuple[str, tuple[str, str] | None, str]] = []
+    for idx, (line_idx, uid) in enumerate(anchor_lines):
+        body_start = line_idx + 1
+        body_end = block_starts[idx + 1] if idx + 1 < len(anchor_lines) else len(lines)
+        body = _norm_block("\n".join(lines[body_start:body_end]))
+        result.append((uid, headers[idx], body))
     return result
+
+
+def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
+    return [(uid, body) for uid, _, body in _extract_anchor_items(question_part)]
 
 
 def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
@@ -937,9 +1076,10 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
         if extra_in_selected:
             errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra_in_selected)}")
 
-    anchor_bodies = _extract_anchor_bodies(question_part)
-    found_uids = [uid for uid, _ in anchor_bodies]
-    if found_uids or manifest.get("schema") == "kaoyan-weekly-review-v3":
+    anchor_items = _extract_anchor_items(question_part)
+    found_uids = [uid for uid, _, _ in anchor_items]
+    use_anchors = bool(anchor_items) or manifest.get("schema") == "kaoyan-weekly-review-v3"
+    if use_anchors:
         if found_uids != section_uids:
             missing_on_page = sorted(set(section_uids) - set(found_uids))
             extra_on_page = sorted(set(found_uids) - set(section_uids))
@@ -952,7 +1092,7 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
             if not missing_on_page and not extra_on_page and len(found_uids) == len(set(found_uids)):
                 errs.append("题面区锚点顺序与 manifest 不一致")
         else:
-            for (idx_s, uid, exp_prompt), (_, actual_body) in zip(expected_items, anchor_bodies):
+            for (idx_s, uid, exp_prompt), (_, _, actual_body) in zip(expected_items, anchor_items):
                 if not exp_prompt:
                     errs.append(f"manifest 第 {idx_s} 题（{uid}）题干为空")
                 elif not actual_body:
@@ -960,9 +1100,13 @@ def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
                 elif actual_body != exp_prompt:
                     errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
 
-    found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
-    if found_headings != expected_headings:
-        errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+        found_headings = [h for _, h, _ in anchor_items if h is not None]
+        if len(found_headings) != len(anchor_items) or found_headings != expected_headings:
+            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+    else:
+        found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
+        if found_headings != expected_headings:
+            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
 
     return errs
 
@@ -975,12 +1119,18 @@ def write_build_pair(
     tz_name: str = "Asia/Shanghai",
     stamp_override: str | None = None,
 ) -> tuple[Path, Path]:
-    out_dir.mkdir(parents=True, exist_ok=True)
+    day_str = _validate_generated_date(day_str)
     stamp = stamp_override if stamp_override is not None else now_hhmmss(tz_name)
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9A-Za-z_-]*", stamp):
+        raise ValueError(f"时间戳后缀格式无效：{stamp!r}")
+    out_root = out_dir.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
     suffixes = ["", f"-{stamp}"] + [f"-{stamp}-{n:02d}" for n in range(1, 10000)]
     for suffix in suffixes:
         page_path = out_dir / f"weekly-review-{day_str}{suffix}.md"
         manifest_path = out_dir / f"manifest-{day_str}{suffix}.json"
+        if not page_path.resolve().is_relative_to(out_root) or not manifest_path.resolve().is_relative_to(out_root):
+            raise ValueError(f"输出路径越界（不在 {out_root} 内）：{page_path}, {manifest_path}")
         created: list[Path] = []
         try:
             try:
@@ -1372,12 +1522,13 @@ def run_self_test() -> int:
         rok = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "build", "--config", str(mv_cfg), "--plan", str(old_plan_p), "--now", "2026-10-06"], capture_output=True, text=True, encoding="utf-8")
         assert rok.returncode == 0, rok.stdout + rok.stderr
 
-        # Issue #9-FU: invalid manifests (mismatch, null, non-list, dup) skipped from cooldown without blocking valid ones
+        # Issue #9-FU: invalid manifests (mismatch, null, non-list, dup, missing page) skipped from cooldown without blocking valid ones
         cd9_dir = root / "cd9-out"
         cd9_dir.mkdir()
         valid_p = _single_plan("vocab:keep", "keep", "`keep`")
         valid_p["artifact_kind"] = "build"
         write_json(cd9_dir / "manifest-2026-10-05-ok.json", valid_p)
+        (cd9_dir / "weekly-review-2026-10-05-ok.md").write_text(render_page(valid_p), encoding="utf-8", newline="\n")
         for bad_name, bad_patch in (
             ("manifest-2026-10-06-mismatch.json", {"total_selected": 1, "selected_ids": ["vocab:other"]}),
             ("manifest-2026-10-06-null.json", {"selected_ids": None}),
@@ -1388,10 +1539,188 @@ def run_self_test() -> int:
             bp_obj.update(bad_patch)
             bp_obj["artifact_kind"] = "build"
             write_json(cd9_dir / bad_name, bp_obj)
+            suf = bad_name.removeprefix("manifest-").removesuffix(".json")
+            (cd9_dir / f"weekly-review-{suf}.md").write_text(render_page(_single_plan("vocab:a", "a", "`a`")), encoding="utf-8", newline="\n")
+        # Orphan manifest with no paired .md or broken .md without ANSWER_DIVIDER is ignored
+        orphan_p = _single_plan("vocab:orphan", "orphan", "`orphan`")
+        orphan_p["artifact_kind"] = "build"
+        write_json(cd9_dir / "manifest-2026-10-06-orphan.json", orphan_p)
+        broken_md_p = _single_plan("vocab:brokenmd", "brokenmd", "`brokenmd`")
+        broken_md_p["artifact_kind"] = "build"
+        write_json(cd9_dir / "manifest-2026-10-06-brokenmd.json", broken_md_p)
+        (cd9_dir / "weekly-review-2026-10-06-brokenmd.md").write_text("# 残缺文件\n无答案分隔线\n", encoding="utf-8", newline="\n")
         cd9_ids = load_cooldown_ids(cd9_dir, date(2026, 10, 6), 14)
         assert cd9_ids == {"vocab:keep"}, cd9_ids
 
-    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, scope cap, foreign schema, preview/invalid cooldown isolation, in-stem hr, exclusive filenames, cooldown)")
+        # Security/P0: path traversal & invalid generated_date rejected on build --plan and write_build_pair
+        trav_out = root / "trav-out" / "sub"
+        for bad_date in ("x/../../ESCAPED", "not-a-date", "2026-02-30", "2026-10-06EXTRA"):
+            tp = _single_plan("vocab:t", "t", "`t`")
+            tp["generated_date"] = bad_date
+            tp_file = root / "trav-plan.json"
+            write_json(tp_file, tp)
+            rt = subprocess.run(
+                [sys.executable, "-B", str(Path(__file__).resolve()), "build", "--plan", str(tp_file), "--output-dir", str(trav_out)],
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            assert rt.returncode != 0, f"expected rejection for generated_date={bad_date!r}"
+            try:
+                write_build_pair(trav_out, bad_date, render_page(tp), tp)
+                raise AssertionError(f"write_build_pair accepted {bad_date!r}")
+            except ValueError:
+                pass
+        assert not (root / "ESCAPED.md").exists() and not trav_out.exists()
+
+        # Anti-spoiler expansion: 10+ newly caught Chinese answer/solution/proof formats rejected; legitimate terms pass
+        for legit_title, legit_prompt in (
+            ("求函数的解析式", "已知 $f(x+1)=x^2$，求函数的解析式。"),
+            ("空间解析几何", "求空间解析几何中两直线的夹角。"),
+            ("2024数二解答题第17题", "这是一道解答题，求极限。"),
+            ("解析函数性质", "已知解析函数 $f(z)$ 满足柯西-黎曼方程。"),
+            ("不等式证明题", "证明以下不等式：对任意 $x>0$，有 $e^x > 1+x$。"),
+        ):
+            ok_plan = _single_plan("m:legit", legit_title, legit_prompt)
+            assert validate_pair(ok_plan, render_page(ok_plan)) == [], f"false positive on {legit_title}: {legit_prompt}"
+        for leaked_snippet in (
+            "【答案】B",
+            "【参考答案】AC",
+            "【解析】由洛必达法则可得结果。",
+            "【试题解析】本题考查中值定理。",
+            "【解答】令 $t=x+1$ 得结果。",
+            "【思路】先求一阶导再分讨论区间。",
+            "【分析】本题关键是找到不动点。",
+            "【点评】易错点在于忽略定义域。",
+            "（答案：B）",
+            "1. 答案：C",
+            "答案为 D",
+            "综上所述，故选 B。",
+            "因此本题应选 AC",
+            "故答案选 A",
+            "证明：设 $F(x)=e^x-1-x$。",
+            "### 答案解析\n逐步推导。",
+            "## 解答过程\n第一步求导。",
+            "### 思路分析\n换元。",
+            "#### 证明过程\n由拉格朗日中值定理。",
+            "### 详解\n详细步骤。",
+        ):
+            leak_plan = _single_plan("m:leak2", "防剧透测试", f"请完成本题。\n{leaked_snippet}")
+            assert validate_pair(leak_plan, render_page(leak_plan)), f"missed spoiler: {leaked_snippet!r}"
+
+        # Cooldown decoupled from student annotations on weekly-review-*.md
+        annot_dir = root / "annot-out"
+        annot_plan = _single_plan("vocab:annotated", "annotated", "`annotated`")
+        annot_plan["generated_date"] = "2026-10-05"
+        annot_md, annot_js = write_build_pair(annot_dir, "2026-10-05", render_page(annot_plan), annot_plan)
+        annot_orig = annot_md.read_text(encoding="utf-8")
+        annot_edited = annot_orig.replace(
+            "`annotated`",
+            "`annotated`\n\n我的答案：有注释的\n解：复盘笔记，记住了。",
+            1,
+        )
+        annot_md.write_text(annot_edited, encoding="utf-8", newline="\n")
+        assert load_cooldown_ids(annot_dir, date(2026, 10, 8), 14) == {"vocab:annotated"}
+        # Explicit validate_pair stays strict on annotated pages
+        assert validate_pair(json.loads(annot_js.read_text(encoding="utf-8")), annot_edited)
+
+        # In-prompt ### 1. / ### 2. subheadings build & validate cleanly across items and sections
+        subh_plan = {
+            "schema": "kaoyan-weekly-review-v3",
+            "generated_date": "2026-10-06",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"major": "专业课主观题 / 背诵抽查", "vocab": "英语难词（英译汉辨认）"},
+            "sections": {
+                "major": [
+                    {"uid": "major:tree", "subject": "major", "title": "二叉树遍历", "prompt": "### 1. 写出前序遍历\n### 2. 写出中序遍历", "answer_note": "参考遍历顺序"},
+                    {"uid": "major:graph", "subject": "major", "title": "图的遍历", "prompt": "简述 BFS 队列实现。", "answer_note": "参考 BFS"},
+                ],
+                "vocab": [
+                    {"uid": "vocab:sub", "subject": "vocab", "title": "subordinate", "prompt": "`subordinate`（adj.）", "answer_note": "从属的"},
+                ],
+            },
+            "selected_ids": ["major:tree", "major:graph", "vocab:sub"],
+            "total_selected": 3,
+        }
+        subh_page = render_page(subh_plan)
+        assert validate_pair(subh_plan, subh_page) == [], validate_pair(subh_plan, subh_page)
+        assert validate_pair(subh_plan, subh_page.replace("### 2. 写出中序遍历", "", 1))
+
+        # Politics & major single-item OCR spoiler warns and skips without killing multi-subject build
+        pol_spoil_dir = root / "pol-spoil"
+        pol_spoil_dir.mkdir()
+        (pol_spoil_dir / "questions.csv").write_text(
+            "question_id,source_version,source,subject,source_chapter,qtype,question_no,mapped_unit,confirmed_concept,root_cause,performance,my_answer,correct_answer,lesson,first_seen,last_seen,attempt_count,wrong_count,redo_status,last_redo_date,evidence_paths,source_kind,paper_no,question_text,analysis,event_context\n"
+            "p-bad,2027,卷A,马原,,单选,1,第一章,概念,错因,错,A,B,教训,2026-10-01,2026-10-01,1,1,未重做,,a.jpg,模拟题,第1套,下列正确的是？【答案】B,,\n"
+            "p-ok,2027,卷A,马原,,单选,2,第一章,概念,错因,错,A,C,教训,2026-10-01,2026-10-01,1,1,未重做,,b.jpg,模拟题,第1套,下列关于实践的说法正确的是？,,\n",
+            encoding="utf-8",
+        )
+        maj_spoil_path = root / "maj-spoil.json"
+        write_json(maj_spoil_path, {
+            "schema": 1,
+            "questions": {
+                "M-BAD": {"title": "混入答案题", "chapter": "第1章", "kind": "简答", "question": "简述原理。\n【参考答案】这里是泄露答案。", "answer": "原答案", "state": "待复习", "changed_on": "2026-10-01"},
+                "M-OK": {"title": "干净题", "chapter": "第1章", "kind": "简答", "question": "简述扩散机制。", "answer": "空位与间隙机制。", "state": "待复习", "changed_on": "2026-10-01"},
+            },
+            "events": [],
+        })
+        grace_out = root / "grace-out"
+        grace_cfg = root / "grace-profile.json"
+        write_json(grace_cfg, {
+            "enabled_subjects": ["vocab", "politics", "major"],
+            "paths": {"vocab_dir": str(vocab_dir), "politics_dir": str(pol_spoil_dir), "major_store": str(maj_spoil_path), "weekly_output_dir": str(grace_out)},
+            "weekly_review": {"cooldown_days": 14, "quotas": {"vocab": 5, "politics": 5, "major": 5}},
+        })
+        r_grace = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "build", "--config", str(grace_cfg), "--now", "2026-10-06"],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert r_grace.returncode == 0 and "[WARN]" in r_grace.stderr, r_grace.stdout + r_grace.stderr
+        grace_man = json.loads((grace_out / "manifest-2026-10-06.json").read_text(encoding="utf-8"))
+        assert "politics:p-bad" not in grace_man["selected_ids"] and "politics:p-ok" in grace_man["selected_ids"]
+        assert "major:M-BAD" not in grace_man["selected_ids"] and "major:M-OK" in grace_man["selected_ids"]
+        assert "vocab:obscure" in grace_man["selected_ids"]
+
+        # Cooldown exact 14-day boundary: 2026-10-01 blocked through Day +13 (2026-10-14), released on Day +14 (2026-10-15)
+        cd_bound_dir = root / "cd-bound-out"
+        bp_cd = _single_plan("vocab:day14", "day14", "`day14`")
+        bp_cd["generated_date"] = "2026-10-01"
+        write_build_pair(cd_bound_dir, "2026-10-01", render_page(bp_cd), bp_cd)
+        assert load_cooldown_ids(cd_bound_dir, date(2026, 10, 14), 14) == {"vocab:day14"}
+        assert load_cooldown_ids(cd_bound_dir, date(2026, 10, 15), 14) == set()
+
+        # Math exam alias normalization (数二 -> 数学二) preserves cooldown across rename
+        alias_math = root / "alias-math"
+        alias_math.mkdir()
+        alias_out = root / "alias-out"
+        write_json(alias_math / "记录快照.json", {
+            "tables": [{"name": "数学错题复盘记录", "rows": [
+                {"题目": "别名题", "题号": "1", "题目标识": "2025|第1题", "卷种": "数二", "模块": "高等数学", "掌握等级": "C｜被动理解", "date:最近复盘:start": "2026-10-01"},
+            ]}]
+        })
+        alias_cfg = resolve_config(argparse.Namespace(config=None, math_dir=str(alias_math), vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(alias_out), quotas=None, cooldown_days=14, filter_current_exam=None))
+        p_al1 = make_plan(alias_cfg, date(2026, 10, 1))
+        assert p_al1["selected_ids"] == ["math:数学二|2025|第1题"], p_al1["selected_ids"]
+        write_build_pair(alias_out, "2026-10-01", render_page(p_al1), p_al1)
+        # Rename 数二 -> 数学二 in store; Day +5 must remain in cooldown
+        write_json(alias_math / "记录快照.json", {
+            "tables": [{"name": "数学错题复盘记录", "rows": [
+                {"题目": "别名题", "题号": "1", "题目标识": "2025|第1题", "卷种": "数学二", "模块": "高等数学", "掌握等级": "C｜被动理解", "date:最近复盘:start": "2026-10-01"},
+            ]}]
+        })
+        p_al2 = make_plan(alias_cfg, date(2026, 10, 6))
+        assert p_al2["total_selected"] == 0 and p_al2["skipped_in_cooldown"] == 1, p_al2
+
+        # Truthy non-dict profile.json rejected cleanly without AttributeError traceback; out-of-range tz safe
+        bad_prof = root / "bad-nondict-profile.json"
+        write_json(bad_prof, {"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]})
+        r_bprof = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "inspect-local", "--config", str(bad_prof)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert r_bprof.returncode != 0 and "Traceback" not in r_bprof.stderr and "AttributeError" not in r_bprof.stderr, r_bprof.stderr
+        assert _resolve_tz("+99") is None and _resolve_tz("Etc/GMT+12") is not None
+
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem, expanded anti-spoiler, path-traversal guard, anchor-bounded subheadings, annotated cooldown, 14-day boundary, math exam alias, graceful spoiler skip, non-dict profile guard)")
     return 0
 
 
@@ -1487,6 +1816,14 @@ def main() -> int:
         return 0
     if args.cmd == "build":
         plan = json.loads(Path(args.plan).read_text(encoding="utf-8-sig")) if args.plan else make_plan(cfg, ref_date)
+        if not isinstance(plan, dict):
+            print("ERROR: 计划文件顶层必须是 JSON 对象。", file=sys.stderr)
+            return 1
+        try:
+            day_str = _validate_generated_date(plan.get("generated_date"))
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         if args.plan:
             disabled_conflicts: list[str] = []
             for bkey, b_items in (plan.get("sections") or {}).items():
@@ -1532,8 +1869,11 @@ def main() -> int:
                 print(f"ERROR: {e}", file=sys.stderr)
             return 1
         out_dir = cfg["output_dir"]
-        day_str = plan["generated_date"]
-        page_path, manifest_path = write_build_pair(out_dir, day_str, page_text, plan, cfg["timezone"])
+        try:
+            page_path, manifest_path = write_build_pair(out_dir, day_str, page_text, plan, cfg["timezone"])
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 1
         print(f"BUILT: total={plan['total_selected']} page={page_path} manifest={manifest_path}")
         return 0
     return 1

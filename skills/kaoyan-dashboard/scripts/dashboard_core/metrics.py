@@ -33,12 +33,23 @@ def _bar_list(groups: dict[str, list[str]], denominator: int, unit: str, *, limi
     ]
 
 
+def _sort_by_date(rows: list[dict[str, Any]], date_key: str = "date") -> list[dict[str, Any]]:
+    return [r for _, _, r in sorted(((clean(r.get(date_key))[:10], idx, r) for idx, r in enumerate(rows)), key=lambda t: (t[0], t[1]))]
+
+
+def _latest_by_date(rows: list[dict[str, Any]], date_key: str = "date") -> dict[str, Any] | None:
+    if not rows:
+        return None
+    return max(((clean(r.get(date_key))[:10], idx, r) for idx, r in enumerate(rows)), key=lambda t: (t[0], t[1]))[2]
+
+
 def _build_activity(all_events: list[dict[str, Any]], as_of: date, enabled_subjects: list[str]) -> dict[str, Any]:
     by_day_subjs: dict[str, set[str]] = defaultdict(set)
+    enabled_set = set(enabled_subjects)
     for ev in all_events:
         d = clean(ev.get("date"))[:10]
         s = clean(ev.get("subject"))
-        if not d or s not in enabled_subjects:
+        if not d or (s != "weekly" and s not in enabled_set):
             continue
         by_day_subjs[d].add(s)
 
@@ -136,7 +147,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
             rep_ids = [it["id"] for it in items if it["recurrence"] == "仍在重复"]
             d_ids = [it["id"] for it in items if it["status"].startswith("D")]
             a_ids = [it["id"] for it in items if it["status"].startswith("A")]
-            scores = res["meta"].get("scores") or []
+            scores = _sort_by_date(res["meta"].get("scores") or [])
             for rep in res["meta"].get("reports") or []:
                 reports_for_res.append({"subject": "math", "label": f"数学报告 · {rep['label']}", "rel_path": rep["rel_path"], "body": rep["body"]})
 
@@ -145,7 +156,8 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                 lines.append({"k": "待攻克", "v": f"{len(need_ids)} 题（D 级 {len(d_ids)} / 重复 {len(rep_ids)}，有重叠）", "members": need_ids})
                 lines.append({"k": "已掌握", "v": f"{len(a_ids)} / {len(items)} 题（A 级）", "members": a_ids})
                 if scores:
-                    latest_s = scores[-1]
+                    latest_s = _latest_by_date(scores)
+                    assert latest_s is not None
                     lines.append({"k": "最近估分", "v": f"{latest_s['year']} {latest_s['exam']} {latest_s['low']:g}–{latest_s['high']:g}（{latest_s['kind']}）", "members": []})
                 else:
                     lines.append({"k": "模块分布", "v": " / ".join(f"{k} {v}" for k, v in Counter(it["module"] for it in items).most_common(3)), "members": []})
@@ -245,7 +257,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
             pending_ids = [it["id"] for it in items if it["needs_review"]]
             att_cnt = res["meta"].get("attempts_count", 0)
             pending_ev_cnt = res["meta"].get("pending_events_count", 0)
-            scores = res["meta"].get("attempt_scores") or []
+            scores = _sort_by_date(res["meta"].get("attempt_scores") or [])
             lines = []
             if status == "ok":
                 lines.append({"k": "待重做", "v": f"{len(pending_ids)} 条明细 / {pending_ev_cnt} 个事件", "members": pending_ids})
@@ -291,17 +303,20 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
             )
 
         elif subj == "writing":
-            valid_scores = [it["score"] for it in items if it["score"] is not None]
+            scored_items = [it for it in items if it["score"] is not None]
+            latest_scored = _latest_by_date(scored_items)
+            latest_item = _latest_by_date(items)
+            has_exam_col = any(bool(it.get("exam")) for it in items)
             lines = []
             if status == "ok":
                 part_cnt = Counter(it["part"] for it in items)
                 lines.append({"k": "分段统计", "v": f"Part A {part_cnt['A']} 篇 / Part B {part_cnt['B']} 篇", "members": []})
-                if valid_scores:
-                    lines.append({"k": "估分记录", "v": f"最近 {valid_scores[-1]:g}（仅作单篇参考，不推满分）", "members": []})
+                if latest_scored is not None:
+                    lines.append({"k": "估分记录", "v": f"最近 {latest_scored['score']:g}（仅作单篇参考，不推满分）", "members": [latest_scored["id"]]})
                 else:
                     lines.append({"k": "估分记录", "v": "暂无有效估分", "members": []})
-                focus = items[-1]["focus"] if items else ""
-                lines.append({"k": "最近重点", "v": focus or "未填", "members": [items[-1]["id"]] if items else []})
+                focus = latest_item["focus"] if latest_item else ""
+                lines.append({"k": "最近重点", "v": focus or "未填", "members": [latest_item["id"]] if latest_item else []})
                 by_iss: dict[str, list[str]] = defaultdict(list)
                 for it in items:
                     for iss in it["issues"]:
@@ -314,7 +329,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     {
                         "subject": "writing",
                         "label": "写作近 14 天产出",
-                        "note": "不区分英一/英二（records.csv 无卷别列）",
+                        "note": "按 records.csv 写作日期统计" if has_exam_col else "不区分英一/英二（records.csv 无卷别列）",
                         "unit": "篇",
                         "series": _subject_daily_series(res["events"], as_of, 14),
                     }
@@ -503,7 +518,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
             "commands": [
                 {"subject": s, "label": SUBJECT_META[s]["label"], "cmd": f"调用 {SUBJECT_META[s]['skill']} 帮我复盘今天的内容"}
                 for s in enabled
-            ] + [{"subject": "weekly", "label": "跨科周复盘", "cmd": "python -B scripts/weekly_review.py plan"}],
+            ] + [{"subject": "weekly", "label": "跨科周复盘", "cmd": "python -B skills/kaoyan-weekly-review/scripts/weekly_review.py plan"}],
         },
         "saved_views": cfg["dashboard"]["views"],
         "integrations": cfg["integrations"],

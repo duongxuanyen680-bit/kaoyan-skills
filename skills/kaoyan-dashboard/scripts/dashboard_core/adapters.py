@@ -146,6 +146,11 @@ def _norm_word(word: str) -> str:
     return " ".join(clean(word).split()).lower()
 
 
+def _infer_vocab_phase(quiz_type: str) -> str:
+    value = (quiz_type or "").lower()
+    return "repair" if any(token in value for token in ("回炉", "复习", "重测", "二次", "retest", "repair")) else "first"
+
+
 def _parse_score_safe(raw: str) -> tuple[float | None, str, bool]:
     """Return (numeric_value, display_str, is_valid_or_empty)."""
     txt = clean(raw)
@@ -206,14 +211,26 @@ def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> di
         source_mode = "snapshot"
         try:
             snap = json.loads(tracker.read_text(snap_path, "math:记录快照.json"))
-            for t in snap.get("tables", []):
-                tname = clean(t.get("name")) or "数学错题复盘记录"
-                for r in t.get("rows", []):
-                    if isinstance(r, dict):
-                        rows_raw.append((tname, r))
         except (OSError, json.JSONDecodeError) as exc:
             warnings.append(f"数学 记录快照.json 解析失败：{exc}")
             return _empty_result("math", "unavailable", warnings)
+        if not isinstance(snap, dict):
+            warnings.append("数学 记录快照.json 根对象必须是 JSON 字典。")
+            return _empty_result("math", "unavailable", warnings)
+        tables_raw = snap.get("tables")
+        if tables_raw is not None and not isinstance(tables_raw, list):
+            warnings.append("数学 记录快照.json 的 tables 字段必须是列表。")
+            return _empty_result("math", "unavailable", warnings)
+        for t in (tables_raw or []):
+            if not isinstance(t, dict):
+                continue
+            tname = clean(t.get("name")) or "数学错题复盘记录"
+            t_rows = t.get("rows")
+            if not isinstance(t_rows, list):
+                continue
+            for r in t_rows:
+                if isinstance(r, dict):
+                    rows_raw.append((tname, r))
     else:
         found_csv = False
         for tname in MATH_TABLES:
@@ -241,6 +258,11 @@ def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> di
                     hi = float(r["估分上限"])
                 except (KeyError, ValueError):
                     warnings.append(f"数学真题估分存在无法解析的分数行：{r.get('年份', '?')}")
+                    continue
+                if not (math.isfinite(lo) and math.isfinite(hi)) or lo < 0 or hi > 150 or lo > hi:
+                    warnings.append(
+                        f"数学真题估分存在非法或越界数值行：{r.get('年份', '?')} ({r.get('估分下限', '')}–{r.get('估分上限', '')})"
+                    )
                     continue
                 scores.append(
                     {
@@ -421,14 +443,31 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
 
     attempts: list[dict[str, str]] = []
     errors: list[dict[str, str]] = []
+    legacy_header = False
+    att_core = {"attempt_id", "year", "module", "unit", "date"}
+    err_core = {"attempt_id", "year", "module", "unit", "item", "root_cause"}
     if att_path.is_file():
         try:
-            _, attempts = tracker.read_csv_rows(att_path, "reading:attempts.csv")
+            att_fields, raw_attempts = tracker.read_csv_rows(att_path, "reading:attempts.csv")
+            if att_fields and not att_core.issubset(set(att_fields)):
+                legacy_header = True
+                warnings.append("阅读 attempts.csv 表头不符合当前规范（可能是未迁移的旧版 CSV），请运行 kaoyan-reading/scripts/stats.py migrate。")
+            else:
+                attempts = raw_attempts
+                if att_fields and "exam" not in att_fields:
+                    warnings.append("阅读 attempts.csv 缺少 exam 列，建议运行 stats.py migrate 补齐卷别。")
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"阅读 attempts.csv 读取失败：{exc}")
     if err_path.is_file():
         try:
-            _, errors = tracker.read_csv_rows(err_path, "reading:errors.csv")
+            err_fields, raw_errors = tracker.read_csv_rows(err_path, "reading:errors.csv")
+            if err_fields and not err_core.issubset(set(err_fields)):
+                legacy_header = True
+                warnings.append("阅读 errors.csv 表头不符合当前规范（可能是未迁移的旧版 CSV），请运行 kaoyan-reading/scripts/stats.py migrate。")
+            else:
+                errors = raw_errors
+                if err_fields and "exam" not in err_fields:
+                    warnings.append("阅读 errors.csv 缺少 exam 列，建议运行 stats.py migrate 补齐卷别。")
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"阅读 errors.csv 读取失败：{exc}")
     else:
@@ -450,22 +489,57 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
         if pd and pd <= as_of:
             events.append({"date": pd.isoformat(), "subject": "reading", "kind": "attempt"})
         raw_sc = clean(r.get("score_actual"))
+        raw_lo = clean(r.get("score_low"))
+        raw_hi = clean(r.get("score_high"))
         if raw_sc:
             try:
                 sc_val = float(raw_sc)
             except ValueError:
                 sc_val = None
-            if sc_val is not None:
+            if sc_val is None or not math.isfinite(sc_val) or sc_val < 0 or sc_val > 100:
+                warnings.append(f"阅读 attempts.csv 存在非法 score_actual：{r.get('attempt_id') or r.get('year') or '?'} ({raw_sc})")
+            else:
                 attempt_scores.append(
                     {
-                        "date": clean(r.get("date")),
+                        "date": clean(r.get("date"))[:10],
                         "exam": clean(r.get("exam")) or "待确认",
-                        "label": f"{clean(r.get('year'))} {clean(r.get('unit')) or clean(r.get('module'))}",
+                        "label": f"{clean(r.get('year'))} {clean(r.get('unit')) or clean(r.get('module'))}".strip(),
                         "module": clean(r.get("module")),
                         "variant": clean(r.get("variant")),
                         "score": sc_val,
                     }
                 )
+        elif raw_lo or raw_hi:
+            try:
+                lo_v = float(raw_lo) if raw_lo else None
+                hi_v = float(raw_hi) if raw_hi else None
+            except ValueError:
+                warnings.append(f"阅读 attempts.csv 存在无法解析的翻译分数区间：{r.get('attempt_id') or r.get('year') or '?'}")
+            else:
+                vals = [v for v in (lo_v, hi_v) if v is not None]
+                bad = any((not math.isfinite(v) or v < 0 or v > 100) for v in vals) or (
+                    lo_v is not None and hi_v is not None and lo_v > hi_v
+                )
+                if bad:
+                    warnings.append(
+                        f"阅读 attempts.csv 存在非法翻译分数区间：{r.get('attempt_id') or r.get('year') or '?'} ({raw_lo}–{raw_hi})"
+                    )
+                elif vals:
+                    lo_eff = lo_v if lo_v is not None else hi_v
+                    hi_eff = hi_v if hi_v is not None else lo_v
+                    attempt_scores.append(
+                        {
+                            "date": clean(r.get("date"))[:10],
+                            "exam": clean(r.get("exam")) or "待确认",
+                            "label": f"{clean(r.get('year'))} {clean(r.get('unit')) or clean(r.get('module'))}".strip(),
+                            "module": clean(r.get("module")),
+                            "variant": clean(r.get("variant")),
+                            "score_low": lo_eff,
+                            "score_high": hi_eff,
+                            "low": lo_eff,
+                            "high": hi_eff,
+                        }
+                    )
 
     for r in errors:
         exam = clean(r.get("exam")) or "待确认"
@@ -487,7 +561,8 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
                     mismatch_count += 1
                     flags.append(f"字段错配:{f}")
                     break
-        ev_token = clean(r.get("error_group")) or item_no
+        err_grp = clean(r.get("error_group"))
+        ev_token = f"group:{err_grp}" if (module == "新题型" and err_grp) else f"item:{item_no}"
         ev_key = (exam, year, module, unit, variant, ev_token)
         event_keys.add(ev_key)
         redo = clean(r.get("redo_status")) or "未重做"
@@ -541,7 +616,7 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
     if mismatch_count:
         warnings.append(f"阅读库发现 {mismatch_count} 条 errors.csv 与 attempts.csv 关联字段不一致，请运行 stats.py validate。")
 
-    status = "ok" if (items or attempts) else "empty"
+    status = "ok" if (items or attempts) else ("unavailable" if legacy_header else "empty")
     return {
         "subject": "reading",
         "status": status,
@@ -553,19 +628,6 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
             "events_count": len(event_keys),
             "pending_events_count": len(pending_event_keys),
             "attempt_scores": attempt_scores,
-            "attempts_preview": [
-                {
-                    "exam": clean(a.get("exam")) or "待确认",
-                    "year": clean(a.get("year")),
-                    "module": clean(a.get("module")),
-                    "unit": clean(a.get("unit")),
-                    "variant": clean(a.get("variant")),
-                    "date": clean(a.get("date"))[:10],
-                    "score": clean(a.get("score_actual")),
-                    "time_minutes": clean(a.get("time_minutes")),
-                }
-                for a in attempts
-            ],
         },
     }
 
@@ -618,9 +680,11 @@ def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> d
 
     for lg in logs:
         nw = _norm_word(lg.get("word", ""))
-        phase = clean(lg.get("phase")).lower() or "first"
-        if phase not in {"first", "repair"}:
-            phase = "first"
+        raw_phase = clean(lg.get("phase")).lower()
+        if raw_phase in {"first", "repair"}:
+            phase = raw_phase
+        else:
+            phase = _infer_vocab_phase(clean(lg.get("quiz_type")))
         sess = clean(lg.get("session_id"))
         if sess:
             sk = (sess, nw, phase)
@@ -668,7 +732,13 @@ def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> d
         else:
             is_due = nxt_d is None or nxt_d <= as_of
             flags = []
-        errs = [x.strip() for x in re.split(r"[|,;]", clean(r.get("error_types"))) if x.strip()]
+        errs = list(
+            dict.fromkeys(
+                x.strip()
+                for x in re.split(r"[|,;]", clean(r.get("error_types")))
+                if x.strip() and x.strip() != "无"
+            )
+        )
         w_logs = logs_by_word.get(nw, [])
         body_lines = [
             f"- **释义**：{clean(r.get('meaning')) or '未填'}",
@@ -701,7 +771,6 @@ def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> d
                 "is_due": is_due,
                 "needs_review": is_due,
                 "review_count": int(clean(r.get("review_count")) or "0") if clean(r.get("review_count")).isdigit() else 0,
-                "first_logs": [x for x in w_logs if x["phase"] == "first"],
                 "stem_md": "",
                 "body_md": "\n".join(body_lines),
                 "source_label": "vocab.csv",
@@ -759,10 +828,13 @@ def load_writing(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
         if not score_ok:
             bad_scores += 1
             flags.append("分数异常")
-        issues = [x.strip() for x in clean(r.get("issues")).split(";") if x.strip()]
+        issues = list(dict.fromkeys(x.strip() for x in clean(r.get("issues")).split(";") if x.strip()))
         year = clean(r.get("year"))
         part = clean(r.get("part"))
         tpl = clean(r.get("template"))
+        raw_exam = clean(r.get("exam"))
+        exam = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}.get(raw_exam, raw_exam)
+        exam_label = {"en1": "英语一", "en2": "英语二"}.get(exam, exam)
         title = f"{year or '未标年份'} Part {part or '?'}" + (f"（模板 {tpl}）" if tpl and tpl != "none" else "")
         body_lines = [
             f"- **日期**：{clean(r.get('date')) or '-'}",
@@ -771,6 +843,8 @@ def load_writing(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
             f"- **问题类型**：{'、'.join(issues) if issues else '无'}",
             f"- **下次重点**：{clean(r.get('focus')) or '-'}",
         ]
+        if exam_label:
+            body_lines.insert(1, f"- **卷别**：{exam_label}")
         if clean(r.get("note")):
             body_lines.append(f"- **备注**：{clean(r.get('note'))}")
         items.append(
@@ -778,6 +852,8 @@ def load_writing(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
                 "id": f"writing-{idx - 2}",
                 "subject": "writing",
                 "title": title,
+                "exam": exam,
+                "exam_label": exam_label,
                 "year": year,
                 "part": part,
                 "template": tpl,
@@ -869,7 +945,14 @@ def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -
         qid = clean(r.get("question_id"))
         if not qid:
             continue
-        skind = clean(r.get("source_kind")) or ("模拟题" if clean(r.get("paper_no")) else "习题集")
+        source_val = clean(r.get("source"))
+        raw_kind = clean(r.get("source_kind"))
+        if not raw_kind:
+            skind = "模拟题" if clean(r.get("paper_no")) else ("肖1000" if source_val == "肖1000" else "习题集")
+        elif raw_kind == "肖1000" and source_val != "肖1000":
+            skind = "习题集"
+        else:
+            skind = raw_kind
         is_mock = skind == "模拟题"
         redo = clean(r.get("redo_status")) or "未重做"
         flags: list[str] = []
@@ -992,7 +1075,7 @@ def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> 
         return _empty_result("major", "unavailable")
 
     warnings: list[str] = []
-    major_lock = store_path.with_suffix(".json.lock").exists()
+    major_lock = store_path.with_suffix(store_path.suffix + ".lock").exists()
     tracker.record_state("major:recite-store.json.lock", "present" if major_lock else "absent")
     if major_lock:
         warnings.append("专业课背诵台账存在 .lock 文件，可能有写入进行中；建议稍后重新构建。")
@@ -1000,6 +1083,9 @@ def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> 
         store = json.loads(tracker.read_text(store_path, "major:recite-store.json"))
     except (OSError, json.JSONDecodeError) as exc:
         warnings.append(f"专业课台账解析失败：{exc}")
+        return _empty_result("major", "unavailable", warnings)
+    if not isinstance(store, dict):
+        warnings.append("专业课台账根对象必须是 JSON 字典。")
         return _empty_result("major", "unavailable", warnings)
 
     questions = store.get("questions") if isinstance(store.get("questions"), dict) else {}
@@ -1270,10 +1356,9 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
                 m_data = json.loads(tracker.read_text(mp, f"weekly:manifest-{suf}.json"))
             except (OSError, json.JSONDecodeError) as exc:
                 warnings.append(f"周练清单解析失败：manifest-{suf}.json（{exc}）")
-        if m_data is not None and isinstance(m_data, dict) and m_data.get("artifact_kind") == "plan":
-            # Skip preview plans even if placed under a formal manifest filename.
-            if pp is None:
-                continue
+        is_plan = isinstance(m_data, dict) and m_data.get("artifact_kind") == "plan"
+        if is_plan and pp is None:
+            continue
         if pp is not None:
             try:
                 p_text = tracker.read_text(pp, f"weekly:weekly-review-{suf}.md")
@@ -1282,7 +1367,10 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
 
         val_errs: list[str] = []
         manifest_valid = False
-        if isinstance(m_data, dict) and pp is not None:
+        if is_plan:
+            val_errs = ["清单为预览计划（artifact_kind=plan），不计入冷却或正式卷"]
+            manifest_valid = False
+        elif isinstance(m_data, dict) and pp is not None:
             val_errs = _validate_weekly_page(m_data, p_text)
             manifest_valid = not val_errs
         elif isinstance(m_data, dict) and pp is None:
@@ -1296,26 +1384,33 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
 
         gen_date = clean(m_data.get("generated_date"))[:10] if isinstance(m_data, dict) else suf[:10]
         pd = _parse_date(gen_date)
-        if pd and pd <= as_of and isinstance(m_data, dict) and manifest_valid:
+        if not is_plan and pd and pd <= as_of and isinstance(m_data, dict) and manifest_valid:
             events.append({"date": pd.isoformat(), "subject": "weekly", "kind": "sheet"})
-            if cutoff is not None and pd >= cutoff:
-                for uid in m_data.get("selected_ids", []):
-                    us = clean(uid)
-                    if us and (us not in cooldown_latest or pd.isoformat() > cooldown_latest[us]):
-                        cooldown_latest[us] = pd.isoformat()
-        elif isinstance(m_data, dict) and not manifest_valid:
+            if cutoff is not None and pd > cutoff:
+                raw_sids = m_data.get("selected_ids")
+                if isinstance(raw_sids, list):
+                    for uid in raw_sids:
+                        us = clean(uid)
+                        if us and (us not in cooldown_latest or pd.isoformat() > cooldown_latest[us]):
+                            cooldown_latest[us] = pd.isoformat()
+        elif isinstance(m_data, dict) and not manifest_valid and not is_plan:
             warnings.append(f"周练清单 manifest-{suf}.json 校验未通过（已跳过冷却计数）：{val_errs[0] if val_errs else '格式异常'}")
 
         practice_items: list[dict[str, Any]] = []
-        if isinstance(m_data, dict) and pp is not None and not val_errs:
-            labels = m_data.get("section_labels") or {}
+        if not is_plan and isinstance(m_data, dict) and pp is not None and not val_errs:
+            raw_labels = m_data.get("section_labels")
+            labels = raw_labels if isinstance(raw_labels, dict) else {}
+            raw_sections = m_data.get("sections")
+            sections_map = raw_sections if isinstance(raw_sections, dict) else {}
             section_index = 0
-            for bkey, arr in (m_data.get("sections") or {}).items():
-                if not arr:
+            for bkey, arr in sections_map.items():
+                if not isinstance(arr, list) or not arr:
                     continue
                 section_index += 1
                 sec_label = clean(labels.get(bkey)) or bkey
                 for sec_item_idx, it in enumerate(arr, 1):
+                    if not isinstance(it, dict):
+                        continue
                     practice_items.append(
                         {
                             "uid": clean(it.get("uid")),
@@ -1334,11 +1429,11 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
                 "id": f"weekly-{suf}",
                 "suffix": suf,
                 "date": gen_date,
-                "total": int(m_data.get("total_selected", 0)) if isinstance(m_data, dict) and isinstance(m_data.get("total_selected"), int) else 0,
-                "cooldown_days": m_data.get("cooldown_days", cooldown_days) if isinstance(m_data, dict) else cooldown_days,
-                "skipped_in_cooldown": m_data.get("skipped_in_cooldown", 0) if isinstance(m_data, dict) else 0,
+                "total": int(m_data["total_selected"]) if isinstance(m_data, dict) and type(m_data.get("total_selected")) is int else 0,
+                "cooldown_days": m_data["cooldown_days"] if isinstance(m_data, dict) and type(m_data.get("cooldown_days")) is int else cooldown_days,
+                "skipped_in_cooldown": m_data["skipped_in_cooldown"] if isinstance(m_data, dict) and type(m_data.get("skipped_in_cooldown")) is int else 0,
                 "includes_other_exams": bool(m_data.get("includes_other_exams", False)) if isinstance(m_data, dict) else False,
-                "status": "valid" if (isinstance(m_data, dict) and pp is not None and not val_errs) else "warning",
+                "status": "valid" if (not is_plan and isinstance(m_data, dict) and pp is not None and not val_errs) else "warning",
                 "issues": val_errs,
                 "has_manifest": mp is not None,
                 "has_page": pp is not None,
@@ -1350,7 +1445,7 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
     if cooldown_days > 0:
         for uid, gdate in sorted(cooldown_latest.items(), key=lambda kv: (-_parse_date(kv[1]).toordinal(), kv[0])):
             gd = _parse_date(gdate)
-            rel = (gd + timedelta(days=cooldown_days + 1)).isoformat() if gd else ""
+            rel = (gd + timedelta(days=cooldown_days)).isoformat() if gd else ""
             cooldown_rows.append({"uid": uid, "generated_date": gdate, "release_date": rel, "cooldown_days": cooldown_days})
 
     return {

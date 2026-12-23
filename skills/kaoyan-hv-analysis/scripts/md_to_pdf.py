@@ -66,16 +66,54 @@ a { color: #2e86c1; text-decoration: none; }
 
 PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>%(title)s</title>
-<link rel="stylesheet" href="%(cdn)s/katex@0.16.11/dist/katex.min.css">
-<script src="%(cdn)s/katex@0.16.11/dist/katex.min.js"></script>
-<script src="%(cdn)s/marked@12.0.2/marked.min.js"></script>
-<script src="%(cdn)s/marked-katex-extension@5.1.1/lib/index.umd.js"></script>
+<link rel="stylesheet" href="%(cdn)s/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+<script src="%(cdn)s/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+<script src="%(cdn)s/marked@12.0.2/marked.min.js" integrity="sha384-/TQbtLCAerC3jgaim+N78RZSDYV7ryeoBCVqTuzRrFec2akfBkHS7ACQ3PQhvMVi" crossorigin="anonymous"></script>
+<script src="%(cdn)s/marked-katex-extension@5.1.1/lib/index.umd.js" integrity="sha384-XxGEZv9F7hWupeJBnhRjriQyXeFcyOlXo3zlrowvdAwLwShaBaRBTAOUaFCxfO7J" crossorigin="anonymous"></script>
 <style>%(css)s</style></head><body>
 <div class="cover"><h1>%(title)s</h1><div class="sub">%(subtitle)s</div>%(meta)s<hr>%(author)s</div>
 <nav class="toc"><h2>目录</h2><ul id="toc"></ul></nav>
 <main id="content"></main>
 <script>
+const escHtml = (s) => String(s || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const isSafeUrl = (u) => {
+  const raw = String(u || "")
+    .replace(/&#x([0-9a-f]+);?/gi, (_, h) => String.fromCharCode(parseInt(h, 16)))
+    .replace(/&#(\d+);?/g, (_, d) => String.fromCharCode(parseInt(d, 10)))
+    .trim()
+    .replace(/[\\x00-\\x20]+/g, "");
+  if (!raw) return false;
+  if (raw.startsWith("#") || /^https?:\\/\\//i.test(raw)) return true;
+  if (raw.startsWith("//")) return false;
+  const head = raw.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0];
+  return !head.includes(":");
+};
+const safeRenderer = {
+  html(tok) {
+    const raw = typeof tok === "string" ? tok : (tok && tok.text) || "";
+    return escHtml(raw);
+  },
+  link(hrefOrTok, title, text) {
+    let href = hrefOrTok, t = title, label = text;
+    if (hrefOrTok && typeof hrefOrTok === "object") {
+      href = hrefOrTok.href; t = hrefOrTok.title; label = hrefOrTok.text;
+    }
+    if (!isSafeUrl(href)) return String(label || "");
+    const titleAttr = t ? ' title="' + escHtml(t) + '"' : "";
+    return '<a href="' + escHtml(href) + '"' + titleAttr + ">" + String(label || "") + "</a>";
+  },
+  image(hrefOrTok, title, text) {
+    let href = hrefOrTok, t = title, alt = text;
+    if (hrefOrTok && typeof hrefOrTok === "object") {
+      href = hrefOrTok.href; t = hrefOrTok.title; alt = hrefOrTok.text;
+    }
+    if (!isSafeUrl(href)) return escHtml(alt || "");
+    const titleAttr = t ? ' title="' + escHtml(t) + '"' : "";
+    return '<img src="' + escHtml(href) + '" alt="' + escHtml(alt || "") + '"' + titleAttr + ">";
+  }
+};
 // nonStandard：中文里 $x$ 后常紧跟汉字，标准规则会漏渲染；公式写错时标红而不中断整页
+marked.use({ renderer: safeRenderer });
 marked.use(markedKatex({ throwOnError: false, nonStandard: true, output: "html" }));
 const main = document.getElementById("content");
 main.innerHTML = marked.parse(%(md)s);
@@ -83,7 +121,7 @@ const toc = document.getElementById("toc");
 main.querySelectorAll("h2, h3").forEach((h, i) => {
   h.id = "s" + i;
   const li = document.createElement("li"), a = document.createElement("a");
-  li.className = "l" + h.tagName[1]; a.href = "#s" + i; a.innerHTML = h.innerHTML;
+  li.className = "l" + h.tagName[1]; a.href = "#s" + i; a.textContent = h.textContent;
   li.append(a); toc.append(li);
 });
 if (!toc.children.length) toc.parentElement.remove();
@@ -92,7 +130,13 @@ if (!toc.children.length) toc.parentElement.remove();
 
 def find_browser(explicit):
     if explicit:
-        return explicit
+        p = Path(explicit).expanduser()
+        if p.is_file():
+            return str(p)
+        found = shutil.which(explicit)
+        if found:
+            return found
+        sys.exit(f"[ERR] 指定的浏览器不存在或不可执行：{explicit}")
     env_browser = os.environ.get("CHROME_PATH") or os.environ.get("BROWSER_PATH")
     if env_browser and Path(env_browser).exists():
         return env_browser
@@ -116,7 +160,7 @@ OFFLINE_PAGE = """<!DOCTYPE html>
 <html lang="zh-CN"><head><meta charset="utf-8"><title>%(title)s</title>
 <style>%(css)s
 .offline-note { font-size: 9pt; color: #5b6775; background: #f6f8fa; border: 0.5pt solid #c8d0d8; padding: 2mm 3mm; margin: 4mm 0; }
-.math-display { display: block; font-family: Consolas, "Courier New", monospace; background: #f8f9fb; padding: 2mm 3mm; margin: 2mm 0; overflow-x: auto; }
+.math-display { display: block; font-family: Consolas, "Courier New", monospace; background: #f8f9fb; padding: 2mm 3mm; margin: 2mm 0; overflow-x: auto; white-space: pre-wrap; }
 .math-inline { font-family: Consolas, "Courier New", monospace; background: #f8f9fb; padding: 0 1mm; }
 </style></head><body>
 <div class="cover"><h1>%(title)s</h1><div class="sub">%(subtitle)s</div>%(meta)s<hr>%(author)s</div>
@@ -125,6 +169,28 @@ OFFLINE_PAGE = """<!DOCTYPE html>
 <p class="offline-note">离线模式：零外部 CDN 请求；LaTeX 公式保留原文以便离线阅读或配合本地排版工具编译。</p>
 %(body)s
 </main></body></html>"""
+
+
+def _sanitize_css_string(text):
+    out = str(text or "")
+    out = out.replace("\\", "\\\\")
+    out = out.replace("\r", " ").replace("\n", " ")
+    out = out.replace('"', "\\22 ").replace("'", "\\27 ")
+    out = out.replace("<", "\\3c ").replace(">", "\\3e ")
+    return out
+
+
+def _is_safe_href(url):
+    raw = html.unescape(str(url or "")).strip()
+    if not raw:
+        return False
+    normalized = re.sub(r"[\x00-\x20]+", "", raw)
+    if normalized.startswith("#") or re.match(r"^https?://", normalized, re.I):
+        return True
+    if normalized.startswith("//"):
+        return False
+    head = normalized.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    return ":" not in head
 
 
 def _render_inline_offline(text):
@@ -136,11 +202,17 @@ def _render_inline_offline(text):
         placeholders.append(fragment)
         return key
 
+    def render_link(m):
+        label, url = m.group(1), m.group(2)
+        if not _is_safe_href(url):
+            return label
+        return f'<a href="{url}">{label}</a>'
+
     text = re.sub(r"`([^`]+)`", lambda m: stash(f"<code>{esc(m.group(1))}</code>"), text)
     text = re.sub(r"\$\$(.+?)\$\$", lambda m: stash(f'<span class="math-display">{esc(m.group(1))}</span>'), text)
     text = re.sub(r"(?<!\$)\$(?!\$)([^$\n]+?)(?<!\$)\$(?!\$)", lambda m: stash(f'<span class="math-inline">${esc(m.group(1))}$</span>'), text)
     text = esc(text)
-    text = re.sub(r"\[([^\]]+)\]\((https?://[^)\s]+|[^)\s]+)\)", lambda m: f'<a href="{m.group(2)}">{m.group(1)}</a>', text)
+    text = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", render_link, text)
     text = re.sub(r"\*\*([^*]+)\*\*", r"<strong>\1</strong>", text)
     text = re.sub(r"\*([^*]+)\*", r"<em>\1</em>", text)
     for i, frag in enumerate(placeholders):
@@ -153,6 +225,8 @@ def _md_to_html_offline(md_text):
     out, toc = [], []
     in_code = False
     code_buf = []
+    in_math = False
+    math_buf = []
     in_ul = False
     in_ol = False
     table_buf = []
@@ -181,7 +255,7 @@ def _md_to_html_offline(md_text):
         out.append("</tbody></table>")
 
     for line in lines:
-        if line.strip().startswith("```"):
+        if line.strip().startswith("```") and not in_math:
             flush_table()
             close_lists()
             if in_code:
@@ -194,12 +268,45 @@ def _md_to_html_offline(md_text):
         if in_code:
             code_buf.append(line)
             continue
-        if line.strip().startswith("|") and "|" in line.strip()[1:]:
+        stripped = line.strip()
+        if in_math:
+            if stripped == "$$":
+                out.append('<div class="math-display">' + html.escape("\n".join(math_buf)) + "</div>")
+                math_buf.clear()
+                in_math = False
+            elif stripped.endswith("$$"):
+                tail = line.rstrip()[:-2].rstrip()
+                if tail:
+                    math_buf.append(tail)
+                out.append('<div class="math-display">' + html.escape("\n".join(math_buf)) + "</div>")
+                math_buf.clear()
+                in_math = False
+            else:
+                math_buf.append(line)
+            continue
+        if stripped == "$$":
+            flush_table()
+            close_lists()
+            in_math = True
+            continue
+        if stripped.startswith("$$") and stripped.endswith("$$") and len(stripped) > 4:
+            flush_table()
+            close_lists()
+            out.append('<div class="math-display">' + html.escape(stripped[2:-2].strip()) + "</div>")
+            continue
+        if stripped.startswith("$$") and not stripped.endswith("$$"):
+            flush_table()
+            close_lists()
+            in_math = True
+            first_part = stripped[2:].strip()
+            if first_part:
+                math_buf.append(first_part)
+            continue
+        if stripped.startswith("|") and "|" in stripped[1:]:
             close_lists()
             table_buf.append(line)
             continue
         flush_table()
-        stripped = line.strip()
         if not stripped:
             close_lists()
             continue
@@ -245,6 +352,8 @@ def _md_to_html_offline(md_text):
 
     if in_code:
         out.append("<pre><code>" + html.escape("\n".join(code_buf)) + "</code></pre>")
+    if in_math:
+        out.append('<div class="math-display">' + html.escape("\n".join(math_buf)) + "</div>")
     flush_table()
     close_lists()
     toc_html = ""
@@ -270,7 +379,7 @@ def build_html(md_text, title, subtitle, author, offline=False):
     title = title or "真题横纵分析报告"
     esc = html.escape
     css = CSS % {"mt": MARGIN_MM[0], "mr": MARGIN_MM[1], "mb": MARGIN_MM[2], "ml": MARGIN_MM[3],
-                 "header": f"{title}  |  {subtitle}".replace("\\", "").replace('"', "'")}
+                 "header": _sanitize_css_string(f"{title}  |  {subtitle}")}
     meta_html = "".join(f'<div class="meta">{esc(m)}</div>' for m in meta)
     author_html = f'<div class="meta">作者：{esc(author)}</div>' if author else ""
     if offline:
@@ -282,7 +391,11 @@ def build_html(md_text, title, subtitle, author, offline=False):
     return PAGE % {
         "cdn": CDN, "title": esc(title), "subtitle": esc(subtitle), "css": css,
         "meta": meta_html, "author": author_html,
-        "md": json.dumps("\n".join(lines), ensure_ascii=False).replace("</", "<\\/").replace("<!--", "<\\!--"),
+        "md": json.dumps("\n".join(lines), ensure_ascii=False)
+            .replace("<", "\\u003c")
+            .replace(">", "\\u003e")
+            .replace("\u2028", "\\u2028")
+            .replace("\u2029", "\\u2029"),
     }
 
 

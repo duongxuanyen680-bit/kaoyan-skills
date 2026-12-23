@@ -179,6 +179,8 @@ table.db td { padding: 10px 12px; border-bottom: 1px solid var(--line); vertical
 table.db tr:last-child td { border-bottom: 0; }
 table.db tbody tr { cursor: pointer; transition: background .15s; }
 table.db tbody tr:hover { background: var(--soft); }
+table.db.static tbody tr { cursor: default; }
+table.db.static tbody tr:hover { background: transparent; }
 table.db td.title-cell { font-weight: 600; max-width: 300px; }
 .card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; margin-top: 12px; }
 .item-card { text-align: left; border: 1px solid var(--line); background: var(--solid); border-radius: 14px; padding: 14px; display: grid; gap: 6px; transition: border-color .18s, transform .18s; }
@@ -245,8 +247,15 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
 .md { font-size: 13.5px; line-height: 1.72; overflow-wrap: anywhere; }
 .md p { margin: 0 0 8px; }
 .md p:last-child { margin-bottom: 0; }
-.md h1, .md h2, .md h3, .md h4 { margin: 12px 0 6px; font-size: 14px; }
-.md ul { margin: 0 0 8px; padding-left: 20px; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 12px 0 6px; font-size: 14px; }
+.md h5, .md h6 { font-size: 13px; color: var(--ink2); }
+.md ul, .md ol { margin: 0 0 8px; padding-left: 20px; }
+.md li > ul, .md li > ol { margin: 4px 0 2px; }
+.md hr { border: 0; border-top: 1px solid var(--line); margin: 10px 0; }
+.md blockquote { margin: 6px 0; padding: 6px 10px; border-left: 3px solid var(--accent); background: var(--solid); border-radius: 0 8px 8px 0; color: var(--ink2); }
+.md table { width: 100%; border-collapse: collapse; margin: 8px 0; font-size: 12.5px; }
+.md th, .md td { border: 1px solid var(--line); padding: 5px 8px; text-align: left; vertical-align: top; }
+.md th { background: var(--solid); font-weight: 650; }
 .md pre { margin: 8px 0; padding: 10px; border-radius: 9px; background: var(--solid); border: 1px solid var(--line); overflow-x: auto; font: 12px/1.55 var(--mono); }
 .md code { font: 12.5px var(--mono); background: var(--soft); padding: 1px 4px; border-radius: 4px; }
 .md pre code { background: none; padding: 0; }
@@ -306,11 +315,11 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     </div>
     <nav class="nav" role="tablist" aria-label="主视图" id="nav">
       <span class="pill" id="nav-pill" aria-hidden="true"></span>
-      <button role="tab" data-view="today" aria-selected="true">今日 <kbd>J</kbd></button>
-      <button role="tab" data-view="lib" aria-selected="false">学习库 <kbd>L</kbd></button>
-      <button role="tab" data-view="trend" aria-selected="false">趋势 <kbd>Q</kbd></button>
-      <button role="tab" data-view="weak" aria-selected="false">薄弱点 <kbd>W</kbd></button>
-      <button role="tab" data-view="res" aria-selected="false">资料 <kbd>Z</kbd></button>
+      <button role="tab" id="tab-today" data-view="today" aria-controls="v-today" aria-selected="true">今日 <kbd>J</kbd></button>
+      <button role="tab" id="tab-lib" data-view="lib" aria-controls="v-lib" aria-selected="false">学习库 <kbd>L</kbd></button>
+      <button role="tab" id="tab-trend" data-view="trend" aria-controls="v-trend" aria-selected="false">趋势 <kbd>Q</kbd></button>
+      <button role="tab" id="tab-weak" data-view="weak" aria-controls="v-weak" aria-selected="false">薄弱点 <kbd>W</kbd></button>
+      <button role="tab" id="tab-res" data-view="res" aria-controls="v-res" aria-selected="false">资料 <kbd>Z</kbd></button>
     </nav>
     <div class="bar-right">
       <button class="sbtn" id="open-search" type="button" aria-label="全局搜索"><span>搜索…</span><kbd>/</kbd></button>
@@ -322,11 +331,11 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
 
 <main class="wrap">
   <div class="banner" id="banner" hidden></div>
-  <section class="view" id="v-today"></section>
-  <section class="view" id="v-lib" hidden></section>
-  <section class="view" id="v-trend" hidden></section>
-  <section class="view" id="v-weak" hidden></section>
-  <section class="view" id="v-res" hidden></section>
+  <section class="view" id="v-today" role="tabpanel" aria-labelledby="tab-today"></section>
+  <section class="view" id="v-lib" role="tabpanel" aria-labelledby="tab-lib" hidden></section>
+  <section class="view" id="v-trend" role="tabpanel" aria-labelledby="tab-trend" hidden></section>
+  <section class="view" id="v-weak" role="tabpanel" aria-labelledby="tab-weak" hidden></section>
+  <section class="view" id="v-res" role="tabpanel" aria-labelledby="tab-res" hidden></section>
 </main>
 
 <footer class="foot" id="foot"></footer>
@@ -355,7 +364,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   </div>
 </div>
 
-<div class="toast" id="toast" hidden></div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
 
 <script>
 /*KATEX_JS*/
@@ -364,10 +373,39 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
 <script>
 (() => {
   "use strict";
-  const D = window.DATA || {};
-  const SUBJS = D.enabled_subjects || [];
-  const META = D.subject_meta || {};
-  const TABLES = D.tables || {};
+  const RAW_DATA = (window.DATA && typeof window.DATA === "object" && !Array.isArray(window.DATA)) ? window.DATA : {};
+  const DEFAULT_ACTIVITY = { heatmap: [], streak: 0, longest_streak: 0, days_last7: 0, days_last30: 0, max_subjects: 1 };
+  const D = {
+    ...RAW_DATA,
+    enabled_subjects: Array.isArray(RAW_DATA.enabled_subjects) ? RAW_DATA.enabled_subjects : [],
+    subject_meta: (RAW_DATA.subject_meta && typeof RAW_DATA.subject_meta === "object") ? RAW_DATA.subject_meta : {},
+    exam_profile: (RAW_DATA.exam_profile && typeof RAW_DATA.exam_profile === "object") ? RAW_DATA.exam_profile : {},
+    today: Object.assign({ plan: [], due: [], suggested: [], radar: [] }, (RAW_DATA.today && typeof RAW_DATA.today === "object") ? RAW_DATA.today : {}),
+    cards: Array.isArray(RAW_DATA.cards) ? RAW_DATA.cards : [],
+    tables: (RAW_DATA.tables && typeof RAW_DATA.tables === "object") ? RAW_DATA.tables : {},
+    trends: Object.assign(
+      { activity: DEFAULT_ACTIVITY, subjects: [] },
+      (RAW_DATA.trends && typeof RAW_DATA.trends === "object") ? RAW_DATA.trends : {}
+    ),
+    weaknesses: (RAW_DATA.weaknesses && typeof RAW_DATA.weaknesses === "object") ? RAW_DATA.weaknesses : {},
+    weekly: Object.assign(
+      { status: "unavailable", cooldown_days: 14, filter_current_exam: false, sheets: [], cooldown: [] },
+      (RAW_DATA.weekly && typeof RAW_DATA.weekly === "object") ? RAW_DATA.weekly : {}
+    ),
+    resources: Object.assign(
+      { configured: [], reports: [], commands: [] },
+      (RAW_DATA.resources && typeof RAW_DATA.resources === "object") ? RAW_DATA.resources : {}
+    ),
+    integrations: Array.isArray(RAW_DATA.integrations) ? RAW_DATA.integrations : [],
+    quality_warnings: Array.isArray(RAW_DATA.quality_warnings) ? RAW_DATA.quality_warnings : [],
+  };
+  if (!D.trends.activity || typeof D.trends.activity !== "object") D.trends.activity = DEFAULT_ACTIVITY;
+  if (!Array.isArray(D.trends.subjects)) D.trends.subjects = [];
+  const SUBJS = D.enabled_subjects;
+  const META = D.subject_meta;
+  const TABLES = D.tables;
+  const zhCollator = new Intl.Collator("zh-CN", { numeric: true });
+  let libSearchTimer = null;
 
   const state = {
     view: "today",
@@ -384,6 +422,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     drawerIdx: -1,
     rawMode: false,
     lastFocus: null,
+    palLastFocus: null,
     memTicks: {},
     weeklyPracticeId: null,
     revealedAnswers: {},
@@ -444,7 +483,9 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   function loadTicks() {
     try {
       const raw = localStorage.getItem(tickKey());
-      return raw ? JSON.parse(raw) : state.memTicks;
+      if (!raw) return state.memTicks;
+      const parsed = JSON.parse(raw);
+      return (parsed && typeof parsed === "object" && !Array.isArray(parsed)) ? parsed : state.memTicks;
     } catch { return state.memTicks; }
   }
   function saveTicks(obj) {
@@ -475,24 +516,27 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     return display ? h("div", { class: "math-display" }, raw) : raw;
   }
 
+  function findClosingDollar(s, from) {
+    let k = from;
+    while (k < s.length) {
+      if (s[k] === "\\" && k + 1 < s.length) { k += 2; continue; }
+      if (s[k] === "\n") return -1;
+      if (s[k] === "$") return k;
+      k++;
+    }
+    return -1;
+  }
+
   function appendInlineWithMathAndCode(parent, text) {
     let i = 0;
     const s = String(text || "");
-    const pushPlain = (chunk) => {
-      if (!chunk) return;
-      // Basic bold **...** rendering via DOM nodes only.
-      let p = 0;
-      while (p < chunk.length) {
-        const b1 = chunk.indexOf("**", p);
-        if (b1 < 0) { parent.appendChild(document.createTextNode(chunk.slice(p))); break; }
-        const b2 = chunk.indexOf("**", b1 + 2);
-        if (b2 < 0) { parent.appendChild(document.createTextNode(chunk.slice(p))); break; }
-        if (b1 > p) parent.appendChild(document.createTextNode(chunk.slice(p, b1)));
-        parent.appendChild(h("strong", {}, chunk.slice(b1 + 2, b2)));
-        p = b2 + 2;
-      }
-    };
+    const pushText = (chunk) => { if (chunk) parent.appendChild(document.createTextNode(chunk)); };
     while (i < s.length) {
+      if (s[i] === "\\" && i + 1 < s.length && (s[i + 1] === "$" || s[i + 1] === "*" || s[i + 1] === "`")) {
+        pushText(s[i + 1]);
+        i += 2;
+        continue;
+      }
       if (s[i] === "`") {
         const end = s.indexOf("`", i + 1);
         if (end > i) {
@@ -526,20 +570,40 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         }
       }
       if (s[i] === "$" && s[i + 1] && s[i + 1] !== " " && s[i + 1] !== "$") {
-        const end = s.indexOf("$", i + 1);
+        const end = findClosingDollar(s, i + 1);
         if (end > i + 1) {
           const inner = s.slice(i + 1, end);
-          if (!inner.includes("\n") && !inner.endsWith(" ") && inner.length < 400) {
+          if (!inner.endsWith(" ") && inner.length < 400) {
             parent.appendChild(renderMathSpan(inner, false));
             i = end + 1;
             continue;
           }
         }
       }
-      // Advance until next special token.
+      if (s.startsWith("**", i)) {
+        const end = s.indexOf("**", i + 2);
+        if (end > i + 2) {
+          const strong = h("strong");
+          appendInlineWithMathAndCode(strong, s.slice(i + 2, end));
+          parent.appendChild(strong);
+          i = end + 2;
+          continue;
+        }
+      }
+      if (s[i] === "*" && s[i + 1] && s[i + 1] !== "*" && s[i + 1] !== " ") {
+        let end = s.indexOf("*", i + 1);
+        while (end > i + 1 && s[end - 1] === "\\") end = s.indexOf("*", end + 1);
+        if (end > i + 1 && s[end - 1] !== " ") {
+          const em = h("em");
+          appendInlineWithMathAndCode(em, s.slice(i + 1, end));
+          parent.appendChild(em);
+          i = end + 1;
+          continue;
+        }
+      }
       let j = i + 1;
-      while (j < s.length && s[j] !== "`" && s[j] !== "$" && s[j] !== "\\") j++;
-      pushPlain(s.slice(i, j));
+      while (j < s.length && s[j] !== "`" && s[j] !== "$" && s[j] !== "\\" && s[j] !== "*") j++;
+      pushText(s.slice(i, j));
       i = j;
     }
   }
@@ -553,12 +617,18 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     }
     const lines = String(md).replace(/\r\n/g, "\n").split("\n");
     let i = 0;
-    let ul = null;
-    const flushUl = () => { if (ul) { wrap.appendChild(ul); ul = null; } };
+    let listStack = [];
+    const flushLists = () => { listStack = []; };
+    const isTableLine = (ln) => {
+      const tr = ln.trim();
+      return tr.startsWith("|") && tr.indexOf("|", 1) > 0;
+    };
+    const parseTableCells = (ln) => ln.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
     while (i < lines.length) {
       const ln = lines[i];
-      if (ln.trim().startsWith("```")) {
-        flushUl();
+      const trimmed = ln.trim();
+      if (trimmed.startsWith("```")) {
+        flushLists();
         const codeLines = [];
         i++;
         while (i < lines.length && !lines[i].trim().startsWith("```")) { codeLines.push(lines[i]); i++; }
@@ -566,8 +636,8 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         i++;
         continue;
       }
-      if (ln.trim() === "$$") {
-        flushUl();
+      if (trimmed === "$$") {
+        flushLists();
         const mathLines = [];
         i++;
         while (i < lines.length && lines[i].trim() !== "$$") { mathLines.push(lines[i]); i++; }
@@ -575,37 +645,105 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         i++;
         continue;
       }
-      const hm = ln.match(/^(#{1,4})\s+(.+)$/);
+      if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+        flushLists();
+        wrap.appendChild(h("hr"));
+        i++;
+        continue;
+      }
+      if (isTableLine(ln)) {
+        flushLists();
+        const tRows = [];
+        while (i < lines.length && isTableLine(lines[i])) {
+          tRows.push(parseTableCells(lines[i]));
+          i++;
+        }
+        const hasSep = tRows.length >= 2 && tRows[1].every((c) => !c || /^:?-+:?$/.test(c));
+        const headCells = tRows[0] || [];
+        const bodyRows = hasSep ? tRows.slice(2) : tRows.slice(1);
+        const theadTr = h("tr");
+        for (const c of headCells) {
+          const th = h("th");
+          appendInlineWithMathAndCode(th, c);
+          theadTr.appendChild(th);
+        }
+        const tbody = h("tbody");
+        for (const r of bodyRows) {
+          const tr = h("tr");
+          for (const c of r) {
+            const td = h("td");
+            appendInlineWithMathAndCode(td, c);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        wrap.appendChild(h("div", { class: "table-wrap" }, h("table", {}, h("thead", {}, theadTr), tbody)));
+        continue;
+      }
+      const hm = ln.match(/^(#{1,6})\s+(.+)$/);
       if (hm) {
-        flushUl();
-        const tag = "h" + Math.min(4, hm[1].length);
+        flushLists();
+        const tag = "h" + Math.min(6, hm[1].length);
         const heading = h(tag);
         appendInlineWithMathAndCode(heading, hm[2]);
         wrap.appendChild(heading);
         i++;
         continue;
       }
-      const lm = ln.match(/^\s*[-*]\s+(.+)$/);
-      if (lm) {
-        if (!ul) ul = h("ul");
+      if (trimmed.startsWith(">")) {
+        flushLists();
+        const bq = h("blockquote");
+        const qLines = [];
+        while (i < lines.length && lines[i].trim().startsWith(">")) {
+          qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+          i++;
+        }
+        qLines.forEach((ql, qIdx) => {
+          const p = h("p");
+          appendInlineWithMathAndCode(p, ql);
+          bq.appendChild(p);
+        });
+        wrap.appendChild(bq);
+        continue;
+      }
+      const ulm = ln.match(/^(\s*)[-*+]\s+(.+)$/);
+      const olm = !ulm ? ln.match(/^(\s*)\d+\.\s+(.+)$/) : null;
+      if (ulm || olm) {
+        const m = ulm || olm;
+        const tag = ulm ? "ul" : "ol";
+        const indent = m[1].replace(/\t/g, "  ").length;
+        while (listStack.length && (listStack[listStack.length - 1].indent > indent || (listStack[listStack.length - 1].indent === indent && listStack[listStack.length - 1].tag !== tag))) {
+          listStack.pop();
+        }
+        if (!listStack.length || listStack[listStack.length - 1].indent < indent) {
+          const listEl = h(tag);
+          if (listStack.length) {
+            const parentLi = listStack[listStack.length - 1].el.lastElementChild;
+            if (parentLi) parentLi.appendChild(listEl);
+            else wrap.appendChild(listEl);
+          } else {
+            wrap.appendChild(listEl);
+          }
+          listStack.push({ indent, tag, el: listEl });
+        }
         const li = h("li");
-        appendInlineWithMathAndCode(li, lm[1]);
-        ul.appendChild(li);
+        appendInlineWithMathAndCode(li, m[2]);
+        listStack[listStack.length - 1].el.appendChild(li);
         i++;
         continue;
       }
-      if (!ln.trim()) {
-        flushUl();
+      if (!trimmed) {
+        flushLists();
         i++;
         continue;
       }
-      flushUl();
+      flushLists();
       const p = h("p");
       appendInlineWithMathAndCode(p, ln);
       wrap.appendChild(p);
       i++;
     }
-    flushUl();
+    flushLists();
     return wrap;
   }
 
@@ -644,9 +782,11 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   }
 
   function openLibrarySubset(subject, members, label) {
+    clearTimeout(libSearchTimer);
     state.libTab = subject;
     state.query = "";
     state.filters = { exam: "", status: "", group: "" };
+    state.sort = { col: "date", dir: "desc" };
     state.memberFilter = Array.isArray(members)
       ? { ids: new Set(members), label: label || "钻取结果" }
       : null;
@@ -745,6 +885,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         const li = h("li", { class: "task-row" + (isDone ? " done" : ""), style: `--sc:${COLOR_MAP[t.subject] || "var(--accent)"}` },
           h("button", {
             class: "task-chk", type: "button",
+            "data-task-chk": t.id,
             disabled: ledgerDone,
             title: ledgerDone ? "已由台账确认完成，不可在只读看板取消" : (isDone ? "取消本机勾选" : "勾选完成"),
             "aria-label": ledgerDone ? "台账已确认完成" : (isDone ? "取消勾选" : "勾选完成"),
@@ -753,6 +894,8 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
               const next = { ...loadTicks(), [t.id]: !loadTicks()[t.id] };
               saveTicks(next);
               renderToday();
+              const refocus = [...sec.querySelectorAll("button[data-task-chk]")].find((b) => b.getAttribute("data-task-chk") === t.id);
+              if (refocus && typeof refocus.focus === "function") refocus.focus();
             },
           }, isDone ? "✓" : ""),
           h("button", {
@@ -880,14 +1023,20 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     return [{ key: "title", label: "标题" }, { key: "date", label: "日期" }];
   }
 
-  function itemGroupVal(subj, it) {
-    if (subj === "math") return it.module || "";
-    if (subj === "reading") return it.module || "";
-    if (subj === "politics") return it.pol_subject || "";
-    if (subj === "major") return it.chapter || "";
-    if (subj === "writing") return it.part ? "Part " + it.part : "";
-    if (subj === "vocab") return (it.error_types || [])[0] || "";
-    return "";
+  function examDisplayLabel(val) {
+    if (val === "en1") return "英语一";
+    if (val === "en2") return "英语二";
+    return val;
+  }
+
+  function itemGroupVals(subj, it) {
+    if (subj === "math") return it.module ? [it.module] : [];
+    if (subj === "reading") return it.module ? [it.module] : [];
+    if (subj === "politics") return it.pol_subject ? [it.pol_subject] : [];
+    if (subj === "major") return it.chapter ? [it.chapter] : [];
+    if (subj === "writing") return it.part ? ["Part " + it.part] : [];
+    if (subj === "vocab") return Array.isArray(it.error_types) ? it.error_types.filter(Boolean) : [];
+    return [];
   }
 
   function filterAndSortItems(subj) {
@@ -902,14 +1051,14 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       rows = rows.filter((r) => (r.status || "") === state.filters.status);
     }
     if (state.filters.group) {
-      rows = rows.filter((r) => itemGroupVal(subj, r) === state.filters.group);
+      rows = rows.filter((r) => itemGroupVals(subj, r).includes(state.filters.group));
     }
     const q = state.query.trim().toLowerCase();
     if (q) {
       const toks = q.split(/\s+/).filter(Boolean);
       rows = rows.filter((r) => {
         const hay = [
-          r.title, r.chapter, r.module, r.meaning, r.concept, r.root_cause,
+          r.title, r.qno, r.item_no, r.chapter, r.module, r.meaning, r.concept, r.root_cause,
           r.error_type, r.diagnosis, r.lesson, r.focus, r.exam_label, r.source, (r.flags || []).join(" "),
           state.searchBody ? (r.stem_md || "") + " " + (r.body_md || "") : "",
         ].join(" ").toLowerCase();
@@ -924,7 +1073,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       if ((va === undefined || va === null || va === "") && (vb !== undefined && vb !== null && vb !== "")) return 1;
       if ((vb === undefined || vb === null || vb === "") && (va !== undefined && va !== null && va !== "")) return -1;
       if (typeof va === "number" && typeof vb === "number") return (va - vb) * dir || a.id.localeCompare(b.id);
-      return String(va || "").localeCompare(String(vb || ""), "zh-CN") * dir || a.id.localeCompare(b.id);
+      return zhCollator.compare(String(va || ""), String(vb || "")) * dir || a.id.localeCompare(b.id);
     });
     return rows;
   }
@@ -936,12 +1085,20 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     for (const s of SUBJS) {
       tabs.appendChild(h("button", {
         class: "tab-btn" + (state.libTab === s ? " active" : ""), type: "button",
-        onclick: () => { state.libTab = s; state.filters = { exam: "", status: "", group: "" }; state.memberFilter = null; state.page = 1; renderLib(); },
+        onclick: () => {
+          clearTimeout(libSearchTimer);
+          state.libTab = s;
+          state.filters = { exam: "", status: "", group: "" };
+          state.sort = { col: "date", dir: "desc" };
+          state.memberFilter = null;
+          state.page = 1;
+          renderLib();
+        },
       }, (META[s] || {}).label || s, h("span", { class: "n" }, String((TABLES[s] || []).length))));
     }
     tabs.appendChild(h("button", {
       class: "tab-btn" + (state.libTab === "weekly" ? " active" : ""), type: "button",
-      onclick: () => { state.libTab = "weekly"; renderLib(); },
+      onclick: () => { clearTimeout(libSearchTimer); state.libTab = "weekly"; state.sort = { col: "date", dir: "desc" }; renderLib(); },
     }, "周复盘", h("span", { class: "n" }, String((D.weekly.sheets || []).length))));
     sec.appendChild(tabs);
 
@@ -956,24 +1113,29 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
 
     const examOpts = [...new Set(allRows.map((r) => r.exam || r.source_kind || "").filter(Boolean))];
     const statusOpts = [...new Set(allRows.map((r) => r.status || "").filter(Boolean))];
-    const groupOpts = [...new Set(allRows.map((r) => itemGroupVal(subj, r)).filter(Boolean))];
+    const groupOpts = [...new Set(allRows.flatMap((r) => itemGroupVals(subj, r)))];
 
-    const mkSelect = (placeholder, key, opts) => {
+    const mkSelect = (placeholder, key, opts, fmt) => {
       if (opts.length <= 1) return null;
       const sel = h("select", { "aria-label": placeholder, onchange: (e) => { state.filters[key] = e.target.value; state.page = 1; renderLib(); } },
         h("option", { value: "" }, placeholder),
-        ...opts.map((o) => h("option", { value: o, selected: state.filters[key] === o }, o))
+        ...opts.map((o) => h("option", { value: o, selected: state.filters[key] === o }, fmt ? fmt(o) : o))
       );
       return sel;
     };
 
     const sInput = h("input", {
       type: "search", placeholder: "筛选标题、章节、错因或关键词…", value: state.query,
-      oninput: (e) => { state.query = e.target.value; state.page = 1; renderLibBody(box, subj); },
+      oninput: (e) => {
+        state.query = e.target.value;
+        state.page = 1;
+        clearTimeout(libSearchTimer);
+        libSearchTimer = setTimeout(() => renderLibBody(box, subj), 120);
+      },
     });
     const toolbar = h("div", { class: "toolbar" },
       sInput,
-      mkSelect("全部卷种/来源", "exam", examOpts),
+      mkSelect("全部卷种/来源", "exam", examOpts, examDisplayLabel),
       mkSelect("全部状态", "status", statusOpts),
       mkSelect("全部分组", "group", groupOpts),
       h("label", { class: "chk" },
@@ -1000,11 +1162,12 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     }
     for (const [k, label] of [["exam", "卷种"], ["status", "状态"], ["group", "分组"]]) {
       if (state.filters[k]) {
-        pills.appendChild(h("button", { class: "chip rem", type: "button", onclick: () => { state.filters[k] = ""; state.page = 1; renderLib(); } }, `${label}：${state.filters[k]} ✕`));
+        const valDisp = k === "exam" ? examDisplayLabel(state.filters[k]) : state.filters[k];
+        pills.appendChild(h("button", { class: "chip rem", type: "button", onclick: () => { state.filters[k] = ""; state.page = 1; renderLib(); } }, `${label}：${valDisp} ✕`));
       }
     }
     if (pills.children.length) {
-      pills.appendChild(h("button", { class: "btn", type: "button", onclick: () => { state.memberFilter = null; state.query = ""; state.filters = { exam: "", status: "", group: "" }; renderLib(); } }, "清除筛选"));
+      pills.appendChild(h("button", { class: "btn", type: "button", onclick: () => { clearTimeout(libSearchTimer); state.memberFilter = null; state.query = ""; state.filters = { exam: "", status: "", group: "" }; renderLib(); } }, "清除筛选"));
       holder.appendChild(pills);
     }
 
@@ -1033,7 +1196,18 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       )));
       const tbody = h("tbody");
       pageRows.forEach((it, idx) => {
-        const tr = h("tr", { onclick: () => openDrawer(filtered, start + idx) });
+        const tr = h("tr", {
+          tabindex: "0",
+          role: "button",
+          "aria-label": `查看 ${it.title || "记录"}`,
+          onclick: () => openDrawer(filtered, start + idx),
+          onkeydown: (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              openDrawer(filtered, start + idx);
+            }
+          },
+        });
         for (const c of cols) {
           const val = c.key === "version" ? "v" + (it.version || 1) : (it[c.key] ?? "-");
           if (c.key === "status") tr.appendChild(h("td", {}, h("span", { class: "chip " + statusChipClass(String(val)) }, String(val || "-"))));
@@ -1078,10 +1252,10 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       h("h2", {}, "周复盘卷 ", h("small", {}, `冷却窗口 ${D.weekly.cooldown_days} 天 · 跨卷过滤：${D.weekly.filter_current_exam ? "仅当前卷种" : "保留跨卷历史"}`))
     );
     if (!sheets.length) {
-      box.appendChild(h("div", { class: "empty" }, "暂未检测到周复盘卷。运行 python -B scripts/weekly_review.py build 生成。"));
+      box.appendChild(h("div", { class: "empty" }, "暂未检测到周复盘卷。运行 python -B skills/kaoyan-weekly-review/scripts/weekly_review.py build 生成。"));
     } else {
       const sel = state.weeklyPracticeId ? sheets.find((s) => s.id === state.weeklyPracticeId) : null;
-      const tb = h("table", { class: "db" },
+      const tb = h("table", { class: "db static" },
         h("thead", {}, h("tr", {}, h("th", {}, "出卷后缀"), h("th", {}, "日期"), h("th", {}, "题数"), h("th", {}, "校验状态"), h("th", {}, "操作"))),
         h("tbody", {}, ...sheets.map((s) => h("tr", {},
           h("td", { class: "title-cell" }, s.suffix),
@@ -1128,11 +1302,14 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     if (!cooldown.length) {
       cdCard.appendChild(h("div", { class: "empty" }, "当前没有处于冷却窗口内的题目。"));
     } else {
-      const ctb = h("table", { class: "db" },
+      const ctb = h("table", { class: "db static" },
         h("thead", {}, h("tr", {}, h("th", {}, "UID"), h("th", {}, "最近出卷日"), h("th", {}, "释放日"))),
         h("tbody", {}, ...cooldown.slice(0, 120).map((r) => h("tr", {}, h("td", { style: "font-family:var(--mono);font-size:12px" }, r.uid), h("td", { class: "num-t" }, r.generated_date), h("td", { class: "num-t" }, r.release_date))))
       );
       cdCard.appendChild(h("div", { class: "table-wrap" }, ctb));
+      if (cooldown.length > 120) {
+        cdCard.appendChild(h("div", { class: "muted", style: "font-size:12px;margin-top:8px" }, `仅展示最近 120 条，另有 ${cooldown.length - 120} 条冷却记录未展开。`));
+      }
     }
     sec.appendChild(cdCard);
   }
@@ -1177,7 +1354,17 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         bars
       );
       if (s.scores && s.scores.length) {
-        const scLine = s.scores.slice(-6).map((x) => x.year ? `${x.year}:${x.low}-${x.high}` : `${x.label}:${x.score}`).join(" · ");
+        const scLine = s.scores.slice(-6).map((x) => {
+          const ex = x.exam ? examDisplayLabel(x.exam) + " " : "";
+          const prefix = x.year ? `${x.year} ${ex}`.trim() : `${ex}${x.label || ""}`.trim();
+          if (x.low !== undefined && x.high !== undefined && x.low !== null && x.high !== null) {
+            return `${prefix}:${x.low}-${x.high}`;
+          }
+          if (x.score !== undefined && x.score !== null) {
+            return `${prefix}:${x.score}`;
+          }
+          return `${prefix}:-`;
+        }).join(" · ");
         card.appendChild(h("div", { class: "muted num-t", style: "font-size:12px;margin-top:8px" }, `最近记录：${scLine}`));
       }
       tGrid.appendChild(card);
@@ -1275,19 +1462,46 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     sec.appendChild(grid);
   }
 
-  function openDrawer(list, idx) {
-    state.lastFocus = document.activeElement;
+  const drawerEl = document.getElementById("drawer");
+  const drawerBgEl = document.getElementById("drawer-bg");
+  const palWrapEl = document.getElementById("pal-wrap");
+
+  function trapFocus(container, e) {
+    if (e.key !== "Tab") return;
+    const focusables = [...container.querySelectorAll(
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    )].filter((el) => !el.hidden && el.offsetParent !== null);
+    if (!focusables.length) return;
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    if (e.shiftKey) {
+      if (document.activeElement === first || !container.contains(document.activeElement)) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else if (document.activeElement === last || !container.contains(document.activeElement)) {
+      e.preventDefault();
+      first.focus();
+    }
+  }
+
+  function openDrawer(list, idx, originFocus) {
+    if (drawerEl.hidden) {
+      state.lastFocus = originFocus || document.activeElement;
+    }
     state.drawerList = list;
     state.drawerIdx = idx;
     renderDrawerContent();
-    document.getElementById("drawer-bg").hidden = false;
-    document.getElementById("drawer").hidden = false;
+    drawerBgEl.hidden = false;
+    drawerEl.hidden = false;
     document.getElementById("d-close").focus();
   }
   function closeDrawer() {
-    document.getElementById("drawer-bg").hidden = true;
-    document.getElementById("drawer").hidden = true;
-    if (state.lastFocus && typeof state.lastFocus.focus === "function") state.lastFocus.focus();
+    drawerBgEl.hidden = true;
+    drawerEl.hidden = true;
+    const target = state.lastFocus;
+    state.lastFocus = null;
+    if (target && typeof target.focus === "function") target.focus();
   }
   function renderDrawerContent() {
     const it = state.drawerList[state.drawerIdx];
@@ -1322,51 +1536,128 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   }
 
   function buildPalResults(q) {
-    const toks = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const toks = String(q || "").trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const weeklySheets = (D.weekly && Array.isArray(D.weekly.sheets)) ? D.weekly.sheets : [];
+    const makeSubjectHit = (s, it, rows) => ({
+      kind: (META[s] || {}).label || s,
+      title: it.title || "",
+      sub: it.status || it.chapter || it.module || "",
+      run: (originFocus) => openDrawer(rows, rows.indexOf(it), originFocus),
+    });
+    const makeWeeklyHit = (sh) => ({
+      kind: "周复盘",
+      title: `${sh.date || sh.suffix} 周复盘卷（${sh.total || 0} 题）`,
+      sub: `weekly-review-${sh.suffix}.md`,
+      run: () => {
+        state.libTab = "weekly";
+        state.weeklyPracticeId = sh.status === "valid" ? sh.id : null;
+        state.revealedAnswers = {};
+        setView("lib");
+      },
+    });
+    if (!toks.length) {
+      const buckets = SUBJS.map((s) => {
+        const rows = TABLES[s] || [];
+        return rows.map((it) => makeSubjectHit(s, it, rows));
+      }).filter((b) => b.length > 0);
+      if (weeklySheets.length) {
+        buckets.push(weeklySheets.map(makeWeeklyHit));
+      }
+      const out = [];
+      let round = 0;
+      while (out.length < 40) {
+        let added = false;
+        for (const b of buckets) {
+          if (round < b.length) {
+            out.push(b[round]);
+            added = true;
+            if (out.length >= 40) break;
+          }
+        }
+        if (!added) break;
+        round++;
+      }
+      return out;
+    }
     const out = [];
     for (const s of SUBJS) {
-      for (const it of (TABLES[s] || [])) {
-        const hay = [it.title, it.chapter, it.meaning, it.concept, it.diagnosis, it.lesson].join(" ").toLowerCase();
-        if (!toks.length || toks.every((t) => hay.includes(t))) {
-          out.push({ kind: (META[s] || {}).label || s, title: it.title, sub: it.status || it.chapter || "", run: () => openDrawer(TABLES[s], TABLES[s].indexOf(it)) });
+      const rows = TABLES[s] || [];
+      for (const it of rows) {
+        const hay = [
+          it.title, it.qno, it.item_no, it.module, it.chapter, it.meaning, it.concept,
+          it.error_type, it.root_cause, it.detail_cause, it.diagnosis, it.lesson,
+          it.focus, it.source, it.source_kind, it.exam, it.exam_label, it.status,
+          (it.error_types || []).join(" "), (it.issues || []).join(" "), (it.deep_causes || []).join(" "),
+        ].join(" ").toLowerCase();
+        if (toks.every((t) => hay.includes(t))) {
+          out.push(makeSubjectHit(s, it, rows));
+          if (out.length >= 40) return out;
         }
+      }
+    }
+    for (const sh of weeklySheets) {
+      const hay = [
+        "周复盘", "周练", sh.date, sh.suffix,
+        `weekly-review-${sh.suffix}.md`, `manifest-${sh.suffix}.json`,
+        ...(sh.practice_items || []).map((pi) => `${pi.section || ""} ${pi.title || ""}`),
+      ].join(" ").toLowerCase();
+      if (toks.every((t) => hay.includes(t))) {
+        out.push(makeWeeklyHit(sh));
         if (out.length >= 40) return out;
       }
     }
     return out;
   }
-  function renderPal() {
+  function renderPal(scrollSelected) {
     const list = document.getElementById("pal-list");
     list.replaceChildren();
+    let selBtn = null;
     state.palItems.forEach((p, idx) => {
-      list.appendChild(h("li", {},
-        h("button", {
-          class: "pal-item" + (idx === state.palIdx ? " sel" : ""), type: "button",
-          onclick: () => { closePal(); p.run(); },
-        }, h("span", {}, h("b", {}, p.title), " ", h("span", { class: "muted", style: "font-size:12px" }, p.sub)), h("span", { class: "chip" }, p.kind))
-      ));
+      const btn = h("button", {
+        class: "pal-item" + (idx === state.palIdx ? " sel" : ""), type: "button",
+        onclick: () => {
+          const origin = state.palLastFocus;
+          closePal({ restoreFocus: false });
+          p.run(origin);
+        },
+      }, h("span", {}, h("b", {}, p.title), " ", h("span", { class: "muted", style: "font-size:12px" }, p.sub)), h("span", { class: "chip" }, p.kind));
+      if (idx === state.palIdx) selBtn = btn;
+      list.appendChild(h("li", {}, btn));
     });
     if (!state.palItems.length) list.appendChild(h("li", { class: "empty" }, "没有匹配结果"));
+    if (scrollSelected && selBtn && typeof selBtn.scrollIntoView === "function") {
+      selBtn.scrollIntoView({ block: "nearest" });
+    }
   }
   function openPal() {
-    document.getElementById("pal-wrap").hidden = false;
+    if (palWrapEl.hidden) {
+      state.palLastFocus = document.activeElement;
+    }
+    palWrapEl.hidden = false;
     const inp = document.getElementById("pal-input");
     inp.value = "";
     state.palItems = buildPalResults("");
     state.palIdx = 0;
-    renderPal();
+    renderPal(false);
     inp.focus();
   }
-  function closePal() { document.getElementById("pal-wrap").hidden = true; }
+  function closePal(opts) {
+    palWrapEl.hidden = true;
+    const target = state.palLastFocus;
+    state.palLastFocus = null;
+    if ((!opts || opts.restoreFocus !== false) && target && typeof target.focus === "function") {
+      target.focus();
+    }
+  }
 
   // Events
   document.querySelectorAll("#nav button[data-view]").forEach((b) => {
     b.addEventListener("click", () => setView(b.getAttribute("data-view")));
   });
   document.getElementById("open-search").addEventListener("click", openPal);
-  document.getElementById("pal-wrap").addEventListener("click", (e) => { if (e.target.id === "pal-wrap") closePal(); });
-  document.getElementById("pal-input").addEventListener("input", (e) => { state.palItems = buildPalResults(e.target.value); state.palIdx = 0; renderPal(); });
-  document.getElementById("drawer-bg").addEventListener("click", closeDrawer);
+  palWrapEl.addEventListener("click", (e) => { if (e.target.id === "pal-wrap") closePal(); });
+  document.getElementById("pal-input").addEventListener("input", (e) => { state.palItems = buildPalResults(e.target.value); state.palIdx = 0; renderPal(false); });
+  drawerBgEl.addEventListener("click", closeDrawer);
   document.getElementById("d-close").addEventListener("click", closeDrawer);
   document.getElementById("d-prev").addEventListener("click", () => { if (state.drawerIdx > 0) { state.drawerIdx--; renderDrawerContent(); } });
   document.getElementById("d-next").addEventListener("click", () => { if (state.drawerIdx < state.drawerList.length - 1) { state.drawerIdx++; renderDrawerContent(); } });
@@ -1386,29 +1677,63 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   });
 
   document.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.code === "KeyK") { e.preventDefault(); openPal(); return; }
-    if (e.code === "Escape") {
-      if (!document.getElementById("pal-wrap").hidden) { closePal(); return; }
-      if (!document.getElementById("drawer").hidden) { closeDrawer(); return; }
+    const palOpen = !palWrapEl.hidden;
+    const drawerOpen = !drawerEl.hidden;
+    if ((e.ctrlKey || e.metaKey) && e.code === "KeyK") {
+      e.preventDefault();
+      if (palOpen) closePal();
+      else openPal();
+      return;
     }
-    if (!document.getElementById("pal-wrap").hidden) {
-      if (e.code === "ArrowDown") { e.preventDefault(); state.palIdx = Math.min(state.palItems.length - 1, state.palIdx + 1); renderPal(); }
-      if (e.code === "ArrowUp") { e.preventDefault(); state.palIdx = Math.max(0, state.palIdx - 1); renderPal(); }
-      if (e.code === "Enter" && state.palItems[state.palIdx]) { e.preventDefault(); const hit = state.palItems[state.palIdx]; closePal(); hit.run(); }
+    if (e.code === "Escape") {
+      if (palOpen) { closePal(); return; }
+      if (drawerOpen) { closeDrawer(); return; }
+    }
+    if (palOpen) {
+      if (e.key === "Tab") { trapFocus(palWrapEl, e); return; }
+      if (e.code === "ArrowDown") {
+        e.preventDefault();
+        if (state.palItems.length) {
+          state.palIdx = Math.min(state.palItems.length - 1, state.palIdx + 1);
+          renderPal(true);
+        }
+        return;
+      }
+      if (e.code === "ArrowUp") {
+        e.preventDefault();
+        if (state.palItems.length) {
+          state.palIdx = Math.max(0, state.palIdx - 1);
+          renderPal(true);
+        }
+        return;
+      }
+      if (e.code === "Enter" && state.palItems[state.palIdx]) {
+        e.preventDefault();
+        const hit = state.palItems[state.palIdx];
+        const origin = state.palLastFocus;
+        closePal({ restoreFocus: false });
+        hit.run(origin);
+        return;
+      }
+      return;
+    }
+    if (drawerOpen) {
+      if (e.key === "Tab") { trapFocus(drawerEl, e); return; }
+      const tag = (e.target && e.target.tagName) || "";
+      if (tag !== "INPUT" && tag !== "TEXTAREA" && tag !== "SELECT" && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (e.code === "ArrowLeft" && state.drawerIdx > 0) { state.drawerIdx--; renderDrawerContent(); }
+        if (e.code === "ArrowRight" && state.drawerIdx < state.drawerList.length - 1) { state.drawerIdx++; renderDrawerContent(); }
+      }
       return;
     }
     const tag = (e.target && e.target.tagName) || "";
-    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target && e.target.isContentEditable) || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     if (e.code === "Slash") { e.preventDefault(); openPal(); }
     else if (e.code === "KeyJ") setView("today");
     else if (e.code === "KeyL") setView("lib");
     else if (e.code === "KeyQ") setView("trend");
     else if (e.code === "KeyW") setView("weak");
     else if (e.code === "KeyZ") setView("res");
-    else if (!document.getElementById("drawer").hidden) {
-      if (e.code === "ArrowLeft" && state.drawerIdx > 0) { state.drawerIdx--; renderDrawerContent(); }
-      if (e.code === "ArrowRight" && state.drawerIdx < state.drawerList.length - 1) { state.drawerIdx++; renderDrawerContent(); }
-    }
   });
   window.addEventListener("resize", movePill);
 
