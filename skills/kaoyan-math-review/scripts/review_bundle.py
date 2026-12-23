@@ -499,8 +499,33 @@ def build_manifest(batch, live):
                 "题号": q["source"]["question_label"], "来源页": q["source"]["url"], "题干": q["stem"], "高价值题": False,
                 "首次复盘": o["attempt_at"][:10], "最近报告": None, "重复状态": None})
         else:
-            if q.get("exam") or batch.get("exam"):
-                patch["卷种"] = normalize_exam(q.get("exam") or batch.get("exam"))
+            explicit_exams = {"数学一", "数学二", "数学三"}
+            old_exam = normalize_exam(old["properties"].get("卷种"))
+            new_exam = normalize_exam(q.get("exam") or batch.get("exam"))
+            if old_exam in explicit_exams and new_exam in explicit_exams and old_exam != new_exam:
+                need(
+                    False,
+                    f"卷种冲突：{key} 已有记录属于 {old_exam}，当前提交为 {new_exam}；"
+                    "禁止合并跨卷同号题，请为不同卷种区分 source.page_id 或题号",
+                )
+            if old_exam in explicit_exams and new_exam == "数学":
+                need(False, f"卷种不明：{key} 已有记录属于 {old_exam}，请传入一致的 exam 或省略 exam")
+            old_cnt = old["properties"].get("复盘次数", 0)
+            if q["event"] == "new" and isinstance(old_cnt, int) and old_cnt > 0 and not q["prior_attempts"]:
+                need(
+                    False,
+                    f"疑似撞键或漏传历史：{key} 本地已有 {old_cnt} 次复盘记录，但本次 prior_attempts 为空；"
+                    "若为新题请区分 source.page_id/题号，若为二刷请补齐 prior_attempts",
+                )
+            if old_exam not in explicit_exams and new_exam in explicit_exams and q["event"] == "new":
+                old_stem = (old["properties"].get("题干") or "").strip()
+                if old_stem and "".join(old_stem.split()) != "".join(q["stem"].split()):
+                    need(
+                        False,
+                        f"旧记录卷种不明且题干不一致（{key}），请先核对旧记录卷种或区分 source.page_id",
+                    )
+            if new_exam:
+                patch["卷种"] = new_exam
             if q.get("stem"):
                 patch["题干"] = q["stem"]
         count = props.get("复盘次数", 0)

@@ -10,8 +10,10 @@ import datetime
 import json
 import math
 import os
+import re
 import sys
 from collections import Counter
+from datetime import timezone, timedelta
 from pathlib import Path
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +30,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | Non
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -96,6 +105,50 @@ def _resolve_data_dir() -> Path:
                 "拒绝回退到技能目录；请传入目标工作区 profile.json 或设置 KAOYAN_WRITING_DATA_DIR。"
             )
     return SKILL_ROOT / "data"
+
+
+def _resolve_tz(tz_name: str):
+    name = (tz_name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pass
+    static = {
+        "UTC": 0, "ETC/UTC": 0, "GMT": 0,
+        "ASIA/SHANGHAI": 8, "ASIA/CHONGQING": 8, "ASIA/HONG_KONG": 8,
+        "ASIA/TAIPEI": 8, "ASIA/SINGAPORE": 8, "CST": 8,
+        "PACIFIC/KIRITIMATI": 14,
+    }
+    upper = name.upper()
+    if upper in static:
+        return timezone(timedelta(hours=static[upper]))
+    m = re.fullmatch(r"ETC/GMT([+-])(\d{1,2})", upper)
+    if m:
+        # POSIX Etc/GMT sign is inverted relative to ISO offset.
+        hrs = int(m.group(2)) * (-1 if m.group(1) == "+" else 1)
+        return timezone(timedelta(hours=hrs))
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", upper)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3) or "0")))
+    return None
+
+
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(timezone.utc)
+
+
+def _today_local() -> datetime.date:
+    loaded = _load_active_profile()
+    if loaded:
+        tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai")
+        tz = _resolve_tz(tz_name)
+        if tz is not None:
+            return _utc_now().astimezone(tz).date()
+    return _utc_now().astimezone().date()
 
 
 DATA_DIR = _resolve_data_dir()
@@ -171,7 +224,7 @@ def add(a):
         if new:
             w.writeheader()
         w.writerow({
-            "date": a.date or datetime.date.today().isoformat(),
+            "date": a.date or _today_local().isoformat(),
             "year": a.year,
             "part": a.part,
             "template": a.template,

@@ -142,6 +142,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, 
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -193,24 +200,49 @@ def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | No
     return None
 
 
+def _resolve_tz(tz_name: str):
+    name = (tz_name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pass
+    static = {
+        "UTC": 0, "ETC/UTC": 0, "GMT": 0,
+        "ASIA/SHANGHAI": 8, "ASIA/CHONGQING": 8, "ASIA/HONG_KONG": 8,
+        "ASIA/TAIPEI": 8, "ASIA/SINGAPORE": 8, "CST": 8,
+        "PACIFIC/KIRITIMATI": 14,
+    }
+    upper = name.upper()
+    if upper in static:
+        return timezone(timedelta(hours=static[upper]))
+    m = re.fullmatch(r"ETC/GMT([+-])(\d{1,2})", upper)
+    if m:
+        hrs = int(m.group(2)) * (-1 if m.group(1) == "+" else 1)
+        return timezone(timedelta(hours=hrs))
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", upper)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3) or "0")))
+    return None
+
+
 def today_in_tz(now_arg: str | None, tz_name: str = "Asia/Shanghai") -> date:
     if now_arg:
         return date.fromisoformat(now_arg.strip()[:10])
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(tz_name)).date()
-    except Exception:
-        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "CST"}:
-            return datetime.now(timezone(timedelta(hours=8))).date()
-        return date.today()
+    tz = _resolve_tz(tz_name)
+    if tz is not None:
+        return datetime.now(timezone.utc).astimezone(tz).date()
+    return date.today()
 
 
 def now_hhmmss(tz_name: str = "Asia/Shanghai") -> str:
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(tz_name)).strftime("%H%M%S")
-    except Exception:
-        return datetime.now(timezone(timedelta(hours=8))).strftime("%H%M%S")
+    tz = _resolve_tz(tz_name)
+    if tz is not None:
+        return datetime.now(timezone.utc).astimezone(tz).strftime("%H%M%S")
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%H%M%S")
 
 
 def read_csv_rows(path: Path) -> list[dict[str, str]]:
@@ -407,6 +439,55 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
+def _bucket_to_module(bucket_key: str) -> str:
+    if bucket_key.startswith("math:"):
+        return "math"
+    if bucket_key == "reading_passages":
+        return "reading"
+    return bucket_key
+
+
+def _validate_manifest_structure(manifest: dict[str, Any]) -> list[str]:
+    errs: list[str] = []
+    sections = manifest.get("sections")
+    if not isinstance(sections, dict):
+        return ["manifest sections 必须是对象"]
+    section_uids: list[str] = []
+    for bkey, arr in sections.items():
+        if not isinstance(arr, list):
+            errs.append(f"清单分节 {bkey} 必须是列表")
+            continue
+        for idx, it in enumerate(arr, 1):
+            if not isinstance(it, dict):
+                errs.append(f"清单条目无效：{bkey} #{idx}")
+                continue
+            uid = clean(it.get("uid"))
+            if not uid:
+                errs.append(f"清单条目缺少 uid：{bkey} #{idx}")
+            else:
+                section_uids.append(uid)
+            if not _norm_block(str(it.get("prompt") or "")):
+                errs.append(f"manifest {bkey} #{idx}（{uid or '?'}）题干为空")
+    if len(section_uids) != len(set(section_uids)):
+        errs.append("manifest sections 中存在重复 uid")
+    if len(section_uids) != manifest.get("total_selected"):
+        errs.append("manifest selected 总数与各模块之和不一致")
+    raw_selected = manifest.get("selected_ids")
+    if not isinstance(raw_selected, list):
+        errs.append("manifest selected_ids 必须是列表")
+    else:
+        selected_ids = [str(x) for x in raw_selected]
+        if len(selected_ids) != len(set(selected_ids)):
+            errs.append("manifest selected_ids 存在重复")
+        missing = sorted(set(section_uids) - set(selected_ids))
+        extra = sorted(set(selected_ids) - set(section_uids))
+        if missing:
+            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing)}")
+        if extra:
+            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra)}")
+    return errs
+
+
 def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> set[str]:
     ids: set[str] = set()
     if cooldown_days <= 0 or not output_dir.is_dir():
@@ -417,13 +498,33 @@ def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> s
             continue
         try:
             data = json.loads(mp.read_text(encoding="utf-8-sig"))
-            if not isinstance(data, dict) or data.get("artifact_kind") == "plan":
-                continue
+        except (OSError, json.JSONDecodeError) as exc:
+            print(f"[WARN] 跳过损坏的周练清单 {mp.name}（不计入冷却）：{exc}", file=sys.stderr)
+            continue
+        if not isinstance(data, dict):
+            print(f"[WARN] 跳过无效周练清单 {mp.name}（不计入冷却）：根对象不是 JSON 字典", file=sys.stderr)
+            continue
+        if data.get("artifact_kind") == "plan":
+            continue
+        try:
             gen_date = date.fromisoformat(str(data.get("generated_date", ""))[:10])
-        except (OSError, json.JSONDecodeError, ValueError):
+        except ValueError:
+            print(f"[WARN] 跳过无效周练清单 {mp.name}（不计入冷却）：generated_date 无效", file=sys.stderr)
+            continue
+        val_errs = _validate_manifest_structure(data)
+        suf = mp.name.removeprefix("manifest-").removesuffix(".json")
+        page_path = output_dir / f"weekly-review-{suf}.md"
+        if not val_errs and page_path.is_file():
+            try:
+                page_txt = page_path.read_text(encoding="utf-8-sig")
+                val_errs = validate_pair(data, page_txt)
+            except (OSError, UnicodeDecodeError) as exc:
+                val_errs = [f"卷页读取失败：{exc}"]
+        if val_errs:
+            print(f"[WARN] 跳过异常周练清单 {mp.name}（不计入冷却）：{val_errs[0]}", file=sys.stderr)
             continue
         if cutoff <= gen_date <= ref_date:
-            for item in data.get("selected_ids", []):
+            for item in data["selected_ids"]:
                 ids.add(str(item))
     return ids
 
@@ -1243,7 +1344,54 @@ def run_self_test() -> int:
         assert validate_pair(hr_plan, hr_page) == [], validate_pair(hr_plan, hr_page)
         assert validate_pair(hr_plan, hr_page.replace("第二小问", "", 1)), "dropping second subquestion after --- must fail"
 
-    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, scope cap, preview isolation, in-stem hr, exclusive filenames, cooldown)")
+        # Issue #8-FU1 & #8-FU2: build --plan rejects disabled subjects/modules; foreign schema rejected
+        scope_out = root / "scope-plan-out"
+        mv_cfg = root / "mv-cfg.json"
+        write_json(mv_cfg, {
+            "enabled_subjects": ["math", "vocab"],
+            "paths": {"math_dir": str(math_dir), "vocab_dir": str(vocab_dir), "weekly_output_dir": str(scope_out)},
+            "weekly_review": {"cooldown_days": 14, "quotas": {"math_modules": {"高等数学": 2}, "vocab": 3}},
+        })
+        old_plan_p = root / "old-mv-plan.json"
+        assert subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(mv_cfg), "--now", "2026-10-06", "--output", str(old_plan_p)], capture_output=True, text=True, encoding="utf-8").returncode == 0
+        # Foreign schema rejected as --config
+        r_fcfg = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(old_plan_p), "--now", "2026-10-06"], capture_output=True, text=True, encoding="utf-8")
+        assert r_fcfg.returncode != 0 and "kaoyan-weekly-review-v3" in r_fcfg.stderr, r_fcfg.stdout + r_fcfg.stderr
+        # Narrowing enabled_subjects to ["vocab"] / [] / enabled_modules=[] blocks old plan
+        for narrowed in (
+            {"enabled_subjects": ["vocab"], "paths": {"math_dir": str(math_dir), "vocab_dir": str(vocab_dir), "weekly_output_dir": str(scope_out)}},
+            {"enabled_subjects": [], "paths": {"math_dir": str(math_dir), "vocab_dir": str(vocab_dir), "weekly_output_dir": str(scope_out)}},
+            {"enabled_subjects": ["math", "vocab"], "weekly_review": {"enabled_modules": []}, "paths": {"math_dir": str(math_dir), "vocab_dir": str(vocab_dir), "weekly_output_dir": str(scope_out)}},
+        ):
+            n_cfg_p = root / "narrow-cfg.json"
+            write_json(n_cfg_p, narrowed)
+            rn = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "build", "--config", str(n_cfg_p), "--plan", str(old_plan_p), "--now", "2026-10-06"], capture_output=True, text=True, encoding="utf-8")
+            assert rn.returncode == 1 and "已禁用" in rn.stderr, rn.stdout + rn.stderr
+        assert not scope_out.exists()
+        # Same scope succeeds
+        rok = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "build", "--config", str(mv_cfg), "--plan", str(old_plan_p), "--now", "2026-10-06"], capture_output=True, text=True, encoding="utf-8")
+        assert rok.returncode == 0, rok.stdout + rok.stderr
+
+        # Issue #9-FU: invalid manifests (mismatch, null, non-list, dup) skipped from cooldown without blocking valid ones
+        cd9_dir = root / "cd9-out"
+        cd9_dir.mkdir()
+        valid_p = _single_plan("vocab:keep", "keep", "`keep`")
+        valid_p["artifact_kind"] = "build"
+        write_json(cd9_dir / "manifest-2026-10-05-ok.json", valid_p)
+        for bad_name, bad_patch in (
+            ("manifest-2026-10-06-mismatch.json", {"total_selected": 1, "selected_ids": ["vocab:other"]}),
+            ("manifest-2026-10-06-null.json", {"selected_ids": None}),
+            ("manifest-2026-10-06-str.json", {"selected_ids": "vocab:other"}),
+            ("manifest-2026-10-06-dup.json", {"selected_ids": ["vocab:a", "vocab:a"]}),
+        ):
+            bp_obj = _single_plan("vocab:a", "a", "`a`")
+            bp_obj.update(bad_patch)
+            bp_obj["artifact_kind"] = "build"
+            write_json(cd9_dir / bad_name, bp_obj)
+        cd9_ids = load_cooldown_ids(cd9_dir, date(2026, 10, 6), 14)
+        assert cd9_ids == {"vocab:keep"}, cd9_ids
+
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, scope cap, foreign schema, preview/invalid cooldown isolation, in-stem hr, exclusive filenames, cooldown)")
     return 0
 
 
@@ -1339,6 +1487,22 @@ def main() -> int:
         return 0
     if args.cmd == "build":
         plan = json.loads(Path(args.plan).read_text(encoding="utf-8-sig")) if args.plan else make_plan(cfg, ref_date)
+        if args.plan:
+            disabled_conflicts: list[str] = []
+            for bkey, b_items in (plan.get("sections") or {}).items():
+                if not b_items:
+                    continue
+                mod_name = _bucket_to_module(str(bkey))
+                if mod_name not in cfg["enabled"]:
+                    disabled_conflicts.append(f"{bkey}（{len(b_items)} 项，对应模块 {mod_name}）")
+            if disabled_conflicts:
+                print(
+                    "ERROR: 计划文件包含当前配置已禁用的科目或模块："
+                    + "、".join(disabled_conflicts)
+                    + "；请重新执行 plan 预览后再出卷。",
+                    file=sys.stderr,
+                )
+                return 1
         if args.plan and cfg.get("filter_current_exam"):
             ep = cfg.get("exam_profile") or {}
             conflicts: list[str] = []

@@ -29,6 +29,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | Non
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -438,9 +445,10 @@ def execute(store, request):
             require(type(item.get("complete")) is bool, "必须明确整题是否完成")
             require(isinstance(item.get("issue", ""), str) and isinstance(item.get("raw", ""), str), "反馈需要文本")
             replaced = item.get("supersedes")
+            replaced_target = None
             if replaced:
-                target = active.get(replaced)
-                require(target and (target["qid"], target["date"], target["version"]) ==
+                replaced_target = active.get(replaced)
+                require(replaced_target and (replaced_target["qid"], replaced_target["date"], replaced_target["version"]) ==
                         (item["id"], when, q["version"]), "修正必须指向同题同日同版本有效事件")
             raw_source = (
                 item.get("source")
@@ -456,18 +464,29 @@ def execute(store, request):
                     "expected_version" in item and item["expected_version"] is not None,
                     f"周练回写题目 {item['id']} 必须提供有效的正整数 expected_version；若旧清单缺少答案版本，请先对照当前题库重新核对",
                 )
+            effective_plan_id = None
+            if replaced_target is not None:
+                orig_pid = replaced_target.get("plan_id")
+                if plan_id and not is_extra:
+                    if orig_pid and orig_pid != plan_id:
+                        require(False, "更正事件的 plan_id 与被替代事件不一致")
+                    effective_plan_id = plan_id
+                elif orig_pid:
+                    effective_plan_id = orig_pid
+            elif plan_id and not is_extra:
+                effective_plan_id = plan_id
             if is_extra:
                 source_tag = "extra"
-            elif plan_id:
-                source_tag = "plan"
+            elif effective_plan_id:
+                source_tag = raw_source or (replaced_target.get("source") if replaced_target else None) or "plan"
             else:
                 source_tag = raw_source or "adhoc"
             event = {"id": batch + ":" + str(i), "qid": item["id"], "version": q["version"],
                      "date": when, "rating": rating, "complete": item["complete"],
                      "issue": item.get("issue", ""), "raw": item.get("raw", request.get("raw", "")),
                      "supersedes": replaced, "source": source_tag}
-            if plan_id and not is_extra:
-                event["plan_id"] = plan_id
+            if effective_plan_id:
+                event["plan_id"] = effective_plan_id
             store["events"].append(event)
             if "minutes" in item:
                 positive(item["minutes"])

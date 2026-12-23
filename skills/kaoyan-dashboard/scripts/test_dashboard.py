@@ -522,6 +522,57 @@ def main() -> int:
         r_bad = run_dash(["inspect"], {**no_ptr, "KAOYAN_PROFILE": str(base / "missing.json")})
         assert r_bad.returncode == 2 and "missing.json" in r_bad.stderr
 
+        # 6b. Issue #8-FU2: foreign schema (weekly preview JSON) rejected by --config
+        foreign_wk = base / "weekly-preview.json"
+        foreign_wk.write_text(json.dumps({"schema": "kaoyan-weekly-review-v3", "exam_profile": {"math": "数学一"}, "sections": {}}, ensure_ascii=False), encoding="utf-8")
+        r_fwk = run_dash(["inspect", "--config", str(foreign_wk), "--now", "2026-10-06"], no_ptr)
+        assert r_fwk.returncode == 2 and "kaoyan-weekly-review-v3" in r_fwk.stderr, r_fwk.stdout + r_fwk.stderr
+
+        # 6c. Issue #7-FU: ad-hoc complete=true without plan_id does NOT mark today.plan done;
+        #     supersedes event inheriting plan_id keeps half-question done=False
+        m7f_ws = base / "major7fu"
+        seed_full_workspace(m7f_ws)
+        m7f_p = m7f_ws / "data/major/recite-store.json"
+        m7f_obj = {
+            "schema": 1,
+            "intervals": [1, 3, 7, 14, 30],
+            "questions": {
+                "A": {"title": "题A", "chapter": "c", "kind": "简答/论述", "question": "qA", "answer": "aA", "version": 1, "state": "待复习", "changed_on": "2026-10-01"},
+            },
+            "events": [
+                {"id": "adhoc:0", "qid": "A", "version": 1, "date": "2026-10-01", "rating": "熟练", "complete": True, "source": "adhoc"},
+            ],
+            "plans": {
+                "z1": {"plan_id": "z1", "date": "2026-10-01", "minutes": 5, "tasks": [{"id": "A", "title": "题A", "minutes": 5, "whole": True, "version": 1}]},
+            },
+        }
+        m7f_p.write_text(json.dumps(m7f_obj, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(m7f_ws / "profile.json"), "--now", "2026-10-01"], no_ptr).returncode == 0
+        tp_adhoc = extract_data((m7f_ws / "views/dashboard.html").read_text(encoding="utf-8"))["today"]["plan"]
+        assert tp_adhoc[0]["done"] is False and tp_adhoc[0]["has_partial"] is False, tp_adhoc
+        # Now add plan event superseded by half-question event inheriting z1
+        m7f_obj["events"] = [
+            {"id": "b1:0", "qid": "A", "version": 1, "date": "2026-10-01", "rating": "熟练", "complete": True, "plan_id": "z1"},
+            {"id": "c1:0", "qid": "A", "version": 1, "date": "2026-10-01", "rating": "熟练", "complete": False, "supersedes": "b1:0", "plan_id": "z1"},
+        ]
+        m7f_p.write_text(json.dumps(m7f_obj, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(m7f_ws / "profile.json"), "--now", "2026-10-01"], no_ptr).returncode == 0
+        tp_sup = extract_data((m7f_ws / "views/dashboard.html").read_text(encoding="utf-8"))["today"]["plan"]
+        assert tp_sup[0]["done"] is False and tp_sup[0]["has_partial"] is True, tp_sup
+
+        # 6d. Issue #14: --if-stale rebuilds when profile_origin switches between cli and env, reading real output HTML
+        o14_html = ws / "views" / "dashboard.html"
+        assert run_dash(["build", "--config", str(prof_path), "--now", "2026-10-06"], no_ptr).returncode == 0
+        assert extract_data(o14_html.read_text(encoding="utf-8"))["profile_origin"] == "cli"
+        r_env = run_dash(["build", "--if-stale", "--now", "2026-10-06"], {**no_ptr, "KAOYAN_PROFILE": str(prof_path)})
+        assert r_env.returncode == 0 and r_env.stdout.startswith("BUILT:"), r_env.stdout + r_env.stderr
+        assert extract_data(o14_html.read_text(encoding="utf-8"))["profile_origin"] == "env"
+        r_env_same = run_dash(["build", "--if-stale", "--now", "2026-10-06"], {**no_ptr, "KAOYAN_PROFILE": str(prof_path)})
+        assert r_env_same.returncode == 0 and r_env_same.stdout.startswith("UP_TO_DATE:"), r_env_same.stdout + r_env_same.stderr
+        r_cli_back = run_dash(["build", "--config", str(prof_path), "--if-stale", "--now", "2026-10-06"], no_ptr)
+        assert r_cli_back.returncode == 0 and r_cli_back.stdout.startswith("BUILT:"), r_cli_back.stdout + r_cli_back.stderr
+        assert extract_data(o14_html.read_text(encoding="utf-8"))["profile_origin"] == "cli"
+
         # 7. Standalone skill copy in path with spaces & Chinese characters
         iso = base / "独立 看板"
         shutil.copytree(SKILL_DIR, iso)

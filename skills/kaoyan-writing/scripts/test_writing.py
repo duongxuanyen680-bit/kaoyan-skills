@@ -70,7 +70,43 @@ def main():
         r_st = run([py, "-B", str(SCRIPTS / "records.py"), "stats", "--last", "5"], env=env)
         assert r_st.returncode == 0 and "篇数: 2" in r_st.stdout and "数据事实 2" in r_st.stdout, r_st.stdout
 
-    print("PASS: kaoyan-writing essay_check (Part A/B, en1/en2, residue, repeat) and records (add/repeat/reject/BOM-free/stats)")
+        # 4. Issue #13: workspace timezone governs default date across both midnight boundaries; explicit --date wins
+        import csv
+        import datetime as dt
+        import importlib.util
+        import json
+        from unittest.mock import patch
+
+        for tz_name, fixed_utc, expected_date in (
+            ("Pacific/Kiritimati", dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc), "2026-12-23"),
+            ("Etc/GMT+12", dt.datetime(2026, 12, 23, 5, 0, tzinfo=dt.timezone.utc), "2026-12-22"),
+        ):
+            tz_dir = tmp / f"tz-{tz_name.replace('/', '_')}"
+            tz_prof = tmp / f"prof-{tz_name.replace('/', '_')}.json"
+            tz_prof.write_text(json.dumps({
+                "enabled_subjects": ["writing"],
+                "timezone": tz_name,
+                "paths": {"writing_dir": str(tz_dir)},
+            }), encoding="utf-8")
+            with patch.dict(os.environ, {"KAOYAN_PROFILE": str(tz_prof), "KAOYAN_WRITING_DATA_DIR": ""}, clear=False):
+                spec = importlib.util.spec_from_file_location("records_tz_test", SCRIPTS / "records.py")
+                mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(mod)
+                with patch.object(mod, "_utc_now", return_value=fixed_utc):
+                    mod.add(type("A", (), {
+                        "year": "2024", "part": "B", "template": "5", "words": "170",
+                        "score": "12", "issues": "拼写", "focus": "自检", "date": None, "note": None, "source": None,
+                    })())
+                    mod.add(type("A", (), {
+                        "year": "2024", "part": "A", "template": "1", "words": "100",
+                        "score": "8", "issues": "拼写", "focus": "显式", "date": "2026-01-02", "note": None, "source": None,
+                    })())
+            with (tz_dir / "records.csv").open(encoding="utf-8", newline="") as f:
+                tz_rows = list(csv.DictReader(f))
+            assert tz_rows[0]["date"] == expected_date, (tz_name, tz_rows)
+            assert tz_rows[1]["date"] == "2026-01-02", tz_rows
+
+    print("PASS: kaoyan-writing essay_check (Part A/B, en1/en2, residue, repeat) and records (add/repeat/reject/BOM-free/stats/timezone)")
 
 
 if __name__ == "__main__":

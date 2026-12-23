@@ -1124,7 +1124,7 @@ def _task_completion_state(
         for e in q_events
         if clean(e.get("date"))[:10] == plan_date
         and e.get("version") == task_ver
-        and (not clean(e.get("plan_id")) or clean(e.get("plan_id")) == plan_id)
+        and clean(e.get("plan_id")) == plan_id
     ]
     if bool(task.get("whole", True)):
         done = any(bool(e.get("complete")) for e in matched)

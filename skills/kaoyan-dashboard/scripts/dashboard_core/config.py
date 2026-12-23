@@ -49,6 +49,13 @@ def _validate_profile_obj(data: Any, p: Path, *, explicit: bool, strict_label: s
         if explicit:
             raise ConfigError(f"错误：{strict_label}内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in data and data["schema"] not in (None, ""):
+        if not (isinstance(data["schema"], str) and data["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise ConfigError(
+                    f"错误：{p} 的 schema 为 {data['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(data) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in data and not is_profile:
         if explicit:
@@ -335,6 +342,7 @@ def resolve_config(
         },
         "integrations": _normalize_integrations(raw_cfg.get("integrations"), enabled_set),
         "raw_hash_subset": {
+            "profile_origin": origin,
             "enabled_subjects": enabled_subjects,
             "exam_profile": exam_profile,
             "timezone": tz_name,

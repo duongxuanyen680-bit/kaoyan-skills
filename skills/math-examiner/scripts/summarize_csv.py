@@ -37,6 +37,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | Non
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:

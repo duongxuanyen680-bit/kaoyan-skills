@@ -241,7 +241,24 @@ def main():
         r.run(sp_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b3",
                          "entries": [{"id": sa, "rating": "熟练", "complete": True, "raw": "补背完A"}]})
         assert r.run(sp_store, {"op": "inspect", "ids": [sa]})[0]["summary"]["review_count"] == 1
-    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
+
+        # Issue #7-FU: supersedes without plan_id inherits original plan_id; rest_completed only adds B
+        sup_store = Path(directory) / "sup-plan.json"
+        pa, pb = _seed_pair(sup_store)
+        r.run(sup_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b1",
+                          "entries": [{"id": pa, "rating": "熟练", "complete": True}]})
+        r.run(sup_store, {"op": "feedback", "date": "2026-10-01", "batch_id": "correct",
+                          "entries": [{"id": pa, "rating": "熟练", "complete": False, "raw": "A只背了一半", "supersedes": "b1:0"}]})
+        # Conflicting plan_id on supersedes must be rejected
+        r.run(sup_store, {"op": "plan", "date": "2026-10-01", "plan_id": "z2", "minutes": 5})
+        rejects(lambda: r.run(sup_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z2", "batch_id": "bad-sup",
+                                          "entries": [{"id": pa, "rating": "熟练", "complete": False, "supersedes": "correct:0"}]}))
+        r.run(sup_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b2", "rest_completed": True})
+        sup_a = r.run(sup_store, {"op": "inspect", "ids": [pa]})[0]["summary"]
+        sup_b = r.run(sup_store, {"op": "inspect", "ids": [pb]})[0]["summary"]
+        assert sup_a["version_reviews"] == 0 and sup_a["review_count"] == 0, sup_a
+        assert sup_b["version_reviews"] == 1 and sup_b["review_count"] == 1, sup_b
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/supersedes-inherit/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
 
 
 if __name__ == "__main__":

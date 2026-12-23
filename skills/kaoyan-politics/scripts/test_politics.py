@@ -294,6 +294,30 @@ class PoliticsLocalTests(unittest.TestCase):
         self.assertIn("status_only_redo=1", exp)
         self.assertIn("**3日重做教训**", (self.root / "data/summary.md").read_text(encoding="utf-8"))
 
+    def test_existing_workbook_rejects_second_initial_and_keeps_idempotency(self):
+        wb1 = self.record(
+            batch_id="init-nov1", source_kind="习题集", source="自编习题集", paper_no="",
+            source_chapter="第二章", mapped_unit="2. 认识论", qtype="单选", question_no=5,
+            my_answer="A", correct_answer="B", performance="单选误选", root_cause="概念混淆",
+            lesson="初错", seen_date="2026-11-01",
+        )
+        wb2 = dict(
+            wb1, batch_id="redo-nov2", attempt_type="redo", redo_status="重做已对",
+            my_answer="B", performance="确定做对", root_cause="", lesson="", seen_date="2026-11-02",
+        )
+        wb3_bad = dict(
+            wb1, batch_id="init-nov3", my_answer="C", seen_date="2026-11-03", lesson="再次误选",
+        )
+        self.upsert(wb1, wb2)
+        # Same batch_id replay stays idempotent
+        self.assertIn("skipped_idempotent=1", self.upsert(wb1))
+        # Second initial with new batch_id must be rejected
+        self.upsert(wb3_bad, code=2)
+        # Redo wrong brings question back into redo-list
+        wb3_redo = dict(wb3_bad, attempt_type="redo", redo_status="重做仍错")
+        self.upsert(wb3_redo)
+        self.assertIn("重做仍错", self.run_cli("redo-list"))
+
 
 if __name__ == "__main__":
     unittest.main()

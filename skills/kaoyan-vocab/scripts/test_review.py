@@ -153,9 +153,61 @@ def main():
             with contextlib.redirect_stdout(stats_buf):
                 r.cmd_stats(argparse.Namespace(recent=10, format='json'))
             assert json.loads(stats_buf.getvalue())['recent_problem_error_types'] == {}
+
+            # Issue #6-FU2: header-only log with review_count > 0 must fail validate and reject replay,
+            # while brand-new word (review_count=0) still grades and explicit --seed-missing-logs establishes baseline
+            hl_dir = Path(directory) / 'header-only'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = hl_dir, hl_dir / 'vocab.csv', hl_dir / 'review_log.csv'
+            r.write_csv(r.VOCAB_PATH, r.VOCAB_FIELDS, [
+                r.default_row({'word': 'issue', 'meaning': '问题', 'level': '新词'}),
+                r.default_row({'word': 'fresh', 'meaning': '新鲜的', 'level': '新词'}),
+            ])
+            r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [])
+            header_only_bytes = r.LOG_PATH.read_bytes()
+            r.apply_grades([dict(word='issue', session_id='s1', result='mastered')])
+            assert r.load_vocab()[0]['review_count'] == '1'
+            r.LOG_PATH.write_bytes(header_only_bytes)
+            assert r.cmd_validate(argparse.Namespace()) == 1
+            rejected(lambda: r.apply_grades([dict(word='issue', session_id='s1', result='mastered')]))
+            # New word with review_count=0 still grades normally
+            r.apply_grades([dict(word='fresh', session_id='s-fresh', result='mastered')])
+            assert [x['review_count'] for x in r.load_vocab()] == ['1', '1']
+            # Explicit --seed-missing-logs reconciles legacy baseline so validate passes and s2 succeeds
+            r.cmd_migrate_v2(argparse.Namespace(seed_missing_logs=True))
+            assert r.cmd_validate(argparse.Namespace()) == 0
+            r.apply_grades([dict(word='issue', session_id='s2', result='mastered')])
+            assert r.load_vocab()[0]['review_count'] == '2'
+
+            # Issue #13: workspace timezone controls added_date, grade timestamp, default session_id, next_review, updated_date
+            import datetime as dt
+            for tz_name, fixed_utc, expected_day, expected_next in (
+                ('Pacific/Kiritimati', dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc), '2026-12-23', '2026-12-25'),
+                ('Etc/GMT+12', dt.datetime(2026, 12, 23, 5, 0, tzinfo=dt.timezone.utc), '2026-12-22', '2026-12-24'),
+            ):
+                tz_dir = Path(directory) / ('tz-' + tz_name.replace('/', '_'))
+                r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = tz_dir, tz_dir / 'vocab.csv', tz_dir / 'review_log.csv'
+                tz_prof = Path(directory) / ('prof-' + tz_name.replace('/', '_') + '.json')
+                tz_prof.write_text(json.dumps({'enabled_subjects': ['vocab'], 'timezone': tz_name, 'paths': {'vocab_dir': str(tz_dir)}}), encoding='utf-8')
+                in_j = Path(directory) / ('in-' + tz_name.replace('/', '_') + '.jsonl')
+                in_j.write_text(
+                    json.dumps({'word': 'audit', 'meaning': '审核'}) + '\n'
+                    + json.dumps({'word': 'pinned', 'meaning': '固定', 'added_date': '2026-01-05', 'next_review': '2026-01-05'}) + '\n',
+                    encoding='utf-8',
+                )
+                with patch.dict(r.os.environ, {'KAOYAN_PROFILE': str(tz_prof)}, clear=False), patch.object(r, '_utc_now', return_value=fixed_utc):
+                    r.cmd_upsert(argparse.Namespace(input=str(in_j), dry_run=False))
+                    r.apply_grades([dict(word='audit', result='mastered')])
+                    rows_tz = {x['word']: x for x in r.load_vocab()}
+                    logs_tz = r.load_log()
+                assert rows_tz['audit']['added_date'] == expected_day, (tz_name, rows_tz['audit'])
+                assert rows_tz['audit']['updated_date'] == expected_day, (tz_name, rows_tz['audit'])
+                assert rows_tz['audit']['next_review'] == expected_next, (tz_name, rows_tz['audit'])
+                assert rows_tz['pinned']['added_date'] == '2026-01-05'
+                assert logs_tz[0]['timestamp'].startswith(expected_day)
+                assert logs_tz[0]['session_id'] == f'{expected_day}-default'
         finally:
             r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = orig_dir, orig_vp, orig_lp
-    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing protection, empty error_type')
+    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing/header-only protection, empty error_type, timezone')
 
 
 if __name__ == '__main__':

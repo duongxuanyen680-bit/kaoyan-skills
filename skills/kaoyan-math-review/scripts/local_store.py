@@ -18,6 +18,7 @@ Usage:
     python -B scripts/local_store.py --score 2024 118 126 2026-10-11 --exam 数学二 --basis "选填 70/80，解答 48-56/70" [--real]
 """
 import argparse
+import copy
 import csv
 import hashlib
 import io
@@ -44,6 +45,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | Non
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -435,6 +443,20 @@ def _derived_inconsistencies(root: Path, snap: dict) -> list[str]:
     return issues
 
 
+def _normalize_report_ref(ref: str) -> str:
+    s = cell(ref).strip()
+    if s.startswith("local:"):
+        s = s[len("local:"):]
+    return s.replace("\\", "/").strip()
+
+
+def _report_ref_matches_filename(ref: str, filename: str) -> bool:
+    norm = _normalize_report_ref(ref)
+    if not norm or norm.startswith(("http://", "https://")):
+        return False
+    return norm == f"正文/报告/{filename}" or norm == filename or Path(norm).name == filename
+
+
 def check(root: Path, snap: dict, *, ignore_pending: bool = False) -> int:
     bad = 0
     if not ignore_pending and (root / ".manifest-pending.json").exists():
@@ -465,15 +487,53 @@ def check(root: Path, snap: dict, *, ignore_pending: bool = False) -> int:
         for r in t.get("rows", []):
             k = key(r)
             name = body_name(k)
-            if resolve_existing_body_path(root / "正文" / "错题", k, all_idents) is None:
+            bpath = resolve_existing_body_path(root / "正文" / "错题", k, all_idents)
+            if bpath is None:
                 print(f"缺正文：{t['name']} {cell(r.get('题目'))} → 正文/错题/{name}")
                 bad += 1
-            if cell(r.get("题干")) and resolve_existing_body_path(root / "正文" / "题干", k, all_idents) is None:
-                print(f"缺题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{name}")
+            else:
+                btext = bpath.read_text(encoding="utf-8-sig")
+                if not btext.strip():
+                    print(f"空正文：{t['name']} {cell(r.get('题目'))} → 正文/错题/{bpath.name}")
+                    bad += 1
+                else:
+                    body_dates = re.findall(r"(?m)^### 作答记录｜(\d{4}-\d{2}-\d{2})\b", btext)
+                    if body_dates:
+                        cnt_raw = cell(r.get("复盘次数")).strip()
+                        snap_cnt = int(cnt_raw) if cnt_raw.isdigit() else None
+                        if snap_cnt is not None and len(body_dates) > snap_cnt:
+                            print(
+                                f"正文与快照矛盾：{t['name']} {cell(r.get('题目'))} "
+                                f"正文含 {len(body_dates)} 段作答记录，但快照复盘次数为 {snap_cnt}"
+                            )
+                            bad += 1
+                        snap_last = cell(r.get("date:最近复盘:start")).strip()[:10]
+                        if snap_last and max(body_dates) > snap_last:
+                            print(
+                                f"正文与快照矛盾：{t['name']} {cell(r.get('题目'))} "
+                                f"正文最新作答日 {max(body_dates)} 晚于快照最近复盘日 {snap_last}"
+                            )
+                            bad += 1
+            spath = resolve_existing_body_path(root / "正文" / "题干", k, all_idents)
+            if cell(r.get("题干")):
+                if spath is None:
+                    print(f"缺题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{name}")
+                    bad += 1
+                else:
+                    stext = _norm_text(spath.read_text(encoding="utf-8-sig"))
+                    exp_stem = _norm_text(cell(r.get("题干")))
+                    if not stext:
+                        print(f"空题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{spath.name}")
+                        bad += 1
+                    elif stext != exp_stem:
+                        print(f"题干与快照不一致：{t['name']} {cell(r.get('题目'))} → 正文/题干/{spath.name}")
+                        bad += 1
+            elif spath is not None and not spath.read_text(encoding="utf-8-sig").strip():
+                print(f"空题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{spath.name}")
                 bad += 1
             rep = cell(r.get("最近报告"))
             if rep and not rep.startswith(("http://", "https://")):
-                rel_rep = rep[len("local:"):] if rep.startswith("local:") else rep
+                rel_rep = _normalize_report_ref(rep)
                 if not (root / rel_rep).exists() and not (root / "正文" / "报告" / Path(rel_rep).name).exists():
                     print(f"缺报告：{rep}")
                     bad += 1
@@ -617,6 +677,67 @@ def export_live(root: Path, output_path: Path, keys: list[str] | None, summary_i
     print(f"EXPORTED LIVE: rows={len(rows_out)} pages={len(pages_out)} path={output_path}")
 
 
+def _apply_row_and_report_updates(
+    snap_in: dict, items: list[dict], existing_loc_keys: dict[str, str], default_table: str
+) -> tuple[dict, list[tuple[str, str]]]:
+    """Return (updated_snap_copy, list of (old_legacy_report_name, new_hashed_report_name))."""
+    snap_out = copy.deepcopy(snap_in)
+    tables_out = {t["name"]: t for t in snap_out.get("tables", [])}
+    loc_out: dict[str, tuple[str, dict]] = {}
+    for tname, t in tables_out.items():
+        for r in t.get("rows", []):
+            loc_out[key(r)] = (tname, r)
+    migrated_reports: list[tuple[str, str]] = []
+    for item in items:
+        if item["kind"] in {"row", "transfer"}:
+            stable = item["stable"]
+            row = item["row"]
+            tname = existing_loc_keys.get(stable, default_table)
+            t = tables_out.setdefault(tname, {"name": tname, "rows": []})
+            if stable in loc_out and loc_out[stable][0] == tname:
+                target_row = loc_out[stable][1]
+                target_row.update({k: v for k, v in row.items() if not (k == "url" and not v)})
+            else:
+                new_r = dict(row)
+                t["rows"].append(new_r)
+                loc_out[stable] = (tname, new_r)
+        elif item["kind"] == "summary":
+            old_rp = item.get("old_report_path")
+            new_name = report_name(item["page_id"])
+            if old_rp is not None and old_rp.name != new_name:
+                migrated_reports.append((old_rp.name, new_name))
+    for old_name, new_name in migrated_reports:
+        for t in tables_out.values():
+            for r in t.get("rows", []):
+                if _report_ref_matches_filename(cell(r.get("最近报告")), old_name):
+                    r["最近报告"] = f"local:正文/报告/{new_name}"
+    snap_out["tables"] = [tables_out[n] for n in TABLES if n in tables_out]
+    return snap_out, migrated_reports
+
+
+def _file_sha256_or_none(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _check_derived_recovery_hashes(root: Path, pending_obj: dict) -> list[str]:
+    bef = pending_obj.get("before_derived_hashes")
+    exp = pending_obj.get("expected_derived_hashes")
+    if not isinstance(bef, dict) or not isinstance(exp, dict):
+        return []
+    issues: list[str] = []
+    for fn in sorted(set(bef) | set(exp)):
+        if fn == "索引.md":
+            # 索引.md link names can shift legitimately when legacy body files migrate.
+            continue
+        cur_h = _file_sha256_or_none(root / fn)
+        allowed = {bef.get(fn), exp.get(fn)}
+        if cur_h not in allowed:
+            issues.append(f"派生文件 {fn} 在中断后出现外部手工修改，已中止并保留现场")
+    return issues
+
+
 def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     content = {k: v for k, v in manifest.items() if k != "manifest_hash"}
@@ -628,6 +749,7 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
     with _store_lock(root):
         pending_path = root / ".manifest-pending.json"
         recovering_same = False
+        pending_obj: dict = {}
         if pending_path.is_file():
             try:
                 pending_obj = json.loads(pending_path.read_text(encoding="utf-8-sig"))
@@ -643,6 +765,12 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 )
                 raise SystemExit(2)
             recovering_same = True
+            derived_conflicts = _check_derived_recovery_hashes(root, pending_obj)
+            if derived_conflicts:
+                print("CONFLICT: 检测到中断后派生文件存在外部修改，已中止并保留现场：", file=sys.stderr)
+                for msg in derived_conflicts:
+                    print(f"  - {msg}", file=sys.stderr)
+                raise SystemExit(2)
 
         snap_path = root / "记录快照.json"
         snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
@@ -689,6 +817,13 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 exp_stem = _norm_text(cell(exp_props.get("题干") or exp_row.get("题干")))
 
                 cur_row_raw = existing_loc[stable][1] if stable in existing_loc else None
+                explicit_exams = {"数学一", "数学二", "数学三"}
+                if cur_row_raw is not None:
+                    old_ex = norm_exam(cur_row_raw.get("卷种")) if cell(cur_row_raw.get("卷种")) else ""
+                    new_ex = norm_exam(exp_row.get("卷种")) if cell(exp_row.get("卷种")) else ""
+                    if old_ex in explicit_exams and new_ex in explicit_exams and old_ex != new_ex:
+                        conflicts.append(f"{stable}（卷种冲突）：本地为 {old_ex}，清单为 {new_ex}；拒绝合并跨卷同号题")
+                        continue
                 cur_cmp = _norm_cmp_row(cur_row_raw, stable) if cur_row_raw is not None else None
                 cur_body_path = resolve_existing_body_path(body_dir, stable, all_idents)
                 cur_body = _norm_text(cur_body_path.read_text(encoding="utf-8-sig")) if cur_body_path else None
@@ -817,10 +952,29 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 print(f"  - {msg}", file=sys.stderr)
             raise SystemExit(2)
 
+        existing_loc_keys = {k: v[0] for k, v in existing_loc.items()}
         to_apply = [p for p in plans if p["action"] == "apply"]
         skipped = sum(1 for p in plans if p["action"] == "skip")
         if not to_apply:
             if recovering_same:
+                # Re-apply legacy report reference rewrites if any summary migrated before crash
+                summary_migrated = [
+                    p for p in plans
+                    if p.get("kind") == "summary"
+                    and any(
+                        _report_ref_matches_filename(cell(r.get("最近报告")), legacy_report_name(p["page_id"]))
+                        for t in snap.get("tables", [])
+                        for r in t.get("rows", [])
+                    )
+                    and legacy_report_name(p["page_id"]) != report_name(p["page_id"])
+                ]
+                for p in summary_migrated:
+                    old_n = legacy_report_name(p["page_id"])
+                    new_n = report_name(p["page_id"])
+                    for t in snap.get("tables", []):
+                        for r in t.get("rows", []):
+                            if _report_ref_matches_filename(cell(r.get("最近报告")), old_n):
+                                r["最近报告"] = f"local:正文/报告/{new_n}"
                 _write_store_snapshot(root, snap)
                 saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8-sig"))
                 bad = check(root, saved_snap, ignore_pending=True)
@@ -835,14 +989,31 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
             print(f"MANIFEST ALREADY APPLIED: skipped={skipped}")
             return
 
-        _atomic_write_text(
-            pending_path,
-            json.dumps(
-                {"manifest_hash": digest, "batch_id": manifest.get("batch_id", ""), "default_table": default_table},
-                ensure_ascii=False,
-                indent=2,
-            ) + "\n",
-        )
+        target_snap, migrated_reports = _apply_row_and_report_updates(snap, to_apply, existing_loc_keys, default_table)
+        if not recovering_same:
+            before_derived = _build_derived_files(root, snap)
+            expected_derived = _build_derived_files(root, target_snap)
+            all_derived_keys = sorted((set(before_derived) | set(expected_derived)) - {"索引.md"})
+            before_derived_hashes = {fn: _file_sha256_or_none(root / fn) for fn in all_derived_keys}
+            expected_derived_hashes = {
+                fn: hashlib.sha256(expected_derived[fn].encode("utf-8")).hexdigest()
+                for fn in all_derived_keys
+                if fn in expected_derived
+            }
+            _atomic_write_text(
+                pending_path,
+                json.dumps(
+                    {
+                        "manifest_hash": digest,
+                        "batch_id": manifest.get("batch_id", ""),
+                        "default_table": default_table,
+                        "before_derived_hashes": before_derived_hashes,
+                        "expected_derived_hashes": expected_derived_hashes,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ) + "\n",
+            )
 
         written_bodies: list[Path] = []
         written_stems: list[Path] = []
@@ -852,15 +1023,6 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
         for item in to_apply:
             if item["kind"] in {"row", "transfer"}:
                 stable = item["stable"]
-                row = item["row"]
-                tname = existing_loc[stable][0] if stable in existing_loc else default_table
-                t = tables.setdefault(tname, {"name": tname, "rows": []})
-                if stable in existing_loc and existing_loc[stable][0] == tname:
-                    target_row = existing_loc[stable][1]
-                    target_row.update({k: v for k, v in row.items() if not (k == "url" and not v)})
-                else:
-                    t["rows"].append(row)
-                    existing_loc[stable] = (tname, row)
                 bpath = body_dir / body_name(stable)
                 _atomic_write_text(bpath, item["body"] + "\n")
                 written_bodies.append(bpath)
@@ -882,22 +1044,28 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 if old_rp is not None and old_rp.resolve() != rpath.resolve():
                     superseded_legacy.append(old_rp)
 
-        snap["tables"] = [tables[n] for n in TABLES if n in tables]
+        snap = target_snap
         _write_store_snapshot(root, snap)
 
         for p in written_bodies + written_stems + written_reports:
             if not p.is_file() or p.stat().st_size == 0:
                 raise SystemExit(f"落盘读回失败：{p}")
+        for old_p in superseded_legacy:
+            if old_p.parent == report_dir and any(
+                _report_ref_matches_filename(cell(r.get("最近报告")), old_p.name)
+                for t in snap.get("tables", [])
+                for r in t.get("rows", [])
+            ):
+                continue
+            try:
+                old_p.unlink(missing_ok=True)
+            except OSError:
+                pass
         saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8-sig"))
         bad = check(root, saved_snap, ignore_pending=True)
         if bad:
             raise SystemExit(f"manifest 落盘后自检发现 {bad} 项问题")
         pending_path.unlink(missing_ok=True)
-        for old_p in superseded_legacy:
-            try:
-                old_p.unlink(missing_ok=True)
-            except OSError:
-                pass
         prefix = "MANIFEST RECOVERED" if recovering_same else "MANIFEST APPLIED"
         print(
             f"{prefix}: rows/transfers={len(written_bodies)} skipped={skipped} "
@@ -914,6 +1082,7 @@ def main():
     ap.add_argument("--target-table", choices=TABLES, default="数学错题复盘记录", help="--manifest 新建行的目标表")
     ap.add_argument("--table", action="append", default=[], help="表名=结果文件，可重复")
     ap.add_argument("--replace", action="store_true", help="整表替换本地记录（仅明确要求时）")
+    ap.add_argument("--allow-regression", action="store_true", help="允许 --table 合并回退复盘次数或最近复盘日期（仅明确迁移/回滚时）")
     ap.add_argument("--check", action="store_true", help="检查缺失的正文、题干、报告或命名碰撞")
     ap.add_argument("--score", nargs=4, metavar=("年份", "下限", "上限", "批改日期"), help="写入真题整卷估分")
     ap.add_argument("--exam", help="卷种：数学一 / 数学二 / 数学三 / 数学（默认读取 profile.json）")
@@ -924,7 +1093,8 @@ def main():
 
     root = Path(a.store_dir) if a.store_dir else _resolve_store_dir()
     if a.score:
-        set_score(root, a)
+        with _store_lock(root):
+            set_score(root, a)
         return
     if a.export_live:
         keys = a.keys.split(",") if a.keys is not None else None
@@ -935,16 +1105,15 @@ def main():
         apply_manifest(root, Path(a.manifest), a.target_table)
         return
 
-    snap_path = root / "记录快照.json"
-    snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
-    snap["scope"] = "local-only"
-
     if a.check:
+        snap_path = root / "记录快照.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
+        snap["scope"] = "local-only"
         raise SystemExit(1 if check(root, snap) else 0)
     if not a.table:
         raise SystemExit("需要 --manifest、--table、--score 或 --check")
 
-    tables = {t["name"]: t for t in snap.get("tables", [])}
+    import sys
     incoming: dict[str, list[dict]] = {}
     for spec in a.table:
         name, _, path = spec.partition("=")
@@ -952,24 +1121,70 @@ def main():
             raise SystemExit(f"未知表：{name}；可选：{', '.join(TABLES)}")
         incoming.setdefault(name, []).extend(load_rows(path))
 
-    for name, new in incoming.items():
-        t = tables.setdefault(name, {"name": name, "rows": []})
-        if a.replace:
-            t["rows"] = list({key(r): r for r in new}.values())
-        else:
-            by_key = {key(r): norm_row(r) for r in t["rows"]}
-            t["rows"] = list(by_key.values())
-            for r in new:
-                old = by_key.get(key(r))
-                if old is None:
-                    t["rows"].append(r)
-                    by_key[key(r)] = r
-                else:
-                    old.update({k: v for k, v in r.items() if not (k == "url" and not v)})
-        print(f"{name}: {'替换为' if a.replace else '合并后'} {len(t['rows'])} 条（本次 {len(new)} 条）")
+    with _store_lock(root):
+        if (root / ".manifest-pending.json").exists():
+            print(
+                "CONFLICT: 检测到未完成的 .manifest-pending.json 事务，拒绝执行 --table；请先用原 manifest 恢复。",
+                file=sys.stderr,
+            )
+            raise SystemExit(2)
+        snap_path = root / "记录快照.json"
+        snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
+        snap["scope"] = "local-only"
+        tables = {t["name"]: t for t in snap.get("tables", [])}
+        explicit_exams = {"数学一", "数学二", "数学三"}
 
-    snap["tables"] = [tables[n] for n in TABLES if n in tables]
-    _write_store_snapshot(root, snap)
+        if not a.replace and not a.allow_regression:
+            regressions: list[str] = []
+            for name, new in incoming.items():
+                existing_rows = {key(r): norm_row(r) for r in tables.get(name, {}).get("rows", [])}
+                for r in new:
+                    old = existing_rows.get(key(r))
+                    if old is None:
+                        continue
+                    old_cnt_s = cell(old.get("复盘次数")).strip()
+                    new_cnt_s = cell(r.get("复盘次数")).strip()
+                    old_cnt = int(old_cnt_s) if old_cnt_s.isdigit() else None
+                    new_cnt = int(new_cnt_s) if new_cnt_s.isdigit() else None
+                    old_last = cell(old.get("date:最近复盘:start")).strip()[:10]
+                    new_last = cell(r.get("date:最近复盘:start")).strip()[:10]
+                    old_ex = norm_exam(old.get("卷种")) if cell(old.get("卷种")) else ""
+                    new_ex = norm_exam(r.get("卷种")) if cell(r.get("卷种")) else ""
+                    lbl = f"{name} {cell(r.get('题目')) or key(r)}（{key(r)}）"
+                    if old_cnt is not None and (new_cnt is None or new_cnt < old_cnt):
+                        regressions.append(f"{lbl}：复盘次数倒退 {old_cnt} -> {new_cnt_s or '空'}")
+                    if old_last and (not new_last or new_last < old_last):
+                        regressions.append(f"{lbl}：最近复盘日期倒退 {old_last} -> {new_last or '空'}")
+                    if old_ex in explicit_exams and new_ex in explicit_exams and old_ex != new_ex:
+                        regressions.append(f"{lbl}：卷种冲突 {old_ex} -> {new_ex}")
+            if regressions:
+                print(
+                    "CONFLICT: --table 合并检测到进度回退或卷种冲突，已整批拒绝并保持原文件不变"
+                    "（日常更新请走 --manifest；确需人工回滚或迁移请显式传 --allow-regression 或 --replace）：",
+                    file=sys.stderr,
+                )
+                for msg in regressions:
+                    print(f"  - {msg}", file=sys.stderr)
+                raise SystemExit(2)
+
+        for name, new in incoming.items():
+            t = tables.setdefault(name, {"name": name, "rows": []})
+            if a.replace:
+                t["rows"] = list({key(r): r for r in new}.values())
+            else:
+                by_key = {key(r): norm_row(r) for r in t["rows"]}
+                t["rows"] = list(by_key.values())
+                for r in new:
+                    old = by_key.get(key(r))
+                    if old is None:
+                        t["rows"].append(r)
+                        by_key[key(r)] = r
+                    else:
+                        old.update({k: v for k, v in r.items() if not (k == "url" and not v)})
+            print(f"{name}: {'替换为' if a.replace else '合并后'} {len(t['rows'])} 条（本次 {len(new)} 条）")
+
+        snap["tables"] = [tables[n] for n in TABLES if n in tables]
+        _write_store_snapshot(root, snap)
 
 
 if __name__ == "__main__":

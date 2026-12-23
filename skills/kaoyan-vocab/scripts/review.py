@@ -13,9 +13,10 @@ import json
 import hashlib
 import shutil
 import os
+import re
 import sys
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, 
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -163,12 +171,55 @@ CORRECT_INTERVALS = {
 WRONG_INTERVAL_DAYS = 1
 
 
+def _resolve_tz(tz_name: str):
+    name = (tz_name or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+        return ZoneInfo(name)
+    except Exception:
+        pass
+    static = {
+        "UTC": 0, "ETC/UTC": 0, "GMT": 0,
+        "ASIA/SHANGHAI": 8, "ASIA/CHONGQING": 8, "ASIA/HONG_KONG": 8,
+        "ASIA/TAIPEI": 8, "ASIA/SINGAPORE": 8, "CST": 8,
+        "PACIFIC/KIRITIMATI": 14,
+    }
+    upper = name.upper()
+    if upper in static:
+        return timezone(timedelta(hours=static[upper]))
+    m = re.fullmatch(r"ETC/GMT([+-])(\d{1,2})", upper)
+    if m:
+        hrs = int(m.group(2)) * (-1 if m.group(1) == "+" else 1)
+        return timezone(timedelta(hours=hrs))
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", upper)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3) or "0")))
+    return None
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def now_dt() -> datetime:
+    loaded = _load_active_profile()
+    if loaded:
+        tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai")
+        tz = _resolve_tz(tz_name)
+        if tz is not None:
+            return _utc_now().astimezone(tz)
+    return _utc_now().astimezone()
+
+
 def today() -> date:
-    return date.today()
+    return now_dt().date()
 
 
 def now_iso() -> str:
-    return datetime.now().replace(microsecond=0).isoformat()
+    return now_dt().replace(tzinfo=None, microsecond=0).isoformat()
 
 
 def parse_date(value: str | None) -> date | None:
@@ -428,6 +479,16 @@ def cmd_init(_: argparse.Namespace) -> int:
     return 0
 
 
+def _first_log_counts(logs: list[dict[str, str]]) -> Counter[str]:
+    counts: Counter[str] = Counter()
+    for log in logs:
+        if log.get("phase") == "first":
+            w = normalize_word(log.get("word", ""))
+            if w:
+                counts[w] += 1
+    return counts
+
+
 def cmd_validate(_: argparse.Namespace) -> int:
     try:
         _assert_store_pair_intact(allow_uninitialized=False)
@@ -437,6 +498,7 @@ def cmd_validate(_: argparse.Namespace) -> int:
     errors: list[str] = []
     rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
     logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
+    first_counts = _first_log_counts(logs)
 
     seen: set[str] = set()
     for i, row in enumerate(rows, start=2):
@@ -456,7 +518,14 @@ def cmd_validate(_: argparse.Namespace) -> int:
         if row.get("updated_date") and parse_date(row.get("updated_date")) is None:
             errors.append(f"vocab.csv line {i}: invalid updated_date {row['updated_date']}")
         try:
-            int(row.get("review_count") or "0")
+            rc = int(row.get("review_count") or "0")
+            if rc < 0:
+                errors.append(f"vocab.csv line {i}: review_count cannot be negative")
+            elif key and first_counts[key] < rc:
+                errors.append(
+                    f"vocab.csv line {i}: word '{word}' has review_count={rc} but only {first_counts[key]} first-pass log(s); "
+                    "疑似日志丢失或仅剩表头，请恢复 review_log.csv（若为旧库无日志导入请先运行 migrate-v2 --seed-missing-logs）"
+                )
         except ValueError:
             errors.append(f"vocab.csv line {i}: review_count is not an integer")
         if "拼写" in split_values(row.get("error_types", ""), "|,;"):
@@ -482,7 +551,7 @@ def cmd_validate(_: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_migrate_v2(_: argparse.Namespace) -> int:
+def cmd_migrate_v2(args: argparse.Namespace) -> int:
     _assert_store_pair_intact(allow_uninitialized=False)
     rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
     logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
@@ -493,6 +562,31 @@ def cmd_migrate_v2(_: argparse.Namespace) -> int:
             row["error_types"] = "|".join(tag for tag in tags if tag != "拼写")
             row["updated_date"] = today().isoformat()
             spelling_tags_removed += 1
+
+    seeded_logs = 0
+    if getattr(args, "seed_missing_logs", False):
+        first_counts = _first_log_counts(logs)
+        ts_now = now_iso()
+        for row in rows:
+            key = normalize_word(row.get("word", ""))
+            try:
+                rc = int(row.get("review_count") or "0")
+            except ValueError:
+                continue
+            deficit = rc - first_counts[key]
+            for n in range(1, max(0, deficit) + 1):
+                logs.append({
+                    "timestamp": ts_now,
+                    "session_id": f"legacy-import-{n:02d}",
+                    "word": row["word"],
+                    "quiz_type": "meaning",
+                    "phase": "first",
+                    "result": "mastered",
+                    "user_answer": "",
+                    "expected": row.get("meaning", ""),
+                    "error_type": "",
+                })
+                seeded_logs += 1
 
     sessions_by_word: dict[str, set[str]] = {}
     for log in logs:
@@ -517,6 +611,7 @@ def cmd_migrate_v2(_: argparse.Namespace) -> int:
                 "log_rows": len(logs),
                 "spelling_tags_removed": spelling_tags_removed,
                 "review_counts_changed": review_counts_changed,
+                "seeded_logs": seeded_logs,
             },
             ensure_ascii=False,
         )
@@ -676,6 +771,7 @@ def apply_grades(records: list[dict[str, str]]) -> int:
         if len(by_word) != len(rows) or "" in by_word:
             raise ValueError("词库存在空词或重复词，请先检查")
         seen = {(log["session_id"], normalize_word(log["word"]), log["phase"]): log for log in logs}
+        first_counts = _first_log_counts(logs)
         messages = []
         allowed = {"word", "result", "session_id", "phase", "quiz_type", "answer", "expected", "error_type"}
         for raw in records:
@@ -684,6 +780,16 @@ def apply_grades(records: list[dict[str, str]]) -> int:
             key = normalize_word(raw.get("word", ""))
             if key not in by_word:
                 raise ValueError(f"未找到：{key}")
+            row = by_word[key]
+            try:
+                rc = int(row.get("review_count") or "0")
+            except ValueError as exc:
+                raise ValueError(f"{key}: review_count 不是整数") from exc
+            if rc > 0 and first_counts[key] < rc:
+                raise ValueError(
+                    f"{key}: 词表 review_count={rc} 大于日志首轮记录数（{first_counts[key]}），疑似日志丢失或为空表头；"
+                    "禁止直接评分以免重复计次。请先恢复 review_log.csv，若为旧库无日志导入请先运行 migrate-v2 --seed-missing-logs"
+                )
             result = canonical_result(raw.get("result", ""))
             session_id = raw.get("session_id", "").strip() or f"{today().isoformat()}-default"
             phase = raw.get("phase", "first")
@@ -701,6 +807,7 @@ def apply_grades(records: list[dict[str, str]]) -> int:
             if phase == "first":
                 row["level"] = next_level(old_level, result)
                 row["review_count"] = str(int(row.get("review_count") or "0") + 1)
+                first_counts[key] += 1
                 interval = CORRECT_INTERVALS[row["level"]] if result == "mastered" else WRONG_INTERVAL_DAYS
                 row["next_review"] = (today() + timedelta(days=interval)).isoformat()
                 row["updated_date"] = today().isoformat()
@@ -832,7 +939,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("init", help="create CSV data files if missing").set_defaults(func=cmd_init)
     sub.add_parser("validate", help="validate CSV data integrity").set_defaults(func=cmd_validate)
-    sub.add_parser("migrate-v2", help="normalize logs and remove obsolete spelling tags").set_defaults(func=cmd_migrate_v2)
+    mig = sub.add_parser("migrate-v2", help="normalize logs and remove obsolete spelling tags")
+    mig.add_argument("--seed-missing-logs", action="store_true", help="seed legacy baseline logs when review_count exceeds recorded first-pass logs")
+    mig.set_defaults(func=cmd_migrate_v2)
 
     upsert = sub.add_parser("upsert", help="add or merge JSONL word-card records")
     upsert.add_argument("--input", required=True, help="JSONL file containing word-card records")

@@ -31,6 +31,13 @@ def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | Non
         if explicit:
             raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
+    if "schema" in cfg and cfg["schema"] not in (None, ""):
+        if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
+            if explicit:
+                raise SystemExit(
+                    f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
+                )
+            return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
@@ -820,9 +827,9 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             prev_ts = latest_ts_by_qid.get(record["question_id"])
             if prev_ts is not None and rec_ts < prev_ts:
                 raise PoliticsError("历史作答时间早于同日已有记录，拒绝倒序覆盖；请按时间先后补录或单独核实")
+        if existing and record["attempt_type"] != "redo":
+            raise PoliticsError("该题已存在；确认是新一次作答后请使用 attempt_type=redo 并标明 redo_status，同批重试请沿用原 batch_id")
         if record["source_kind"] == "模拟题" and existing:
-            if record["attempt_type"] != "redo":
-                raise PoliticsError("模拟题已存在；确认是新一次作答后使用 redo，同批重试沿用 batch_id")
             if record["subject"] == "时政" and not (record["event_context"] or existing["event_context"]):
                 raise PoliticsError("时政题重做仍需保留已核实的对应事件")
         attempt_ids.add(record["attempt_id"])

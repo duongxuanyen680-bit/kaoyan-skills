@@ -527,6 +527,179 @@ def run():
     cb_bad_rm["questions"][0]["remove_deep_dive"] = True
     reject(lambda: r.gate(cb_bad_rm))
     checks.append("Issue #5.3: correction preserves omitted deep_dive and explicit removal warns in preview")
+
+    # Issue #5 follow-ups: CSV post-crash manual edit conflict, legacy report migration ref rewrite, empty body / mismatched stem
+    with test_directory() as tmp:
+        # FU-1: edit CSV after CSV replace fails -> retry exits 2 preserving edit
+        st_fu1 = tmp / "fu1-db"
+        b1, l1, k1 = fixture()
+        b1["questions"][0].update(
+            exam="数学二",
+            observation=observation("2026-09-08", outcome="卡住"),
+            prior_attempts=[], diagnosis=diagnosis(), diagnosis_confirmed=True,
+            mastery=r.D, recurrence=None, deep_dive="#### 题眼\n先找零点。",
+        )
+        l1["rows"][k1] = []
+        m1_p = tmp / "fu1-d1.json"
+        m1_p.write_text(json.dumps(r.build_manifest(b1, l1), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st_fu1, ["--manifest", str(m1_p)]).returncode == 0
+        lv2_p = tmp / "fu1-live.json"
+        assert _run_ls(st_fu1, ["--export-live", str(lv2_p)]).returncode == 0
+        b2, _, _ = fixture()
+        b2["batch_id"] = "fu1-d2"
+        b2["questions"][0].update(
+            exam="数学二",
+            observation=observation("2026-09-09", outcome="独立做对"),
+            prior_attempts=[observation("2026-09-08", outcome="卡住")],
+            mastery=r.B, recurrence="有所改善但未稳定",
+            history={"coverage_complete": True, "reason": "次日独立完成。", "references": [b2["questions"][0]["source"]["url"]]},
+        )
+        m2_p = tmp / "fu1-d2.json"
+        m2_p.write_text(json.dumps(r.build_manifest(b2, json.loads(lv2_p.read_text(encoding="utf-8"))), ensure_ascii=False), encoding="utf-8")
+        real_rep = ls_mod.os.replace
+        def _fail_csv(src, dst, _hit={"n": 0}):
+            if Path(dst).name == "数学错题复盘记录.csv" and _hit["n"] == 0:
+                _hit["n"] += 1
+                raise OSError("simulated csv lock")
+            return real_rep(src, dst)
+        try:
+            with _patch5.object(ls_mod.os, "replace", side_effect=_fail_csv):
+                ls_mod.apply_manifest(st_fu1, m2_p, "数学错题复盘记录")
+            raise AssertionError("expected csv replace failure")
+        except OSError:
+            pass
+        csv_p = st_fu1 / "数学错题复盘记录.csv"
+        csv_p.write_text(csv_p.read_text(encoding="utf-8").replace("求出导数后没有立即画符号表。", "中断后手工补充的诊断"), encoding="utf-8")
+        r_fu1 = _run_ls(st_fu1, ["--manifest", str(m2_p)])
+        assert r_fu1.returncode == 2 and "中断后手工补充的诊断" in csv_p.read_text(encoding="utf-8"), r_fu1.stdout + r_fu1.stderr
+
+        # FU-2: summary-only migration of legacy paper.md rewrites 最近报告 and passes final --check
+        st_fu2 = tmp / "fu2-db"
+        assert _run_ls(st_fu2, ["--manifest", str(m1_p)]).returncode == 0
+        (st_fu2 / "正文" / "报告").mkdir(parents=True, exist_ok=True)
+        (st_fu2 / "正文" / "报告" / "paper.md").write_text("旧报告正文。", encoding="utf-8")
+        snap2 = json.loads((st_fu2 / "记录快照.json").read_text(encoding="utf-8"))
+        snap2["tables"][0]["rows"][0]["最近报告"] = "local:正文/报告/paper.md"
+        ls_mod._write_store_snapshot(st_fu2, snap2)
+        assert _run_ls(st_fu2, ["--check"]).returncode == 0
+        lv_rep_p = tmp / "fu2-live-rep.json"
+        assert _run_ls(st_fu2, ["--export-live", str(lv_rep_p), "--summary-ids", "paper"]).returncode == 0
+        b_rep = {"protocol": r.BUNDLE_PROTOCOL, "batch_id": "fu2-rep", "questions": [], "summaries": [summary()], "transfers": []}
+        m_rep_p = tmp / "fu2-rep.json"
+        m_rep_p.write_text(json.dumps(r.build_manifest(b_rep, json.loads(lv_rep_p.read_text(encoding="utf-8"))), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st_fu2, ["--manifest", str(m_rep_p)]).returncode == 0
+        assert not (st_fu2 / "正文" / "报告" / "paper.md").exists()
+        assert _run_ls(st_fu2, ["--check"]).returncode == 0
+
+        # FU-3: 0-byte body and mismatched stem fail --check; appended handwritten note passes --check
+        st_fu3 = tmp / "fu3-db"
+        assert _run_ls(st_fu3, ["--manifest", str(m1_p)]).returncode == 0
+        bp3 = next((st_fu3 / "正文" / "错题").glob("*.md"))
+        sp3 = next((st_fu3 / "正文" / "题干").glob("*.md"))
+        orig_b3 = bp3.read_text(encoding="utf-8")
+        bp3.write_text(orig_b3 + "\n我的额外笔记。\n", encoding="utf-8")
+        assert _run_ls(st_fu3, ["--check"]).returncode == 0
+        bp3.write_bytes(b"")
+        chk_empty = _run_ls(st_fu3, ["--check"])
+        assert chk_empty.returncode != 0 and "空正文" in chk_empty.stdout, chk_empty.stdout
+        bp3.write_text(orig_b3, encoding="utf-8")
+        sp3.write_text("另一道题的题干。\n", encoding="utf-8")
+        chk_stem = _run_ls(st_fu3, ["--check"])
+        assert chk_stem.returncode != 0 and "题干与快照不一致" in chk_stem.stdout, chk_stem.stdout
+
+    # Issue #11: same source page/label with Math II then Math I rejected; disambiguated page_id succeeds
+    with test_directory() as tmp:
+        st11 = tmp / "issue11-db"
+        b_m2, l_m2, k_m2 = fixture()
+        b_m2["questions"][0].update(
+            exam="数学二", stem="求函数的单调区间。", prior_attempts=[],
+            observation=observation("2026-09-08", "卡住"),
+            diagnosis=diagnosis(), diagnosis_confirmed=True, mastery=r.D, recurrence=None,
+            deep_dive="#### 数二\n求导分区。",
+        )
+        l_m2["rows"][k_m2] = []
+        m_m2_p = tmp / "m2.json"
+        m_m2_p.write_text(json.dumps(r.build_manifest(b_m2, l_m2), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st11, ["--manifest", str(m_m2_p)]).returncode == 0
+        lv11_p = tmp / "live11.json"
+        assert _run_ls(st11, ["--export-live", str(lv11_p)]).returncode == 0
+        lv11 = json.loads(lv11_p.read_text(encoding="utf-8"))
+        b_m1, _, _ = fixture()
+        b_m1["batch_id"] = "m1-collide"
+        b_m1["questions"][0].update(
+            exam="数学一", stem="求新题的积分。", prior_attempts=[],
+            observation=observation("2026-09-09", "卡住"),
+            diagnosis=diagnosis(), diagnosis_confirmed=True, mastery=r.D, recurrence=None,
+            deep_dive="#### 新题\n分部积分。",
+        )
+        reject(lambda: r.build_manifest(b_m1, lv11))
+        # Empty prior_attempts on same-exam existing row also rejected
+        b_empty_prior = copy.deepcopy(b_m1)
+        b_empty_prior["questions"][0]["exam"] = "数学二"
+        reject(lambda: r.build_manifest(b_empty_prior, lv11))
+        # Legacy unknown-exam row with mismatched stem rejected
+        lv11_legacy = copy.deepcopy(lv11)
+        lv11_legacy["rows"][k_m2][0]["properties"]["卷种"] = "数学"
+        lv11_legacy["rows"][k_m2][0]["properties"]["复盘次数"] = 0
+        reject(lambda: r.build_manifest(b_m1, lv11_legacy))
+        # Disambiguated source.page_id allows both Math II and Math I to coexist cleanly
+        b_m1_ok = copy.deepcopy(b_m1)
+        b_m1_ok["questions"][0]["source"]["page_id"] = "source-m1"
+        lv11_ok_p = tmp / "live11-ok.json"
+        assert _run_ls(st11, ["--export-live", str(lv11_ok_p), "--keys", f"{k_m2},source-m1|第 1 题"]).returncode == 0
+        m_m1_p = tmp / "m1-ok.json"
+        m_m1_p.write_text(json.dumps(r.build_manifest(b_m1_ok, json.loads(lv11_ok_p.read_text(encoding="utf-8"))), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st11, ["--manifest", str(m_m1_p)]).returncode == 0
+        assert _run_ls(st11, ["--check"]).returncode == 0
+        rows11 = json.loads((st11 / "记录快照.json").read_text(encoding="utf-8"))["tables"][0]["rows"]
+        assert len(rows11) == 2 and {rw["卷种"] for rw in rows11} == {"数学一", "数学二"}
+
+    # Issue #12: --table rejects count/date regression atomically, blocks while pending, check detects body/snapshot mismatch
+    with test_directory() as tmp:
+        st12 = tmp / "issue12-db"
+        b1, l1, k1 = fixture()
+        b1["questions"][0].update(
+            exam="数学二", observation=observation("2026-09-08", "卡住"), prior_attempts=[],
+            diagnosis=diagnosis(), diagnosis_confirmed=True, mastery=r.D, recurrence=None,
+            deep_dive="#### 题眼\n先找零点。",
+        )
+        l1["rows"][k1] = []
+        m1_p = tmp / "d1.json"
+        m1_p.write_text(json.dumps(r.build_manifest(b1, l1), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st12, ["--manifest", str(m1_p)]).returncode == 0
+        old_rows = json.loads((st12 / "记录快照.json").read_text(encoding="utf-8"))["tables"][0]["rows"]
+        lv2_p = tmp / "lv2.json"
+        assert _run_ls(st12, ["--export-live", str(lv2_p)]).returncode == 0
+        b2, _, _ = fixture()
+        b2["batch_id"] = "d2"
+        b2["questions"][0].update(
+            exam="数学二", observation=observation("2026-09-09", "独立做对"),
+            prior_attempts=[observation("2026-09-08", "卡住")], mastery=r.B, recurrence="有所改善但未稳定",
+            history={"coverage_complete": True, "reason": "次日独立完成。", "references": [b2["questions"][0]["source"]["url"]]},
+        )
+        m2_p = tmp / "d2.json"
+        m2_p.write_text(json.dumps(r.build_manifest(b2, json.loads(lv2_p.read_text(encoding="utf-8"))), ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st12, ["--manifest", str(m2_p)]).returncode == 0
+        snap_before = (st12 / "记录快照.json").read_bytes()
+        # Mix 1 regressed row + 1 brand new row -> whole batch rejected, snapshot untouched
+        mixed_rows = old_rows + [{
+            "题目": "新题X", "题号": "99", "题目标识": "new|99", "卷种": "数学二",
+            "模块": "高等数学", "章节": "极限", "掌握等级": r.C, "复盘次数": "1",
+        }]
+        old_rows_p = tmp / "old-rows.json"
+        old_rows_p.write_text(json.dumps(mixed_rows, ensure_ascii=False), encoding="utf-8")
+        r_reg = _run_ls(st12, ["--table", f"数学错题复盘记录={old_rows_p}"])
+        assert r_reg.returncode == 2 and "倒退" in r_reg.stderr and (st12 / "记录快照.json").read_bytes() == snap_before
+        # Explicit --allow-regression permits intentional downgrade, and --check catches body(2) vs snapshot(1) contradiction
+        r_allow = _run_ls(st12, ["--table", f"数学错题复盘记录={old_rows_p}", "--allow-regression"])
+        assert r_allow.returncode == 0, r_allow.stdout + r_allow.stderr
+        chk_contra = _run_ls(st12, ["--check"])
+        assert chk_contra.returncode != 0 and "正文与快照矛盾" in chk_contra.stdout, chk_contra.stdout
+        # Pending transaction blocks --table
+        (st12 / ".manifest-pending.json").write_text('{"manifest_hash":"x"}', encoding="utf-8")
+        r_pend = _run_ls(st12, ["--table", f"数学错题复盘记录={old_rows_p}", "--allow-regression"])
+        assert r_pend.returncode == 2 and ".manifest-pending.json" in r_pend.stderr
+    checks.append("Issues #5-FU, #11, #12: CSV recovery conflict, legacy report rewrite, empty/stem/body check, exam collision guard, non-regressive --table")
     return {"status": "PASS", "count": len(checks), "checks": checks}
 
 
