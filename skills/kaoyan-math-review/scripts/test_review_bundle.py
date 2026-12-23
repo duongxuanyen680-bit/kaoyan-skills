@@ -700,8 +700,134 @@ def run():
         r_pend = _run_ls(st12, ["--table", f"数学错题复盘记录={old_rows_p}", "--allow-regression"])
         assert r_pend.returncode == 2 and ".manifest-pending.json" in r_pend.stderr
     checks.append("Issues #5-FU, #11, #12: CSV recovery conflict, legacy report rewrite, empty/stem/body check, exam collision guard, non-regressive --table")
+
+    # P0/P1 regressions: fail-closed manifest_hash, dead-PID stale lock recovery, cross-table duplicate guard,
+    # lazy KAOYAN_PROFILE, non-dict profile guard, Etc/GMT+12 timezone, --score validation, BOM JSON & escaped \$
+    with test_directory() as tmp:
+        def _run_ls_env(args, env_extra=None):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            if env_extra:
+                env.update(env_extra)
+            return subprocess.run(
+                [sys.executable, "-B", str(ls_path), *args],
+                env=env, capture_output=True, text=True, encoding="utf-8",
+            )
+
+        # 1. manifest_hash deleted / empty / wrong protocol rejected, tampered diagnosis NOT written
+        st_mh = tmp / "mh-db"
+        b_mh, l_mh, k_mh = fixture()
+        b_mh["questions"][0].update(
+            exam="数学二", observation=observation("2026-09-08", "卡住"), prior_attempts=[],
+            diagnosis=diagnosis(), diagnosis_confirmed=True, mastery=r.D, recurrence=None,
+            deep_dive="#### 题眼\n先找零点。",
+        )
+        l_mh["rows"][k_mh] = []
+        valid_mh = r.build_manifest(b_mh, l_mh)
+        for case_name, mut in (
+            ("deleted", lambda m: m.pop("manifest_hash", None)),
+            ("empty", lambda m: m.__setitem__("manifest_hash", "")),
+            ("bad_proto", lambda m: m.__setitem__("protocol", "bad-proto-v1")),
+        ):
+            tampered = copy.deepcopy(valid_mh)
+            tampered["operations"][0]["expected"]["properties"]["核心诊断"] = "被篡改的诊断内容"
+            mut(tampered)
+            tp = tmp / f"tampered-{case_name}.json"
+            tp.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+            res_mh = _run_ls_env(["--store-dir", str(st_mh), "--manifest", str(tp)])
+            assert res_mh.returncode != 0, f"{case_name} manifest should be rejected: {res_mh.stdout}"
+            assert not (st_mh / "记录快照.json").exists(), f"tampered {case_name} manifest wrote snapshot"
+
+        # 2. Stale .store.lock with dead PID 99999999 reclaimed cleanly and write succeeds
+        st_lk = tmp / "lock-db"
+        st_lk.mkdir(parents=True)
+        (st_lk / ".store.lock").write_text("99999999\n", encoding="utf-8")
+        res_lk = _run_ls_env([
+            "--store-dir", str(st_lk),
+            "--score", "2024", "110", "120", "2026-10-11", "--exam", "数学二", "--basis", "stale-lock-test",
+        ])
+        assert res_lk.returncode == 0, res_lk.stdout + res_lk.stderr
+        assert not (st_lk / ".store.lock").exists() and (st_lk / "真题估分.csv").is_file()
+
+        # 3. Cross-table duplicate 题目标识 (with normalized exam alias 数二 vs 数学二) rejected in --table
+        st_xd = tmp / "xdup-db"
+        r_xd1 = tmp / "xd1.json"
+        r_xd2 = tmp / "xd2.json"
+        r_xd1.write_text(json.dumps([{
+            "题目": "2024数二第1题", "题号": "1", "题目标识": "2024-m2|第1题", "卷种": "数二",
+            "模块": "高等数学", "章节": "极限", "掌握等级": r.C, "复盘次数": "1",
+        }], ensure_ascii=False), encoding="utf-8")
+        r_xd2.write_text(json.dumps([{
+            "题目": "2024数二第1题真题表", "题号": "1", "题目标识": "2024-m2|第1题", "卷种": "数学二",
+            "模块": "高等数学", "章节": "极限", "掌握等级": r.C, "复盘次数": "1",
+        }], ensure_ascii=False), encoding="utf-8")
+        assert _run_ls_env(["--store-dir", str(st_xd), "--table", f"数学错题复盘记录={r_xd1}"]).returncode == 0
+        snap_xd_before = (st_xd / "记录快照.json").read_bytes()
+        res_xd = _run_ls_env(["--store-dir", str(st_xd), "--table", f"数学真题错题复盘记录={r_xd2}"])
+        assert res_xd.returncode == 2 and "跨表重复" in res_xd.stderr, res_xd.stdout + res_xd.stderr
+        assert (st_xd / "记录快照.json").read_bytes() == snap_xd_before
+        assert not (st_xd / "数学真题错题复盘记录.csv").exists()
+
+        # 4. --help and --store-dir succeed even when KAOYAN_PROFILE points to a nonexistent file
+        stale_env = {"KAOYAN_PROFILE": str(tmp / "nonexistent-profile.json")}
+        res_help = _run_ls_env(["--help"], stale_env)
+        assert res_help.returncode == 0, res_help.stdout + res_help.stderr
+        st_exp = tmp / "explicit-store-db"
+        res_exp_tbl = _run_ls_env(["--store-dir", str(st_exp), "--table", f"数学错题复盘记录={r_xd1}"], stale_env)
+        assert res_exp_tbl.returncode == 0, res_exp_tbl.stdout + res_exp_tbl.stderr
+        res_exp_sc = _run_ls_env(["--store-dir", str(st_exp), "--score", "2025", "115", "125", "2026-10-12"], stale_env)
+        assert res_exp_sc.returncode == 0, res_exp_sc.stdout + res_exp_sc.stderr
+
+        # 5. Truthy non-dict profile.json (paths: ["bad"]) -> clean SystemExit, no AttributeError traceback
+        bad_prof = tmp / "bad-profile.json"
+        bad_prof.write_text(json.dumps({"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]}), encoding="utf-8")
+        res_bp = _run_ls_env(["--check"], {"KAOYAN_PROFILE": str(bad_prof)})
+        assert res_bp.returncode != 0 and "Traceback" not in res_bp.stderr and "AttributeError" not in res_bp.stderr, res_bp.stderr
+
+        # 6. _now_iso() respects Etc/GMT+12 timezone
+        tz_prof = tmp / "tz-profile.json"
+        tz_prof.write_text(json.dumps({"schema": "kaoyan-skills-profile-v1", "timezone": "Etc/GMT+12", "paths": {"math_dir": "./math"}}), encoding="utf-8")
+        with _patch5.dict(os.environ, {"KAOYAN_PROFILE": str(tz_prof)}):
+            iso_val = ls_mod._now_iso()
+            assert iso_val.endswith("-12:00"), f"expected -12:00 for Etc/GMT+12, got {iso_val}"
+
+        # 7. --score validation rejects NOT_YEAR, non-numeric scores, NaN, invalid date cleanly without traceback
+        st_sc = tmp / "score-bad-db"
+        for bad_sc in (
+            ["NOT_YEAR", "110", "120", "2026-10-11"],
+            ["2024", "abc", "120", "2026-10-11"],
+            ["2024", "NaN", "120", "2026-10-11"],
+            ["2024", "130", "120", "2026-10-11"],
+            ["2024", "110", "120", "2026-02-30"],
+        ):
+            r_bad_sc = _run_ls_env(["--store-dir", str(st_sc), "--score", *bad_sc, "--exam", "数学二"])
+            assert r_bad_sc.returncode != 0 and "Traceback" not in r_bad_sc.stderr, (bad_sc, r_bad_sc.stderr)
+        assert not (st_sc / "真题估分.csv").exists()
+
+        # 8. review_bundle.py reads UTF-8 BOM JSON and accepts escaped \$100 in stem
+        bom_batch = copy.deepcopy(batch)
+        bom_batch["questions"][0]["stem"] = "某商品定价为 \\$100，按折扣 $x$ 出售，求利润最大值。"
+        bom_path = tmp / "bom-bundle.json"
+        bom_path.write_text(json.dumps(bom_batch, ensure_ascii=False), encoding="utf-8-sig")
+        assert bom_path.read_bytes().startswith(b"\xef\xbb\xbf")
+        res_bom = subprocess.run(
+            [sys.executable, "-B", str(Path(r.__file__)), "gate", str(bom_path)],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert res_bom.returncode == 0, res_bom.stdout + res_bom.stderr
+        esc_errs = []
+        r.validate_math_markdown("某商品定价为 \\$100。", "stem", esc_errs)
+        assert not esc_errs, esc_errs
+        unesc_errs = []
+        r.validate_math_markdown("某商品定价为 $100。", "stem", unesc_errs)
+        assert unesc_errs, "unclosed $100 must still fail"
+    checks.append("P0/P1 hardening: fail-closed manifest_hash, dead-PID lock reclaim, cross-table duplicate guard, lazy profile, non-dict profile, Etc/GMT+12, score validation, BOM JSON & escaped \\$")
     return {"status": "PASS", "count": len(checks), "checks": checks}
 
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8")
     print(json.dumps(run(), ensure_ascii=False, indent=2))

@@ -52,7 +52,7 @@ class ValidationError(Exception):
 
 def load_json(path: str | Path) -> dict[str, Any]:
     try:
-        value = json.loads(Path(path).read_text(encoding="utf-8"))
+        value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ValidationError([f"cannot read JSON {path}: {exc}"]) from exc
     if not isinstance(value, dict):
@@ -61,7 +61,7 @@ def load_json(path: str | Path) -> dict[str, Any]:
 
 def dump_json(path: str | Path, value: Any) -> None:
     Path(path).write_text(
-        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+        json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n"
     )
 
 def sha256_text(value: str) -> str:
@@ -92,19 +92,37 @@ def validate_visible_purity(text: str, where: str, errors: list[str]) -> None:
         if re.search(pattern, visible):
             errors.append(f"{where} exposes {label}")
 
+def _is_escaped(text: str, pos: int) -> bool:
+    bs = 0
+    i = pos - 1
+    while i >= 0 and text[i] == "\\":
+        bs += 1
+        i -= 1
+    return (bs % 2) == 1
+
+def _find_unescaped(text: str, needle: str, start: int) -> int:
+    pos = start
+    while True:
+        idx = text.find(needle, pos)
+        if idx < 0:
+            return -1
+        if not _is_escaped(text, idx):
+            return idx
+        pos = idx + 1
+
 def math_spans(text: str, where: str, errors: list[str]) -> list[tuple[int, int, str]]:
     spans: list[tuple[int, int, str]] = []
     index = 0
     while index < len(text):
-        if text.startswith("$$", index):
-            end = text.find("$$", index + 2)
+        if text.startswith("$$", index) and not _is_escaped(text, index):
+            end = _find_unescaped(text, "$$", index + 2)
             if end < 0:
                 errors.append(f"{where} has an unclosed display-math delimiter")
                 return spans
             spans.append((index, end + 2, text[index + 2 : end]))
             index = end + 2
-        elif text[index] == "$":
-            end = text.find("$", index + 1)
+        elif text[index] == "$" and not _is_escaped(text, index):
+            end = _find_unescaped(text, "$", index + 1)
             if end < 0:
                 errors.append(f"{where} has an unclosed inline-math delimiter")
                 return spans
@@ -702,6 +720,9 @@ def reconcile(manifest, actual):
 
 
 def main(argv=None):
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for command in ("gate", "validate"):
@@ -734,7 +755,7 @@ def main(argv=None):
         output = getattr(args, "output", None)
         if output:
             if isinstance(result, str):
-                Path(output).write_text(result + "\n", encoding="utf-8")
+                Path(output).write_text(result + "\n", encoding="utf-8", newline="\n")
             else:
                 dump_json(output, result)
             print("READY " + args.command)

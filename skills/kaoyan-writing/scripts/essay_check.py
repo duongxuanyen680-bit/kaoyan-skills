@@ -4,6 +4,7 @@ Usage: python -X utf8 essay_check.py <file> --part A|B [--exam en1|en2]
 """
 import argparse
 import re
+import sys
 
 WORD = re.compile(r"[A-Za-z0-9]+(?:['’\-][A-Za-z0-9]+)*")
 # Lines that are not counted in Part A: salutation, title, sign-off, signature, date.
@@ -24,12 +25,16 @@ STRUCTURES = {
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("file")
     ap.add_argument("--part", choices=["A", "B"], required=True)
     ap.add_argument("--exam", choices=["en1", "en2"], default="en1")
     a = ap.parse_args()
-    text = open(a.file, encoding="utf-8-sig").read()
+    with open(a.file, encoding="utf-8-sig") as f:
+        text = f.read()
 
     paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
     body = []

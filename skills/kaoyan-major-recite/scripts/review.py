@@ -1,15 +1,22 @@
 """Pure-local spaced-repetition ledger for Kaoyan major-course recitation. Stdlib only."""
+from __future__ import annotations
+
 import argparse
+import contextlib
 import copy
+import ctypes
 import hashlib
 import json
 import math
 import os
-from pathlib import Path
+import re
 import shutil
 import sys
 import tempfile
-from datetime import date, timedelta
+import time
+from datetime import date, timedelta, timezone
+from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 RATINGS = {"熟练": 0, "模糊": 1, "有问题": 2, "忘记": 3}
@@ -18,37 +25,232 @@ STATES = {"未开始", "待复习", "待核对", "暂停"}
 STRUCT_FIELDS = ("exam_code", "source", "year", "paper", "question_no", "subquestion")
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
+
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
 
 
 def _load_active_profile():
@@ -116,9 +318,6 @@ def _profile_defaults():
     if not (type(minutes) in (int, float) and math.isfinite(minutes) and minutes > 0):
         minutes = 30
     return intervals, minutes
-
-
-DEFAULT_STORE = _resolve_store_path(allow_missing_path=True)
 
 
 def require(ok, message):
@@ -553,38 +752,25 @@ def run(path, request):
     if mutating:
         path.parent.mkdir(parents=True, exist_ok=True)
     lock = path.with_suffix(path.suffix + ".lock")
-    locked = False
-    try:
-        if mutating:
-            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.close(fd)
-            locked = True
+    ctx = _file_lock(lock, timeout=15.0) if mutating else contextlib.nullcontext()
+    with ctx:
         store = json.loads(path.read_text(encoding="utf-8-sig")) if path.exists() else fresh()
+        require(isinstance(store, dict), "存储文件根节点必须是 JSON 对象")
         require(store.get("schema") == 1, "不支持的数据版本")
         before = copy.deepcopy(store)
         result = execute(store, request)
         if mutating and store != before:
-            temporary = None
-            try:
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
-                                                 prefix=path.name + ".", suffix=".tmp", delete=False) as out:
-                    temporary = out.name
-                    json.dump(store, out, ensure_ascii=False, separators=(",", ":"))
-                    out.flush()
-                    os.fsync(out.fileno())
-                if path.exists():
-                    shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
-                os.replace(temporary, path)
-            finally:
-                if temporary and os.path.exists(temporary):
-                    os.unlink(temporary)
+            payload = json.dumps(store, ensure_ascii=False, separators=(",", ":"))
+            if path.exists():
+                shutil.copy2(path, path.with_suffix(path.suffix + ".bak"))
+            _atomic_write_text(path, payload, encoding="utf-8")
         return result
-    finally:
-        if locked:
-            lock.unlink()
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--store", default=None)
     parser.add_argument("--input", required=True, help="UTF-8 request JSON file, or - for stdin")
@@ -593,7 +779,7 @@ def main():
         store_path = args.store if args.store else _resolve_store_path()
         request = json.load(sys.stdin) if args.input == "-" else json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
         print(json.dumps(run(store_path, request), ensure_ascii=False, separators=(",", ":")))
-    except (ValueError, KeyError, TypeError, OSError) as error:
+    except (ValueError, KeyError, TypeError, OSError, UnicodeDecodeError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1
     return 0

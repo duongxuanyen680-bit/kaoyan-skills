@@ -258,7 +258,58 @@ def main():
         sup_b = r.run(sup_store, {"op": "inspect", "ids": [pb]})[0]["summary"]
         assert sup_a["version_reviews"] == 0 and sup_a["review_count"] == 0, sup_a
         assert sup_b["version_reviews"] == 1 and sup_b["review_count"] == 1, sup_b
-    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/supersedes-inherit/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
+
+        # Stale .lock containing dead PID 99999999 reclaimed automatically
+        stale_store = Path(directory) / "stale-lock.json"
+        stale_lock = stale_store.with_suffix(stale_store.suffix + ".lock")
+        stale_lock.write_text(json.dumps({"pid": 99999999, "created": 0}) + "\n", encoding="utf-8")
+        res_stale = r.run(stale_store, {"op": "upsert", "date": "2026-10-01", "questions": [
+            {"source_page": "p", "source_key": "stale1", "title": "陈旧锁测试", "chapter": "c", "kind": "简答/论述", "question": "q", "answer": "a"},
+        ]})
+        assert res_stale["count"] == 1 and not stale_lock.exists()
+
+        # Store JSON containing [] or null produces a clean error (no AttributeError traceback)
+        import os
+        import subprocess
+        import sys
+        script = Path(__file__).with_name("review.py")
+        base_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+        base_env["PYTHONUTF8"] = "1"
+        for bad_name, bad_content in (("list-store.json", "[]"), ("null-store.json", "null")):
+            bad_store = Path(directory) / bad_name
+            bad_store.write_text(bad_content, encoding="utf-8")
+            rejects(lambda bs=bad_store: r.run(bs, {"op": "inspect"}))
+            req_f = Path(directory) / "inspect-req.json"
+            req_f.write_text('{"op":"inspect"}', encoding="utf-8")
+            cli_r = subprocess.run(
+                [sys.executable, "-B", str(script), "--store", str(bad_store), "--input", str(req_f)],
+                env=base_env, capture_output=True, text=True, encoding="utf-8",
+            )
+            assert cli_r.returncode == 1 and "AttributeError" not in cli_r.stderr and "Traceback" not in cli_r.stderr, cli_r.stderr
+            err_obj = json.loads(cli_r.stderr)
+            assert "error" in err_obj, err_obj
+
+        # --help under bad KAOYAN_PROFILE succeeds
+        hr = subprocess.run(
+            [sys.executable, "-B", str(script), "--help"],
+            env=dict(base_env, KAOYAN_PROFILE=str(Path(directory) / "missing-prof.json")),
+            capture_output=True, text=True, encoding="utf-8",
+        )
+        assert hr.returncode == 0, hr.stderr
+
+        # Non-dict profile.json and truthy non-dict paths rejected cleanly without AttributeError
+        req_f = Path(directory) / "inspect-req.json"
+        req_f.write_text('{"op":"inspect"}', encoding="utf-8")
+        for idx, payload in enumerate(([], {"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]})):
+            bp = Path(directory) / f"bad-major-prof-{idx}.json"
+            bp.write_text(json.dumps(payload), encoding="utf-8")
+            pr = subprocess.run(
+                [sys.executable, "-B", str(script), "--input", str(req_f)],
+                env=dict(base_env, KAOYAN_PROFILE=str(bp)),
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            assert pr.returncode != 0 and "AttributeError" not in pr.stderr, pr.stderr
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/supersedes-inherit/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack, stale-lock/list-store/profile")
 
 
 if __name__ == "__main__":

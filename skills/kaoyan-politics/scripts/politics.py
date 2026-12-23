@@ -4,53 +4,254 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import ctypes
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import sys
+import tempfile
+import time
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_ROOT = SKILL_ROOT / "data"
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
+
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
@@ -108,14 +309,48 @@ def _resolve_data_root() -> Path:
     return DEFAULT_DATA_ROOT
 
 
-DATA_ROOT = _resolve_data_root()
-DATA_DIR = DATA_ROOT / "data"
-INBOX_DIR = DATA_ROOT / "inbox"
-PROCESSED_DIR = DATA_ROOT / "processed"
-CONFIG_PATH = DATA_ROOT / "config.json"
-QUESTIONS_PATH = DATA_DIR / "questions.csv"
-ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
-MAP_PATH = DATA_DIR / "chapter-map.csv"
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _local_tz():
+    loaded = _load_active_profile()
+    tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai") if loaded else "Asia/Shanghai"
+    return _resolve_tz(tz_name) or _resolve_tz("Asia/Shanghai") or timezone(timedelta(hours=8))
+
+
+def _today_local() -> date:
+    return _utc_now().astimezone(_local_tz()).date()
+
+
+DATA_ROOT: Path | None = None
+DATA_DIR: Path | None = None
+INBOX_DIR: Path | None = None
+PROCESSED_DIR: Path | None = None
+CONFIG_PATH: Path | None = None
+QUESTIONS_PATH: Path | None = None
+ATTEMPTS_PATH: Path | None = None
+MAP_PATH: Path | None = None
+
+
+def _ensure_paths() -> None:
+    global DATA_ROOT, DATA_DIR, INBOX_DIR, PROCESSED_DIR, CONFIG_PATH, QUESTIONS_PATH, ATTEMPTS_PATH, MAP_PATH
+    if DATA_ROOT is None:
+        DATA_ROOT = _resolve_data_root()
+    if DATA_DIR is None:
+        DATA_DIR = DATA_ROOT / "data"
+    if INBOX_DIR is None:
+        INBOX_DIR = DATA_ROOT / "inbox"
+    if PROCESSED_DIR is None:
+        PROCESSED_DIR = DATA_ROOT / "processed"
+    if CONFIG_PATH is None:
+        CONFIG_PATH = DATA_ROOT / "config.json"
+    if QUESTIONS_PATH is None:
+        QUESTIONS_PATH = DATA_DIR / "questions.csv"
+    if ATTEMPTS_PATH is None:
+        ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
+    if MAP_PATH is None:
+        MAP_PATH = DATA_DIR / "chapter-map.csv"
 
 DEFAULT_CONFIG = {
     "source_version": "custom",
@@ -255,6 +490,7 @@ def sha256_file(path: Path) -> str:
 
 
 def load_config() -> dict:
+    _ensure_paths()
     if not CONFIG_PATH.exists():
         raise PoliticsError(f"缺少配置文件，请先运行 init：{CONFIG_PATH}")
     try:
@@ -267,17 +503,24 @@ def load_config() -> dict:
     return config
 
 
+def _format_csv(rows: list[dict[str, object]], fields: list[str]) -> str:
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return buf.getvalue()
+
+
 def write_json_if_missing(path: Path, value: dict) -> None:
     if path.exists():
         return
-    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def ensure_csv(path: Path, fields: list[str]) -> None:
     if path.exists():
         return
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        csv.DictWriter(handle, fieldnames=fields).writeheader()
+    _atomic_write_text(path, _format_csv([], fields), encoding="utf-8")
 
 
 def read_csv_strict(path: Path, fields: list[str]) -> list[dict[str, str]]:
@@ -308,25 +551,36 @@ def read_csv_strict(path: Path, fields: list[str]) -> list[dict[str, str]]:
         return rows
 
 
-def write_csv_to(path: Path, rows: list[dict[str, object]], fields: list[str]) -> None:
-    with path.open("w", encoding="utf-8", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+def _write_temp_csv(target: Path, rows: list[dict[str, object]], fields: list[str]) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    content = _format_csv(rows, fields)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return tmp_path
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def write_two_csv_atomic(
     questions: list[dict[str, object]], attempts: list[dict[str, object]]
 ) -> None:
-    q_tmp = QUESTIONS_PATH.with_name(QUESTIONS_PATH.name + ".tmp")
-    a_tmp = ATTEMPTS_PATH.with_name(ATTEMPTS_PATH.name + ".tmp")
+    _ensure_paths()
     q_old = QUESTIONS_PATH.read_bytes() if QUESTIONS_PATH.exists() else None
     a_old = ATTEMPTS_PATH.read_bytes() if ATTEMPTS_PATH.exists() else None
-    write_csv_to(q_tmp, questions, QUESTIONS_FIELDS)
-    write_csv_to(a_tmp, attempts, ATTEMPTS_FIELDS)
+    q_tmp = _write_temp_csv(QUESTIONS_PATH, questions, QUESTIONS_FIELDS)
+    a_tmp: Path | None = None
     try:
+        a_tmp = _write_temp_csv(ATTEMPTS_PATH, attempts, ATTEMPTS_FIELDS)
         os.replace(q_tmp, QUESTIONS_PATH)
+        q_tmp = None
         os.replace(a_tmp, ATTEMPTS_PATH)
+        a_tmp = None
     except Exception:
         if q_old is None:
             QUESTIONS_PATH.unlink(missing_ok=True)
@@ -336,28 +590,30 @@ def write_two_csv_atomic(
             ATTEMPTS_PATH.unlink(missing_ok=True)
         else:
             ATTEMPTS_PATH.write_bytes(a_old)
-        q_tmp.unlink(missing_ok=True)
-        a_tmp.unlink(missing_ok=True)
+        if q_tmp is not None:
+            q_tmp.unlink(missing_ok=True)
+        if a_tmp is not None:
+            a_tmp.unlink(missing_ok=True)
         raise
 
 
 def write_single_csv_atomic(
     path: Path, rows: list[dict[str, object]], fields: list[str]
 ) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    write_csv_to(tmp, rows, fields)
-    os.replace(tmp, path)
+    _atomic_write_text(path, _format_csv(rows, fields), encoding="utf-8")
 
 
 def cmd_init(_args: argparse.Namespace) -> int:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    INBOX_DIR.mkdir(parents=True, exist_ok=True)
-    (INBOX_DIR / "模拟题错题").mkdir(exist_ok=True)
-    PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
-    write_json_if_missing(CONFIG_PATH, DEFAULT_CONFIG)
-    ensure_csv(QUESTIONS_PATH, QUESTIONS_FIELDS)
-    ensure_csv(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
-    ensure_csv(MAP_PATH, MAP_FIELDS)
+    _ensure_paths()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        INBOX_DIR.mkdir(parents=True, exist_ok=True)
+        (INBOX_DIR / "模拟题错题").mkdir(exist_ok=True)
+        PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
+        write_json_if_missing(CONFIG_PATH, DEFAULT_CONFIG)
+        ensure_csv(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        ensure_csv(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        ensure_csv(MAP_PATH, MAP_FIELDS)
     print(f"已初始化：{DATA_ROOT}")
     print(f"  inbox：{INBOX_DIR}")
     print(f"  processed：{PROCESSED_DIR}")
@@ -368,23 +624,25 @@ def cmd_init(_args: argparse.Namespace) -> int:
 
 
 def cmd_migrate(_args: argparse.Namespace) -> int:
-    questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
-    attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
-    for row in questions:
-        if row.get("source_kind") == "肖1000" and row.get("source") != "肖1000":
-            row["source_kind"] = "习题集"
-    legacy = False
-    for path, fields in ((QUESTIONS_PATH, QUESTIONS_FIELDS), (ATTEMPTS_PATH, ATTEMPTS_FIELDS)):
-        with path.open(encoding="utf-8-sig", newline="") as handle:
-            legacy |= next(csv.reader(handle)) != fields
-    if legacy:
-        backup = DATA_DIR / ("pre-mock-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
-        backup.mkdir()
-        for path in (QUESTIONS_PATH, ATTEMPTS_PATH):
-            shutil.copy2(path, backup / path.name)
-        write_two_csv_atomic(questions, attempts)
-        print(f"已备份并扩展表头：{backup}")
-    (INBOX_DIR / "模拟题错题").mkdir(exist_ok=True)
+    _ensure_paths()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        for row in questions:
+            if row.get("source_kind") == "肖1000" and row.get("source") != "肖1000":
+                row["source_kind"] = "习题集"
+        legacy = False
+        for path, fields in ((QUESTIONS_PATH, QUESTIONS_FIELDS), (ATTEMPTS_PATH, ATTEMPTS_FIELDS)):
+            with path.open(encoding="utf-8-sig", newline="") as handle:
+                legacy |= next(csv.reader(handle)) != fields
+        if legacy:
+            backup = DATA_DIR / ("pre-mock-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+            backup.mkdir()
+            for path in (QUESTIONS_PATH, ATTEMPTS_PATH):
+                shutil.copy2(path, backup / path.name)
+            write_two_csv_atomic(questions, attempts)
+            print(f"已备份并扩展表头：{backup}")
+        (INBOX_DIR / "模拟题错题").mkdir(exist_ok=True)
     print(f"兼容准备完成：questions={len(questions)} attempts={len(attempts)}")
     return 0
 
@@ -500,10 +758,12 @@ def compile_map(config: dict, source_csv: Path) -> tuple[list[dict[str, object]]
 
 
 def cmd_build_map(args: argparse.Namespace) -> int:
-    config = load_config()
-    source_csv = Path(args.source or config["mapping_source_csv"])
-    output, manifest_hash = compile_map(config, source_csv)
-    write_single_csv_atomic(MAP_PATH, output, MAP_FIELDS)
+    _ensure_paths()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        config = load_config()
+        source_csv = Path(args.source or config["mapping_source_csv"])
+        output, manifest_hash = compile_map(config, source_csv)
+        write_single_csv_atomic(MAP_PATH, output, MAP_FIELDS)
     key_counts = Counter(
         (row["subject"], row["mapped_chapter"], row["qtype"], row["question_no"])
         for row in output
@@ -531,6 +791,9 @@ def chapter_matches(query: str, mapped: str) -> bool:
 
 
 def cmd_lookup(args: argparse.Namespace) -> int:
+    _ensure_paths()
+    if args.number <= 0:
+        raise PoliticsError("--number 必须大于 0")
     rows = read_csv_strict(MAP_PATH, MAP_FIELDS)
     base = [
         row
@@ -687,10 +950,13 @@ def normalize_record(record: dict) -> dict[str, str]:
         raise PoliticsError("模拟题必须保存答案依据、确认错因证据及识别信号 analysis")
     if mock and subject == "时政" and attempt_type == "initial" and not event_context:
         raise PoliticsError("时政题必须明确对应事件、时间、主体、所考事实或理论联系及核验来源 event_context")
+    raw_qno = record.get("question_no")
+    if isinstance(raw_qno, (bool, float)):
+        raise PoliticsError(f"question_no 必须为正整数：{raw_qno}")
     try:
-        question_no = int(record.get("question_no"))
+        question_no = int(raw_qno)
     except (TypeError, ValueError) as exc:
-        raise PoliticsError(f"question_no 必须为正整数：{record.get('question_no')}") from exc
+        raise PoliticsError(f"question_no 必须为正整数：{raw_qno}") from exc
     if question_no <= 0:
         raise PoliticsError(f"question_no 必须为正整数：{question_no}")
     validate_answer_pattern(qtype, performance, my_answer, correct_answer)
@@ -783,141 +1049,145 @@ def load_jsonl(path: Path) -> list[dict]:
     return records
 
 
-def _ts_sort_key(ts_str: str) -> datetime:
+def _ts_sort_key(ts_str: str, local_tz=None) -> datetime:
     dt = parse_iso_timestamp(ts_str)
     if dt.tzinfo is not None:
         return dt.astimezone(timezone.utc)
-    return dt.replace(tzinfo=timezone.utc)
+    tz = local_tz if local_tz is not None else _local_tz()
+    return dt.replace(tzinfo=tz).astimezone(timezone.utc)
 
 
 def cmd_upsert(args: argparse.Namespace) -> int:
+    _ensure_paths()
     records = load_jsonl(Path(args.input))
-    questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
-    attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
-    question_by_id = {row["question_id"]: row for row in questions}
-    if len(question_by_id) != len(questions):
-        raise PoliticsError("questions.csv 存在重复 question_id，请先运行 validate 并修复")
-    attempt_ids = {row["attempt_id"] for row in attempts}
-    latest_ts_by_qid: dict[str, datetime] = {}
-    for a_row in attempts:
-        try:
-            ts_dt = _ts_sort_key(a_row["timestamp"])
-        except PoliticsError:
-            continue
-        qid = a_row["question_id"]
-        if qid not in latest_ts_by_qid or ts_dt > latest_ts_by_qid[qid]:
-            latest_ts_by_qid[qid] = ts_dt
-    new_attempts = 0
-    created = 0
-    updated = 0
-    skipped = 0
-    for record in records:
-        if record["attempt_id"] in attempt_ids:
-            skipped += 1
-            continue
-        existing = question_by_id.get(record["question_id"])
-        if record["attempt_type"] == "redo" and existing is None:
-            raise PoliticsError(f"重做找不到原题：{record['question_id']}")
-        if existing:
-            rec_ts = _ts_sort_key(record["timestamp"])
-            if record["seen_date"] < existing["last_seen"]:
-                raise PoliticsError("历史作答日期早于当前最新状态，拒绝倒序覆盖；请按时间先后补录或单独核实")
-            if existing["last_redo_date"] and record["seen_date"] < existing["last_redo_date"]:
-                raise PoliticsError("历史作答日期早于最近重做日期，拒绝倒序覆盖；请按时间先后补录或单独核实")
-            prev_ts = latest_ts_by_qid.get(record["question_id"])
-            if prev_ts is not None and rec_ts < prev_ts:
-                raise PoliticsError("历史作答时间早于同日已有记录，拒绝倒序覆盖；请按时间先后补录或单独核实")
-        if existing and record["attempt_type"] != "redo":
-            raise PoliticsError("该题已存在；确认是新一次作答后请使用 attempt_type=redo 并标明 redo_status，同批重试请沿用原 batch_id")
-        if record["source_kind"] == "模拟题" and existing:
-            if record["subject"] == "时政" and not (record["event_context"] or existing["event_context"]):
-                raise PoliticsError("时政题重做仍需保留已核实的对应事件")
-        attempt_ids.add(record["attempt_id"])
-        rec_ts_val = _ts_sort_key(record["timestamp"])
-        if record["question_id"] not in latest_ts_by_qid or rec_ts_val > latest_ts_by_qid[record["question_id"]]:
-            latest_ts_by_qid[record["question_id"]] = rec_ts_val
-        attempts.append(
-            {
-                "attempt_id": record["attempt_id"],
-                "timestamp": record["timestamp"],
-                "batch_id": record["batch_id"],
-                "question_id": record["question_id"],
-                "attempt_type": record["attempt_type"],
-                "performance": record["performance"],
-                "my_answer": record["my_answer"],
-                "correct_answer": record["correct_answer"],
-                "root_cause": record["root_cause"],
-                "evidence_paths": record["evidence_paths"],
-                "lesson": record["lesson"],
-                "analysis": record["analysis"],
-                "event_context": record["event_context"] or (existing["event_context"] if existing else ""),
-            }
-        )
-        new_attempts += 1
-        wrong_increment = 1 if record["performance"] in WRONG_PERFORMANCES else 0
-        if existing is None:
-            row = {
-                "question_id": record["question_id"],
-                "source_version": record["source_version"],
-                "source": record["source"],
-                "source_kind": record["source_kind"],
-                "paper_no": record["paper_no"],
-                "question_text": record["question_text"],
-                "analysis": record["analysis"],
-                "event_context": record["event_context"],
-                "subject": record["subject"],
-                "source_chapter": record["source_chapter"],
-                "qtype": record["qtype"],
-                "question_no": record["question_no"],
-                "mapped_unit": record["mapped_unit"],
-                "confirmed_concept": record["confirmed_concept"],
-                "root_cause": record["root_cause"],
-                "performance": record["performance"],
-                "my_answer": record["my_answer"],
-                "correct_answer": record["correct_answer"],
-                "lesson": record["lesson"],
-                "first_seen": record["seen_date"],
-                "last_seen": record["seen_date"],
-                "attempt_count": "1",
-                "wrong_count": str(wrong_increment),
-                "redo_status": record["redo_status"],
-                "last_redo_date": record["seen_date"] if record["attempt_type"] == "redo" else "",
-                "evidence_paths": record["evidence_paths"],
-            }
-            questions.append(row)
-            question_by_id[record["question_id"]] = row
-            created += 1
-        else:
-            existing.update(
+    tz = _local_tz()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        question_by_id = {row["question_id"]: row for row in questions}
+        if len(question_by_id) != len(questions):
+            raise PoliticsError("questions.csv 存在重复 question_id，请先运行 validate 并修复")
+        attempt_ids = {row["attempt_id"] for row in attempts}
+        latest_ts_by_qid: dict[str, datetime] = {}
+        for a_row in attempts:
+            try:
+                ts_dt = _ts_sort_key(a_row["timestamp"], local_tz=tz)
+            except PoliticsError:
+                continue
+            qid = a_row["question_id"]
+            if qid not in latest_ts_by_qid or ts_dt > latest_ts_by_qid[qid]:
+                latest_ts_by_qid[qid] = ts_dt
+        new_attempts = 0
+        created = 0
+        updated = 0
+        skipped = 0
+        for record in records:
+            if record["attempt_id"] in attempt_ids:
+                skipped += 1
+                continue
+            existing = question_by_id.get(record["question_id"])
+            if record["attempt_type"] == "redo" and existing is None:
+                raise PoliticsError(f"重做找不到原题：{record['question_id']}")
+            if existing:
+                rec_ts = _ts_sort_key(record["timestamp"], local_tz=tz)
+                if record["seen_date"] < existing["last_seen"]:
+                    raise PoliticsError("历史作答日期早于当前最新状态，拒绝倒序覆盖；请按时间先后补录或单独核实")
+                if existing["last_redo_date"] and record["seen_date"] < existing["last_redo_date"]:
+                    raise PoliticsError("历史作答日期早于最近重做日期，拒绝倒序覆盖；请按时间先后补录或单独核实")
+                prev_ts = latest_ts_by_qid.get(record["question_id"])
+                if prev_ts is not None and rec_ts < prev_ts:
+                    raise PoliticsError("历史作答时间早于同日已有记录，拒绝倒序覆盖；请按时间先后补录或单独核实")
+            if existing and record["attempt_type"] != "redo":
+                raise PoliticsError("该题已存在；确认是新一次作答后请使用 attempt_type=redo 并标明 redo_status，同批重试请沿用原 batch_id")
+            if record["source_kind"] == "模拟题" and existing:
+                if record["subject"] == "时政" and not (record["event_context"] or existing["event_context"]):
+                    raise PoliticsError("时政题重做仍需保留已核实的对应事件")
+            attempt_ids.add(record["attempt_id"])
+            rec_ts_val = _ts_sort_key(record["timestamp"], local_tz=tz)
+            if record["question_id"] not in latest_ts_by_qid or rec_ts_val > latest_ts_by_qid[record["question_id"]]:
+                latest_ts_by_qid[record["question_id"]] = rec_ts_val
+            attempts.append(
                 {
-                    "mapped_unit": record["mapped_unit"],
-                    "subject": record["subject"],
-                    "source_chapter": record["source_chapter"],
-                    "confirmed_concept": record["confirmed_concept"],
-                    "root_cause": record["root_cause"] or existing["root_cause"],
+                    "attempt_id": record["attempt_id"],
+                    "timestamp": record["timestamp"],
+                    "batch_id": record["batch_id"],
+                    "question_id": record["question_id"],
+                    "attempt_type": record["attempt_type"],
                     "performance": record["performance"],
                     "my_answer": record["my_answer"],
                     "correct_answer": record["correct_answer"],
-                    "lesson": record["lesson"] or existing["lesson"],
-                    "question_text": record["question_text"] or existing["question_text"],
-                    "analysis": record["analysis"] or existing["analysis"],
-                    "event_context": record["event_context"] or existing["event_context"],
-                    "first_seen": min(existing["first_seen"], record["seen_date"]),
-                    "last_seen": max(existing["last_seen"], record["seen_date"]),
-                    "attempt_count": str(int(existing["attempt_count"]) + 1),
-                    "wrong_count": str(int(existing["wrong_count"]) + wrong_increment),
-                    "redo_status": record["redo_status"]
-                    if record["attempt_type"] == "redo"
-                    else existing["redo_status"],
-                    "last_redo_date": record["seen_date"]
-                    if record["attempt_type"] == "redo"
-                    else existing["last_redo_date"],
+                    "root_cause": record["root_cause"],
                     "evidence_paths": record["evidence_paths"],
+                    "lesson": record["lesson"],
+                    "analysis": record["analysis"],
+                    "event_context": record["event_context"] or (existing["event_context"] if existing else ""),
                 }
             )
-            updated += 1
-    if new_attempts:
-        write_two_csv_atomic(questions, attempts)
+            new_attempts += 1
+            wrong_increment = 1 if record["performance"] in WRONG_PERFORMANCES else 0
+            if existing is None:
+                row = {
+                    "question_id": record["question_id"],
+                    "source_version": record["source_version"],
+                    "source": record["source"],
+                    "source_kind": record["source_kind"],
+                    "paper_no": record["paper_no"],
+                    "question_text": record["question_text"],
+                    "analysis": record["analysis"],
+                    "event_context": record["event_context"],
+                    "subject": record["subject"],
+                    "source_chapter": record["source_chapter"],
+                    "qtype": record["qtype"],
+                    "question_no": record["question_no"],
+                    "mapped_unit": record["mapped_unit"],
+                    "confirmed_concept": record["confirmed_concept"],
+                    "root_cause": record["root_cause"],
+                    "performance": record["performance"],
+                    "my_answer": record["my_answer"],
+                    "correct_answer": record["correct_answer"],
+                    "lesson": record["lesson"],
+                    "first_seen": record["seen_date"],
+                    "last_seen": record["seen_date"],
+                    "attempt_count": "1",
+                    "wrong_count": str(wrong_increment),
+                    "redo_status": record["redo_status"],
+                    "last_redo_date": record["seen_date"] if record["attempt_type"] == "redo" else "",
+                    "evidence_paths": record["evidence_paths"],
+                }
+                questions.append(row)
+                question_by_id[record["question_id"]] = row
+                created += 1
+            else:
+                existing.update(
+                    {
+                        "mapped_unit": record["mapped_unit"],
+                        "subject": record["subject"],
+                        "source_chapter": record["source_chapter"],
+                        "confirmed_concept": record["confirmed_concept"],
+                        "root_cause": record["root_cause"] or existing["root_cause"],
+                        "performance": record["performance"],
+                        "my_answer": record["my_answer"],
+                        "correct_answer": record["correct_answer"],
+                        "lesson": record["lesson"] or existing["lesson"],
+                        "question_text": record["question_text"] or existing["question_text"],
+                        "analysis": record["analysis"] or existing["analysis"],
+                        "event_context": record["event_context"] or existing["event_context"],
+                        "first_seen": min(existing["first_seen"], record["seen_date"]),
+                        "last_seen": max(existing["last_seen"], record["seen_date"]),
+                        "attempt_count": str(int(existing["attempt_count"]) + 1),
+                        "wrong_count": str(int(existing["wrong_count"]) + wrong_increment),
+                        "redo_status": record["redo_status"]
+                        if record["attempt_type"] == "redo"
+                        else existing["redo_status"],
+                        "last_redo_date": record["seen_date"]
+                        if record["attempt_type"] == "redo"
+                        else existing["last_redo_date"],
+                        "evidence_paths": record["evidence_paths"],
+                    }
+                )
+                updated += 1
+        if new_attempts:
+            write_two_csv_atomic(questions, attempts)
     print(
         f"UPSERT: created={created} updated={updated} "
         f"new_attempts={new_attempts} skipped_idempotent={skipped}"
@@ -937,6 +1207,7 @@ def int_field(row: dict[str, str], field: str, errors: list[str], label: str) ->
 
 
 def cmd_validate(args: argparse.Namespace) -> int:
+    _ensure_paths()
     scope = getattr(args, "scope", "all")
     errors: list[str] = []
     warnings: list[str] = []
@@ -950,13 +1221,17 @@ def cmd_validate(args: argparse.Namespace) -> int:
         config = DEFAULT_CONFIG
     if not str(config.get("batch_chapter_basis", "")).strip():
         errors.append("config.json: batch_chapter_basis 不能为空")
+    questions_read_ok = False
     try:
         questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        questions_read_ok = True
     except PoliticsError as exc:
         errors.append(str(exc))
         questions = []
+    attempts_read_ok = False
     try:
         attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        attempts_read_ok = True
     except PoliticsError as exc:
         errors.append(str(exc))
         attempts = []
@@ -966,6 +1241,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         errors.append(str(exc))
         map_rows = []
     question_ids: set[str] = set()
+    question_counts: list[tuple[str, str, int, int]] = []
     for index, row in enumerate(questions, start=2):
         label = f"questions.csv 第 {index} 行"
         qid = row.get("question_id", "")
@@ -1002,12 +1278,16 @@ def cmd_validate(args: argparse.Namespace) -> int:
         wrong_count = int_field(row, "wrong_count", errors, label)
         if wrong_count > attempts_count:
             errors.append(f"{label}: wrong_count 大于 attempt_count")
+        if qid:
+            question_counts.append((label, qid, attempts_count, wrong_count))
         for field in ("first_seen", "last_seen"):
             try:
                 parse_iso_date(row.get(field, ""), field)
             except PoliticsError as exc:
                 errors.append(f"{label}: {exc}")
     attempt_ids: set[str] = set()
+    actual_attempts_by_qid: Counter[str] = Counter()
+    actual_wrongs_by_qid: Counter[str] = Counter()
     for index, row in enumerate(attempts, start=2):
         label = f"attempts.csv 第 {index} 行"
         aid = row.get("attempt_id", "")
@@ -1016,8 +1296,13 @@ def cmd_validate(args: argparse.Namespace) -> int:
         elif aid in attempt_ids:
             errors.append(f"{label}: attempt_id 重复：{aid}")
         attempt_ids.add(aid)
-        if row.get("question_id") not in question_ids:
-            errors.append(f"{label}: 找不到 question_id {row.get('question_id')}")
+        aqid = row.get("question_id", "")
+        if aqid not in question_ids:
+            errors.append(f"{label}: 找不到 question_id {aqid}")
+        else:
+            actual_attempts_by_qid[aqid] += 1
+            if row.get("performance") in WRONG_PERFORMANCES:
+                actual_wrongs_by_qid[aqid] += 1
         if row.get("attempt_type") not in ATTEMPT_TYPES:
             errors.append(f"{label}: 无效 attempt_type {row.get('attempt_type')}")
         if row.get("root_cause") not in ROOT_CAUSES and not (row.get("performance") == "确定做对" and not row.get("root_cause")):
@@ -1029,6 +1314,18 @@ def cmd_validate(args: argparse.Namespace) -> int:
             parse_iso_timestamp(row.get("timestamp", ""))
         except PoliticsError as exc:
             errors.append(f"{label}: {exc}")
+    if questions_read_ok and attempts_read_ok:
+        for label, qid, recorded_attempts, recorded_wrongs in question_counts:
+            actual_attempts = actual_attempts_by_qid.get(qid, 0)
+            actual_wrongs = actual_wrongs_by_qid.get(qid, 0)
+            if recorded_attempts != actual_attempts:
+                errors.append(
+                    f"{label}: attempt_count={recorded_attempts} 与 attempts.csv 实际作答数 {actual_attempts} 不一致"
+                )
+            if recorded_wrongs != actual_wrongs:
+                errors.append(
+                    f"{label}: wrong_count={recorded_wrongs} 与 attempts.csv 实际错误数 {actual_wrongs} 不一致"
+                )
     for index, row in enumerate(map_rows, start=2):
         label = f"chapter-map.csv 第 {index} 行"
         if row.get("subject") not in config.get("mapping_subjects", []):
@@ -1135,8 +1432,12 @@ def distribution(rows: list[dict[str, str]], field: str) -> str:
     return "、".join(f"{key}×{value}" for key, value in counts.most_common()) or "无"
 
 
-def attempt_date(row: dict[str, str]) -> date:
-    return parse_iso_timestamp(row["timestamp"]).date()
+def attempt_date(row: dict[str, str], local_tz=None) -> date:
+    dt = parse_iso_timestamp(row["timestamp"])
+    if dt.tzinfo is not None:
+        tz = local_tz if local_tz is not None else _local_tz()
+        return dt.astimezone(tz).date()
+    return dt.date()
 
 
 def print_attempt_summary(label: str, rows: list[dict[str, str]], question_by_id: dict[str, dict[str, str]]) -> None:
@@ -1153,16 +1454,19 @@ def print_attempt_summary(label: str, rows: list[dict[str, str]], question_by_id
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    _ensure_paths()
     attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
     questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
     question_by_id = {row["question_id"]: row for row in questions}
     if args.week:
-        monday = date.today() - timedelta(days=date.today().weekday())
-        this_week = [row for row in attempts if attempt_date(row) >= monday]
+        tz = _local_tz()
+        today = _utc_now().astimezone(tz).date()
+        monday = today - timedelta(days=today.weekday())
+        this_week = [row for row in attempts if attempt_date(row, local_tz=tz) >= monday]
         last_week = [
             row
             for row in attempts
-            if monday - timedelta(days=7) <= attempt_date(row) < monday
+            if monday - timedelta(days=7) <= attempt_date(row, local_tz=tz) < monday
         ]
         print_attempt_summary("本周", this_week, question_by_id)
         print_attempt_summary("上周", last_week, question_by_id)
@@ -1172,6 +1476,9 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_weak(args: argparse.Namespace) -> int:
+    _ensure_paths()
+    if args.top <= 0:
+        raise PoliticsError("--top 必须大于 0")
     questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
     if args.by in {"root-cause", "performance"}:
         attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
@@ -1224,6 +1531,7 @@ def cmd_weak(args: argparse.Namespace) -> int:
 
 
 def cmd_confusions(_args: argparse.Namespace) -> int:
+    _ensure_paths()
     rows = [
         row
         for row in read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
@@ -1240,6 +1548,9 @@ def cmd_confusions(_args: argparse.Namespace) -> int:
 
 
 def cmd_redo_list(args: argparse.Namespace) -> int:
+    _ensure_paths()
+    if args.top <= 0:
+        raise PoliticsError("--top 必须大于 0")
     rows = [
         row
         for row in read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
@@ -1264,25 +1575,27 @@ def cmd_redo_list(args: argparse.Namespace) -> int:
 
 
 def cmd_update_redo(args: argparse.Namespace) -> int:
-    questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
-    target = None
-    for row in questions:
-        if row["question_id"] == args.question_id:
-            target = row
-            break
-    if target is None:
-        raise PoliticsError(f"找不到题目标识：{args.question_id}")
-    if target["source_kind"] == "模拟题":
-        raise PoliticsError("模拟题重做请使用已确认的 redo JSONL 执行 upsert，以保留本次作答和总结状态")
-    redo_date = args.date or date.today().isoformat()
+    _ensure_paths()
+    redo_date = args.date or _today_local().isoformat()
     parse_iso_date(redo_date, "redo date")
-    if redo_date < target["last_seen"]:
-        raise PoliticsError(f"重做日期 {redo_date} 早于当前最新记录日期 {target['last_seen']}，拒绝倒序覆盖")
-    if target["last_redo_date"] and redo_date < target["last_redo_date"]:
-        raise PoliticsError(f"重做日期 {redo_date} 早于最近重做日期 {target['last_redo_date']}，拒绝倒序覆盖")
-    target["redo_status"] = args.status
-    target["last_redo_date"] = redo_date
-    write_single_csv_atomic(QUESTIONS_PATH, questions, QUESTIONS_FIELDS)
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        target = None
+        for row in questions:
+            if row["question_id"] == args.question_id:
+                target = row
+                break
+        if target is None:
+            raise PoliticsError(f"找不到题目标识：{args.question_id}")
+        if target["source_kind"] == "模拟题":
+            raise PoliticsError("模拟题重做请使用已确认的 redo JSONL 执行 upsert，以保留本次作答和总结状态")
+        if redo_date < target["last_seen"]:
+            raise PoliticsError(f"重做日期 {redo_date} 早于当前最新记录日期 {target['last_seen']}，拒绝倒序覆盖")
+        if target["last_redo_date"] and redo_date < target["last_redo_date"]:
+            raise PoliticsError(f"重做日期 {redo_date} 早于最近重做日期 {target['last_redo_date']}，拒绝倒序覆盖")
+        target["redo_status"] = args.status
+        target["last_redo_date"] = redo_date
+        write_single_csv_atomic(QUESTIONS_PATH, questions, QUESTIONS_FIELDS)
     print(f"已更新：{args.question_id} -> {args.status} ({redo_date})")
     if args.status == "重做仍错":
         print(
@@ -1295,6 +1608,7 @@ def cmd_update_redo(args: argparse.Namespace) -> int:
 
 def cmd_export_summary(args: argparse.Namespace) -> int:
     """Export a pure-local Markdown mistake summary grouped by subject."""
+    _ensure_paths()
     questions = {q["question_id"]: q for q in read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)}
     attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
     grouped: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
@@ -1358,13 +1672,13 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
             lines.append(f"- `{q['question_id']}`（{q['confirmed_concept']}）")
         lines.append("")
     out_path = Path(args.output) if args.output else (DATA_DIR / "summary.md")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text("\n".join(lines), encoding="utf-8", newline="")
+    _atomic_write_text(out_path, "\n".join(lines), encoding="utf-8")
     print(f"EXPORT_SUMMARY: items={total} status_only_redo={len(status_only_redo)} path={out_path}")
     return 0
 
 
 def mock_folder(value: str) -> Path:
+    _ensure_paths()
     folder = Path(value).resolve()
     root = (INBOX_DIR / "模拟题错题").resolve()
     if not folder.is_relative_to(root) or not folder.is_dir():
@@ -1379,30 +1693,33 @@ def mock_batch_id(manifest: dict) -> str:
 
 
 def cmd_freeze_mock(args: argparse.Namespace) -> int:
-    folder = mock_folder(args.folder)
-    seen_date = args.date or datetime.now(timezone(timedelta(hours=8))).date().isoformat()
-    parse_iso_date(seen_date)
-    if not re.search(r"(?:19|20)\d{2}", args.source_version):
-        raise PoliticsError("资料版本必须包含经确认的四位年份")
-    files = []
-    for path in sorted(folder.iterdir()):
-        if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
-            if path.resolve().parent != folder:
-                raise PoliticsError("照片不能通过链接指向本批目录之外")
-            files.append({"name": path.name, "sha256": sha256_file(path)})
-    if not files:
-        raise PoliticsError("指定目录没有可冻结的照片")
-    manifest = {
-        "seen_date": seen_date, "source_version": required(vars(args), "source_version"),
-        "source": required(vars(args), "source"), "paper_no": required(vars(args), "paper_no"),
-        "folder": str(folder), "files": files,
-    }
-    manifest.update(batch_id=mock_batch_id(manifest), items=[], confirmed_complete=False)
+    _ensure_paths()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        folder = mock_folder(args.folder)
+        seen_date = args.date or _today_local().isoformat()
+        parse_iso_date(seen_date)
+        if not re.search(r"(?:19|20)\d{2}", args.source_version):
+            raise PoliticsError("资料版本必须包含经确认的四位年份")
+        files = []
+        for path in sorted(folder.iterdir()):
+            if path.is_file() and path.suffix.lower() in IMAGE_EXTENSIONS:
+                if path.resolve().parent != folder:
+                    raise PoliticsError("照片不能通过链接指向本批目录之外")
+                files.append({"name": path.name, "sha256": sha256_file(path)})
+        if not files:
+            raise PoliticsError("指定目录没有可冻结的照片")
+        manifest = {
+            "seen_date": seen_date, "source_version": required(vars(args), "source_version"),
+            "source": required(vars(args), "source"), "paper_no": required(vars(args), "paper_no"),
+            "folder": str(folder), "files": files,
+        }
+        manifest.update(batch_id=mock_batch_id(manifest), items=[], confirmed_complete=False)
     print(json.dumps(manifest, ensure_ascii=False, indent=2))
     return 0
 
 
 def cmd_archive_mock(args: argparse.Namespace) -> int:
+    _ensure_paths()
     try:
         manifest = json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
@@ -1415,75 +1732,95 @@ def cmd_archive_mock(args: argparse.Namespace) -> int:
         raise PoliticsError("清点项必须是对象列表")
     if not isinstance(manifest.get("folder"), str) or not manifest["folder"].strip():
         raise PoliticsError("冻结清单缺少照片目录")
-    folder = mock_folder(manifest["folder"])
-    batch_id = required(manifest, "batch_id")
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_模拟题_[a-f0-9]{12}", batch_id):
-        raise PoliticsError("无效模拟题批次标识")
-    destination = (PROCESSED_DIR / batch_id).resolve()
-    if destination.parent != PROCESSED_DIR.resolve():
-        raise PoliticsError("归档路径超出 processed")
-    files = manifest.get("files", [])
-    if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get("name"), str) and re.fullmatch(r"[a-f0-9]{64}", str(f.get("sha256", ""))) for f in files):
-        raise PoliticsError("照片清单必须包含文件名和 SHA-256")
-    for field in ("seen_date", "source_version", "source", "paper_no"):
-        required(manifest, field)
-    if batch_id != mock_batch_id(manifest):
-        raise PoliticsError("冻结日期、套卷或照片清单发生变化，不能沿用原批次归档")
-    names = {entry["name"] for entry in files}
-    if not files or len(names) != len(files):
-        raise PoliticsError("冻结照片清单为空或重复")
-    for name in names:
-        if Path(name).name != name or (folder / name).resolve().parent != folder or (destination / name).resolve().parent != destination:
-            raise PoliticsError("冻结照片名称不能包含路径或外部链接")
-    questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
-    attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
-    by_id = {q["question_id"]: q for q in questions}
-    saved = {a["question_id"] for a in attempts if a["batch_id"] == batch_id}
-    covered = set()
-    for item in manifest["items"]:
-        if not isinstance(item.get("files"), list) or not all(isinstance(name, str) for name in item["files"]):
-            raise PoliticsError("处理项 files 必须是冻结照片文件名列表")
-        item_names = set(item.get("files", []))
-        if item.get("confirmed") is not True or not item_names or not item_names <= names:
-            raise PoliticsError("存在未确认的题目或未绑定冻结照片的处理项")
-        covered |= item_names
-        if item.get("resolution") == "excluded" and clean(item.get("reason")):
-            continue
-        q = by_id.get(item.get("question_id"))
-        if item.get("resolution") != "saved" or item.get("question_id") not in saved or q is None:
-            raise PoliticsError("存在本批尚未保存的题目，不能归档")
-        if any(q[key] != manifest[key] for key in ("source_version", "source", "paper_no")) or q["source_kind"] != "模拟题":
-            raise PoliticsError("题目的套卷信息与冻结批次不一致")
-    if covered != names:
-        raise PoliticsError("仍有冻结照片未完成题目清点，不能归档")
-    marker = destination / "batch.json"
-    if destination.exists():
-        if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) == manifest and all((destination / f["name"]).is_file() and sha256_file(destination / f["name"]) == f["sha256"] for f in files):
-            print(f"已归档，无需重复移动：{destination}")
-            return 0
-        raise PoliticsError("归档目录已存在但未核验一致，不覆盖")
-    for entry in files:
-        path = folder / entry["name"]
-        if not path.is_file() or sha256_file(path) != entry["sha256"]:
-            raise PoliticsError(f"冻结照片缺失或发生变化：{entry['name']}")
-    replacements = {folder / name: str(destination / name) for name in names}
-    for row in questions + attempts:
-        row["evidence_paths"] = ";".join(replacements.get(Path(p), p) for p in row["evidence_paths"].split(";"))
-    destination.mkdir()
-    moved = []
-    try:
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        folder = mock_folder(manifest["folder"])
+        batch_id = required(manifest, "batch_id")
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}_模拟题_[a-f0-9]{12}", batch_id):
+            raise PoliticsError("无效模拟题批次标识")
+        destination = (PROCESSED_DIR / batch_id).resolve()
+        if destination.parent != PROCESSED_DIR.resolve():
+            raise PoliticsError("归档路径超出 processed")
+        files = manifest.get("files", [])
+        if not isinstance(files, list) or not all(isinstance(f, dict) and isinstance(f.get("name"), str) and re.fullmatch(r"[a-f0-9]{64}", str(f.get("sha256", ""))) for f in files):
+            raise PoliticsError("照片清单必须包含文件名和 SHA-256")
+        for field in ("seen_date", "source_version", "source", "paper_no"):
+            required(manifest, field)
+        if batch_id != mock_batch_id(manifest):
+            raise PoliticsError("冻结日期、套卷或照片清单发生变化，不能沿用原批次归档")
+        names = {entry["name"] for entry in files}
+        if not files or len(names) != len(files):
+            raise PoliticsError("冻结照片清单为空或重复")
+        for name in names:
+            if Path(name).name != name or (folder / name).resolve().parent != folder or (destination / name).resolve().parent != destination:
+                raise PoliticsError("冻结照片名称不能包含路径或外部链接")
+        questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+        attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        by_id = {q["question_id"]: q for q in questions}
+        saved = {a["question_id"] for a in attempts if a["batch_id"] == batch_id}
+        covered = set()
+        for item in manifest["items"]:
+            if not isinstance(item.get("files"), list) or not all(isinstance(name, str) for name in item["files"]):
+                raise PoliticsError("处理项 files 必须是冻结照片文件名列表")
+            item_names = set(item.get("files", []))
+            if item.get("confirmed") is not True or not item_names or not item_names <= names:
+                raise PoliticsError("存在未确认的题目或未绑定冻结照片的处理项")
+            covered |= item_names
+            if item.get("resolution") == "excluded" and clean(item.get("reason")):
+                continue
+            q = by_id.get(item.get("question_id"))
+            if item.get("resolution") != "saved" or item.get("question_id") not in saved or q is None:
+                raise PoliticsError("存在本批尚未保存的题目，不能归档")
+            if any(q[key] != manifest[key] for key in ("source_version", "source", "paper_no")) or q["source_kind"] != "模拟题":
+                raise PoliticsError("题目的套卷信息与冻结批次不一致")
+        if covered != names:
+            raise PoliticsError("仍有冻结照片未完成题目清点，不能归档")
+        marker = destination / "batch.json"
+        if destination.exists():
+            if marker.exists() and json.loads(marker.read_text(encoding="utf-8")) == manifest and all((destination / f["name"]).is_file() and sha256_file(destination / f["name"]) == f["sha256"] for f in files):
+                print(f"已归档，无需重复移动：{destination}")
+                return 0
+            raise PoliticsError("归档目录已存在但未核验一致，不覆盖")
         for entry in files:
-            name = entry["name"]
-            shutil.move(str(folder / name), str(destination / name))
-            moved.append(name)
-        marker.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        write_two_csv_atomic(questions, attempts)
-    except Exception:
-        for name in reversed(moved):
-            shutil.move(str(destination / name), str(folder / name))
-        marker.unlink(missing_ok=True)
-        destination.rmdir()
-        raise
+            path = folder / entry["name"]
+            if not path.is_file() or sha256_file(path) != entry["sha256"]:
+                raise PoliticsError(f"冻结照片缺失或发生变化：{entry['name']}")
+        data_root_resolved = DATA_ROOT.resolve()
+        replacements = {(folder / name).resolve(): (destination / name).resolve() for name in names}
+        for row in questions + attempts:
+            rewritten: list[str] = []
+            for raw_p in row["evidence_paths"].split(";"):
+                stripped = raw_p.strip()
+                if not stripped:
+                    rewritten.append(raw_p)
+                    continue
+                cand = Path(stripped)
+                resolved = cand.resolve() if cand.is_absolute() else (data_root_resolved / cand).resolve()
+                target = replacements.get(resolved)
+                if target is None:
+                    rewritten.append(raw_p)
+                elif not cand.is_absolute():
+                    try:
+                        rewritten.append(target.relative_to(data_root_resolved).as_posix())
+                    except ValueError:
+                        rewritten.append(str(target))
+                else:
+                    rewritten.append(str(target))
+            row["evidence_paths"] = ";".join(rewritten)
+        destination.mkdir()
+        moved = []
+        try:
+            for entry in files:
+                name = entry["name"]
+                shutil.move(str(folder / name), str(destination / name))
+                moved.append(name)
+            _atomic_write_text(marker, json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            write_two_csv_atomic(questions, attempts)
+        except Exception:
+            for name in reversed(moved):
+                shutil.move(str(destination / name), str(folder / name))
+            marker.unlink(missing_ok=True)
+            destination.rmdir()
+            raise
     print(f"已归档 {len(files)} 张照片：{destination}")
     return 0
 
@@ -1563,9 +1900,12 @@ def main() -> int:
     configure_stdio()
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "top", 1) <= 0:
+        parser.error("--top 必须大于 0")
     try:
+        _ensure_paths()
         return int(args.func(args) or 0)
-    except (PoliticsError, OSError, json.JSONDecodeError) as exc:
+    except (PoliticsError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 

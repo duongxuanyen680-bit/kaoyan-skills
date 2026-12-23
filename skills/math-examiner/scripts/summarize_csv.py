@@ -11,9 +11,12 @@ CSV resolution order when csv_path is omitted:
   4. Legacy local references/presets/math2/question-index-2009-2025.csv
 Pass --relaxed for Math I, Math III, subsets, or custom chapter schemas.
 """
+from __future__ import annotations
+
 import argparse
 import csv
 import json
+import math
 import os
 import sys
 from collections import Counter
@@ -26,37 +29,60 @@ LEGACY_LOCAL_CSV = SKILL_ROOT / "references/presets/math2/question-index-2009-20
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
@@ -94,12 +120,12 @@ def _load_active_profile() -> tuple[dict, Path] | None:
 
 
 def resolve_default_csv() -> tuple[Path | None, str, str | None]:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_csv = os.environ.get("KAOYAN_MATH_INDEX_CSV")
     if env_csv:
         return Path(env_csv).expanduser(), "env", None
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         val = (cfg.get("presets") or {}).get("math_index")
@@ -162,23 +188,38 @@ def summarize(path, relaxed=False, source_origin="cli"):
         rows = list(reader)
     if not rows:
         raise ValueError('CSV 没有题目')
+    for idx, row in enumerate(rows, start=2):
+        if None in row or any(v is None for v in row.values()):
+            raise ValueError(f'第 {idx} 行列数与表头不一致')
     if relaxed:
         required = {'年份', '题号', '分值', '主章节', '知识点', '考查角度'}
         missing = required - set(reader.fieldnames or [])
         if missing:
             raise ValueError(f'--relaxed 模式仍需包含字段：{sorted(missing)}')
-        years = sorted({int(r['年份']) for r in rows})
-        total = sum(float(r['分值']) for r in rows)
         chap_pts = Counter()
         topic_pts = Counter()
         angle_pts = Counter()
         by_year = Counter()
-        for r in rows:
-            pts = float(r['分值'])
+        total = 0.0
+        year_set: set[int] = set()
+        for idx, r in enumerate(rows, start=2):
+            try:
+                yr = int(r['年份'].strip())
+            except ValueError as exc:
+                raise ValueError(f'第 {idx} 行 年份 不是有效整数：{r["年份"]!r}') from exc
+            try:
+                pts = float(r['分值'].strip())
+            except ValueError as exc:
+                raise ValueError(f'第 {idx} 行 分值 不是有效数字：{r["分值"]!r}') from exc
+            if not math.isfinite(pts) or pts <= 0:
+                raise ValueError(f'第 {idx} 行 分值 必须是有限正数：{r["分值"]!r}')
+            year_set.add(yr)
+            total += pts
             chap_pts[r['主章节']] += pts
             topic_pts[' > '.join(r['知识点'].split(' > ')[:2])] += pts
             angle_pts[r['考查角度']] += pts
-            by_year[int(r['年份'])] += pts
+            by_year[yr] += pts
+        years = sorted(year_set)
         return {
             'mode': 'relaxed',
             'source_csv': str(path),
@@ -193,9 +234,12 @@ def summarize(path, relaxed=False, source_origin="cli"):
             'scope_note': 'relaxed 模式按已提供行汇总，未执行数二固定章节枚举或 150 分满卷断言。',
         }
     indexed = {}
-    for row in rows:
+    for idx, row in enumerate(rows, start=2):
         for field in ['年份', '题号', '分值', '难度']:
-            row[field] = int(row[field])
+            try:
+                row[field] = int(row[field].strip())
+            except ValueError as exc:
+                raise ValueError(f'第 {idx} 行 {field} 不是有效整数：{row[field]!r}') from exc
         key = f"{row['年份']}-{row['题号']}"
         if key in indexed:
             raise ValueError(f'题号重复：{key}')
@@ -259,7 +303,10 @@ def summarize(path, relaxed=False, source_origin="cli"):
     return result
 
 
-if __name__ == '__main__':
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     ap = argparse.ArgumentParser(description='统计考研数学真题逐题标注 CSV')
     ap.add_argument('csv_path', nargs='?', default=None, help='逐题标注 CSV 路径（缺省依次读环境变量、profile.json 与仓库预设）')
     ap.add_argument('--relaxed', action='store_true', help='宽松模式：支持数一、数三、子集或自定义章节表')
@@ -270,8 +317,18 @@ if __name__ == '__main__':
         target, source_origin, err_msg = resolve_default_csv()
     if err_msg:
         print(f'ERROR: {err_msg}', file=sys.stderr)
-        raise SystemExit(2)
+        return 2
     if target is None or not target.is_file():
         print('ERROR: 未找到逐题标注 CSV。请显式传入路径、设置 KAOYAN_MATH_INDEX_CSV，或在 profile.json 中配置 presets.math_index。', file=sys.stderr)
-        raise SystemExit(2)
-    print(json.dumps(summarize(target, relaxed=args.relaxed, source_origin=source_origin), ensure_ascii=False, indent=2))
+        return 2
+    try:
+        result = summarize(target, relaxed=args.relaxed, source_origin=source_origin)
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

@@ -8,53 +8,254 @@ selection, grading, scheduling, and stats.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
-import json
+import ctypes
 import hashlib
-import shutil
+import io
+import json
 import os
 import re
+import shutil
 import sys
+import tempfile
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, Any] | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
+
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
 
 
 def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
@@ -121,9 +322,19 @@ def _default_batch_size() -> int:
     return 0
 
 
-DATA_DIR = _resolve_data_dir()
-VOCAB_PATH = DATA_DIR / "vocab.csv"
-LOG_PATH = DATA_DIR / "review_log.csv"
+DATA_DIR: Path | None = None
+VOCAB_PATH: Path | None = None
+LOG_PATH: Path | None = None
+
+
+def _ensure_paths() -> None:
+    global DATA_DIR, VOCAB_PATH, LOG_PATH
+    if DATA_DIR is None:
+        DATA_DIR = _resolve_data_dir()
+    if VOCAB_PATH is None:
+        VOCAB_PATH = DATA_DIR / "vocab.csv"
+    if LOG_PATH is None:
+        LOG_PATH = DATA_DIR / "review_log.csv"
 
 VOCAB_FIELDS = [
     "word",
@@ -171,35 +382,6 @@ CORRECT_INTERVALS = {
 WRONG_INTERVAL_DAYS = 1
 
 
-def _resolve_tz(tz_name: str):
-    name = (tz_name or "").strip()
-    if not name:
-        return None
-    try:
-        from zoneinfo import ZoneInfo
-        return ZoneInfo(name)
-    except Exception:
-        pass
-    static = {
-        "UTC": 0, "ETC/UTC": 0, "GMT": 0,
-        "ASIA/SHANGHAI": 8, "ASIA/CHONGQING": 8, "ASIA/HONG_KONG": 8,
-        "ASIA/TAIPEI": 8, "ASIA/SINGAPORE": 8, "CST": 8,
-        "PACIFIC/KIRITIMATI": 14,
-    }
-    upper = name.upper()
-    if upper in static:
-        return timezone(timedelta(hours=static[upper]))
-    m = re.fullmatch(r"ETC/GMT([+-])(\d{1,2})", upper)
-    if m:
-        hrs = int(m.group(2)) * (-1 if m.group(1) == "+" else 1)
-        return timezone(timedelta(hours=hrs))
-    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", upper)
-    if m:
-        sign = 1 if m.group(1) == "+" else -1
-        return timezone(timedelta(hours=sign * int(m.group(2)), minutes=sign * int(m.group(3) or "0")))
-    return None
-
-
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -233,6 +415,7 @@ def parse_date(value: str | None) -> date | None:
 
 def _assert_store_pair_intact(*, allow_uninitialized: bool) -> bool:
     """Return True if both vocab.csv and review_log.csv exist; raise if half-missing."""
+    _ensure_paths()
     if (DATA_DIR / ".grade-pending").exists():
         raise ValueError("评分事务未完成；停止其他写入，先运行 recover-grade 核对恢复")
     has_vocab = VOCAB_PATH.is_file()
@@ -255,6 +438,15 @@ def ensure_data_files() -> None:
     write_csv(LOG_PATH, LOG_FIELDS, [])
 
 
+def _verify_csv_header(path: Path, expected: list[str]) -> None:
+    with path.open("r", newline="", encoding="utf-8-sig") as handle:
+        actual = next(csv.reader(handle), [])
+    if actual != expected:
+        raise ValueError(
+            f"{path.name} 表头不匹配；期望 {','.join(expected)}，实际 {','.join(actual)}"
+        )
+
+
 def read_csv(path: Path, fields: list[str]) -> list[dict[str, str]]:
     if not path.exists():
         return []
@@ -267,12 +459,12 @@ def read_csv(path: Path, fields: list[str]) -> list[dict[str, str]]:
 
 
 def write_csv(path: Path, fields: list[str], rows: list[dict[str, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({field: row.get(field, "") for field in fields})
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({field: row.get(field, "") for field in fields})
+    _atomic_write_text(path, buf.getvalue(), encoding="utf-8")
 
 
 def load_vocab() -> list[dict[str, str]]:
@@ -282,6 +474,7 @@ def load_vocab() -> list[dict[str, str]]:
 
 
 def save_vocab(rows: list[dict[str, str]]) -> None:
+    _ensure_paths()
     write_csv(VOCAB_PATH, VOCAB_FIELDS, rows)
 
 
@@ -367,23 +560,61 @@ def merge_list_values(old: str, new: str, separators: str, joiner: str) -> str:
     return joiner.join(merged)
 
 
+def _clean_str(val: object) -> str:
+    return "" if val is None else str(val).strip()
+
+
 def default_row(raw: dict[str, Any]) -> dict[str, str]:
     t = today().isoformat()
-    word = normalize_word(str(raw.get("word", "")))
+    word = normalize_word(_clean_str(raw.get("word")))
     return {
         "word": word,
-        "meaning": str(raw.get("meaning", "")).strip(),
-        "pos": str(raw.get("pos", "")).strip(),
-        "level": str(raw.get("level", "")).strip() or "新词",
-        "error_types": normalize_error_types(str(raw.get("error_types", ""))),
-        "source": str(raw.get("source", "")).strip(),
-        "mnemonic": str(raw.get("mnemonic", "")).strip(),
-        "example": str(raw.get("example", "")).strip(),
-        "next_review": str(raw.get("next_review", "")).strip() or t,
-        "review_count": str(raw.get("review_count", "")).strip() or "0",
-        "added_date": str(raw.get("added_date", "")).strip() or t,
-        "updated_date": str(raw.get("updated_date", "")).strip() or t,
+        "meaning": _clean_str(raw.get("meaning")),
+        "pos": _clean_str(raw.get("pos")),
+        "level": _clean_str(raw.get("level")) or "新词",
+        "error_types": normalize_error_types(_clean_str(raw.get("error_types"))),
+        "source": _clean_str(raw.get("source")),
+        "mnemonic": _clean_str(raw.get("mnemonic")),
+        "example": _clean_str(raw.get("example")),
+        "next_review": _clean_str(raw.get("next_review")) or t,
+        "review_count": _clean_str(raw.get("review_count")) or "0",
+        "added_date": _clean_str(raw.get("added_date")) or t,
+        "updated_date": _clean_str(raw.get("updated_date")) or t,
     }
+
+
+def validate_upsert_record(raw: object, context: str) -> dict[str, str]:
+    if not isinstance(raw, dict):
+        raise ValueError(f"{context}: record must be a JSON object")
+    raw_word = raw.get("word")
+    if not isinstance(raw_word, str) or not normalize_word(raw_word):
+        raise ValueError(f"{context}: missing or invalid word")
+    raw_level = raw.get("level")
+    if raw_level not in (None, ""):
+        if not isinstance(raw_level, str) or raw_level.strip() not in LEVELS:
+            raise ValueError(f"{context}: invalid level {raw_level!r} (expected one of {LEVELS})")
+    for date_field in ("next_review", "added_date", "updated_date"):
+        raw_d = raw.get(date_field)
+        if raw_d not in (None, ""):
+            if not isinstance(raw_d, str):
+                raise ValueError(f"{context}: invalid {date_field} {raw_d!r} (expected YYYY-MM-DD)")
+            parsed = parse_date(raw_d)
+            if parsed is None or parsed.isoformat() != raw_d.strip():
+                raise ValueError(f"{context}: invalid {date_field} {raw_d!r} (expected YYYY-MM-DD)")
+    raw_rc = raw.get("review_count")
+    if raw_rc not in (None, ""):
+        if isinstance(raw_rc, (bool, float)):
+            raise ValueError(f"{context}: review_count must be a non-negative integer, got {raw_rc!r}")
+        try:
+            rc_int = int(str(raw_rc).strip())
+        except ValueError as exc:
+            raise ValueError(f"{context}: review_count must be a non-negative integer, got {raw_rc!r}") from exc
+        if rc_int < 0:
+            raise ValueError(f"{context}: review_count cannot be negative, got {rc_int}")
+    row = default_row(raw)
+    if raw_rc not in (None, ""):
+        row["review_count"] = str(int(str(raw_rc).strip()))
+    return row
 
 
 def merge_row(existing: dict[str, str], incoming: dict[str, str]) -> dict[str, str]:
@@ -474,7 +705,9 @@ def emit_rows(rows: list[dict[str, str]], fmt: str) -> None:
 
 
 def cmd_init(_: argparse.Namespace) -> int:
-    ensure_data_files()
+    _assert_store_pair_intact(allow_uninitialized=True)
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        ensure_data_files()
     print(f"Initialized data files under {DATA_DIR}")
     return 0
 
@@ -496,9 +729,16 @@ def cmd_validate(_: argparse.Namespace) -> int:
         print(f"Validation failed:\n- {exc}")
         return 1
     errors: list[str] = []
+    for path, expected_fields in ((VOCAB_PATH, VOCAB_FIELDS), (LOG_PATH, LOG_FIELDS)):
+        with path.open("r", newline="", encoding="utf-8-sig") as handle:
+            hdr = next(csv.reader(handle), [])
+        if hdr != expected_fields:
+            errors.append(
+                f"{path.name}: header mismatch (expected {','.join(expected_fields)}, got {','.join(hdr)})"
+            )
     rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
-    logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
-    first_counts = _first_log_counts(logs)
+    raw_logs = read_csv(LOG_PATH, LOG_FIELDS)
+    first_counts = _first_log_counts(raw_logs)
 
     seen: set[str] = set()
     for i, row in enumerate(rows, start=2):
@@ -531,7 +771,7 @@ def cmd_validate(_: argparse.Namespace) -> int:
         if "拼写" in split_values(row.get("error_types", ""), "|,;"):
             errors.append(f"vocab.csv line {i}: obsolete error type 拼写")
 
-    for i, row in enumerate(logs, start=2):
+    for i, row in enumerate(raw_logs, start=2):
         if not row.get("session_id"):
             errors.append(f"review_log.csv line {i}: missing session_id")
         if row.get("quiz_type") not in QUIZ_TYPES:
@@ -539,7 +779,7 @@ def cmd_validate(_: argparse.Namespace) -> int:
         if row.get("phase") not in PHASES:
             errors.append(f"review_log.csv line {i}: invalid phase {row.get('phase', '')}")
         if row.get("result") not in RESULTS:
-            errors.append(f"review_log.csv line {i}: invalid result {row['result']}")
+            errors.append(f"review_log.csv line {i}: invalid result {row.get('result', '')}")
 
     if errors:
         print("Validation failed:")
@@ -547,63 +787,66 @@ def cmd_validate(_: argparse.Namespace) -> int:
             print(f"- {error}")
         return 1
 
-    print(f"Validation passed: {len(rows)} vocab rows, {len(logs)} review log rows.")
+    print(f"Validation passed: {len(rows)} vocab rows, {len(raw_logs)} review log rows.")
     return 0
 
 
 def cmd_migrate_v2(args: argparse.Namespace) -> int:
     _assert_store_pair_intact(allow_uninitialized=False)
-    rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
-    logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
-    spelling_tags_removed = 0
-    for row in rows:
-        tags = split_values(row.get("error_types", ""), "|,;")
-        if "拼写" in tags:
-            row["error_types"] = "|".join(tag for tag in tags if tag != "拼写")
-            row["updated_date"] = today().isoformat()
-            spelling_tags_removed += 1
-
-    seeded_logs = 0
-    if getattr(args, "seed_missing_logs", False):
-        first_counts = _first_log_counts(logs)
-        ts_now = now_iso()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        _assert_store_pair_intact(allow_uninitialized=False)
+        _verify_csv_header(VOCAB_PATH, VOCAB_FIELDS)
+        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
+        logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
+        spelling_tags_removed = 0
         for row in rows:
-            key = normalize_word(row.get("word", ""))
-            try:
-                rc = int(row.get("review_count") or "0")
-            except ValueError:
-                continue
-            deficit = rc - first_counts[key]
-            for n in range(1, max(0, deficit) + 1):
-                logs.append({
-                    "timestamp": ts_now,
-                    "session_id": f"legacy-import-{n:02d}",
-                    "word": row["word"],
-                    "quiz_type": "meaning",
-                    "phase": "first",
-                    "result": "mastered",
-                    "user_answer": "",
-                    "expected": row.get("meaning", ""),
-                    "error_type": "",
-                })
-                seeded_logs += 1
+            tags = split_values(row.get("error_types", ""), "|,;")
+            if "拼写" in tags:
+                row["error_types"] = "|".join(tag for tag in tags if tag != "拼写")
+                row["updated_date"] = today().isoformat()
+                spelling_tags_removed += 1
 
-    sessions_by_word: dict[str, set[str]] = {}
-    for log in logs:
-        if log.get("phase") == "first":
-            sessions_by_word.setdefault(normalize_word(log.get("word", "")), set()).add(log.get("session_id", ""))
+        seeded_logs = 0
+        if getattr(args, "seed_missing_logs", False):
+            first_counts = _first_log_counts(logs)
+            ts_now = now_iso()
+            for row in rows:
+                key = normalize_word(row.get("word", ""))
+                try:
+                    rc = int(row.get("review_count") or "0")
+                except ValueError:
+                    continue
+                deficit = rc - first_counts[key]
+                for n in range(1, max(0, deficit) + 1):
+                    logs.append({
+                        "timestamp": ts_now,
+                        "session_id": f"legacy-import-{n:02d}",
+                        "word": row["word"],
+                        "quiz_type": "meaning",
+                        "phase": "first",
+                        "result": "mastered",
+                        "user_answer": "",
+                        "expected": row.get("meaning", ""),
+                        "error_type": "",
+                    })
+                    seeded_logs += 1
 
-    review_counts_changed = 0
-    for row in rows:
-        sessions = {item for item in sessions_by_word.get(normalize_word(row.get("word", "")), set()) if item}
-        if sessions:
-            new_count = str(len(sessions))
-            if row.get("review_count", "0") != new_count:
-                row["review_count"] = new_count
-                review_counts_changed += 1
+        sessions_by_word: dict[str, set[str]] = {}
+        for log in logs:
+            if log.get("phase") == "first":
+                sessions_by_word.setdefault(normalize_word(log.get("word", "")), set()).add(log.get("session_id", ""))
 
-    save_vocab(rows)
-    write_csv(LOG_PATH, LOG_FIELDS, logs)
+        review_counts_changed = 0
+        for row in rows:
+            sessions = {item for item in sessions_by_word.get(normalize_word(row.get("word", "")), set()) if item}
+            if sessions:
+                new_count = str(len(sessions))
+                if row.get("review_count", "0") != new_count:
+                    row["review_count"] = new_count
+                    review_counts_changed += 1
+
+        save_vocab(rows)
+        write_csv(LOG_PATH, LOG_FIELDS, logs)
     print(
         json.dumps(
             {
@@ -620,15 +863,8 @@ def cmd_migrate_v2(args: argparse.Namespace) -> int:
 
 
 def cmd_upsert(args: argparse.Namespace) -> int:
-    if args.dry_run:
-        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS) if _assert_store_pair_intact(allow_uninitialized=True) else []
-    else:
-        ensure_data_files()
-        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
-    by_word = {normalize_word(row["word"]): i for i, row in enumerate(rows) if row.get("word")}
-    added = 0
-    merged = 0
-
+    _ensure_paths()
+    incoming_rows: list[dict[str, str]] = []
     with Path(args.input).open("r", encoding="utf-8-sig") as handle:
         for line_no, line in enumerate(handle, start=1):
             line = line.strip()
@@ -637,10 +873,20 @@ def cmd_upsert(args: argparse.Namespace) -> int:
             try:
                 raw = json.loads(line)
             except json.JSONDecodeError as exc:
-                raise SystemExit(f"{args.input}:{line_no}: invalid JSONL: {exc}") from exc
-            incoming = default_row(raw)
-            if not incoming["word"]:
-                raise SystemExit(f"{args.input}:{line_no}: missing word")
+                raise ValueError(f"{args.input}:{line_no}: invalid JSONL: {exc}") from exc
+            incoming_rows.append(validate_upsert_record(raw, f"{args.input}:{line_no}"))
+
+    if args.dry_run:
+        has_store = _assert_store_pair_intact(allow_uninitialized=True)
+        if has_store:
+            _verify_csv_header(VOCAB_PATH, VOCAB_FIELDS)
+            rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
+        else:
+            rows = []
+        by_word = {normalize_word(row["word"]): i for i, row in enumerate(rows) if row.get("word")}
+        added = 0
+        merged = 0
+        for incoming in incoming_rows:
             key = normalize_word(incoming["word"])
             if key in by_word:
                 rows[by_word[key]] = merge_row(rows[by_word[key]], incoming)
@@ -649,14 +895,34 @@ def cmd_upsert(args: argparse.Namespace) -> int:
                 rows.append(incoming)
                 by_word[key] = len(rows) - 1
                 added += 1
+        print(json.dumps({"added": added, "merged": merged, "total": len(rows), "dry_run": True}, ensure_ascii=False))
+        return 0
 
-    if not args.dry_run:
+    _assert_store_pair_intact(allow_uninitialized=True)
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        ensure_data_files()
+        _verify_csv_header(VOCAB_PATH, VOCAB_FIELDS)
+        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
+        by_word = {normalize_word(row["word"]): i for i, row in enumerate(rows) if row.get("word")}
+        added = 0
+        merged = 0
+        for incoming in incoming_rows:
+            key = normalize_word(incoming["word"])
+            if key in by_word:
+                rows[by_word[key]] = merge_row(rows[by_word[key]], incoming)
+                merged += 1
+            else:
+                rows.append(incoming)
+                by_word[key] = len(rows) - 1
+                added += 1
         save_vocab(rows)
-    print(json.dumps({"added": added, "merged": merged, "total": len(rows), "dry_run": args.dry_run}, ensure_ascii=False))
+    print(json.dumps({"added": added, "merged": merged, "total": len(rows), "dry_run": False}, ensure_ascii=False))
     return 0
 
 
 def cmd_due(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise ValueError("--limit must be >= 0 (0 means all due rows)")
     rows = sort_for_review(due_rows(load_vocab()))
     if args.limit:
         rows = rows[: args.limit]
@@ -715,6 +981,7 @@ def file_hash(path: Path) -> str:
 
 
 def recover_grade(_: argparse.Namespace) -> int:
+    _ensure_paths()
     pending = DATA_DIR / ".grade-pending"
     if not pending.exists():
         print("没有待恢复评分")
@@ -749,101 +1016,103 @@ def recover_grade(_: argparse.Namespace) -> int:
 
 
 def apply_grades(records: list[dict[str, str]]) -> int:
+    _ensure_paths()
     if not records:
         raise ValueError("评分批次为空")
     pending = DATA_DIR / ".grade-pending"
     # ponytail: serialize this local CSV store; use a database if concurrent writers are needed.
     if not VOCAB_PATH.is_file() or not LOG_PATH.is_file():
         raise ValueError("缺少词库或日志，请先完成首次 init")
-    try:
-        pending.mkdir()
-    except FileExistsError:
-        raise ValueError("存在未完成或正在执行的评分；停止其他写入，核对后运行 recover-grade")
-    try:
-        originals = {p.name: file_hash(p) for p in (VOCAB_PATH, LOG_PATH)}
-        for path, fields in ((VOCAB_PATH, VOCAB_FIELDS), (LOG_PATH, LOG_FIELDS)):
-            with path.open(encoding="utf-8-sig", newline="") as handle:
-                if next(csv.reader(handle), []) != fields:
-                    raise ValueError(f"{path.name} 表头不匹配；先检查版本，不自动迁移")
-        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
-        logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
-        by_word = {normalize_word(row["word"]): row for row in rows}
-        if len(by_word) != len(rows) or "" in by_word:
-            raise ValueError("词库存在空词或重复词，请先检查")
-        seen = {(log["session_id"], normalize_word(log["word"]), log["phase"]): log for log in logs}
-        first_counts = _first_log_counts(logs)
-        messages = []
-        allowed = {"word", "result", "session_id", "phase", "quiz_type", "answer", "expected", "error_type"}
-        for raw in records:
-            if not isinstance(raw, dict) or set(raw) - allowed or any(not isinstance(value, str) for value in raw.values()):
-                raise ValueError("评分须为已知字段组成的字符串对象")
-            key = normalize_word(raw.get("word", ""))
-            if key not in by_word:
-                raise ValueError(f"未找到：{key}")
-            row = by_word[key]
-            try:
-                rc = int(row.get("review_count") or "0")
-            except ValueError as exc:
-                raise ValueError(f"{key}: review_count 不是整数") from exc
-            if rc > 0 and first_counts[key] < rc:
-                raise ValueError(
-                    f"{key}: 词表 review_count={rc} 大于日志首轮记录数（{first_counts[key]}），疑似日志丢失或为空表头；"
-                    "禁止直接评分以免重复计次。请先恢复 review_log.csv，若为旧库无日志导入请先运行 migrate-v2 --seed-missing-logs"
-                )
-            result = canonical_result(raw.get("result", ""))
-            session_id = raw.get("session_id", "").strip() or f"{today().isoformat()}-default"
-            phase = raw.get("phase", "first")
-            quiz_type = raw.get("quiz_type", "meaning")
-            if result not in RESULTS or phase not in PHASES or quiz_type not in QUIZ_TYPES:
-                raise ValueError(f"{key}: 无效 result、phase 或 quiz_type")
-            identity = (session_id, key, phase)
-            if identity in seen:
-                raise ValueError(f"{key}: session {session_id} already has a {phase} result")
-            first = seen.get((session_id, key, "first"))
-            if phase == "repair" and (not first or first["result"] == "mastered"):
-                raise ValueError(f"{key}: repair requires an uncertain/missed first-pass result")
-            row = by_word[key]
-            old_level = row.get("level") or "新词"
-            if phase == "first":
-                row["level"] = next_level(old_level, result)
-                row["review_count"] = str(int(row.get("review_count") or "0") + 1)
-                first_counts[key] += 1
-                interval = CORRECT_INTERVALS[row["level"]] if result == "mastered" else WRONG_INTERVAL_DAYS
-                row["next_review"] = (today() + timedelta(days=interval)).isoformat()
-                row["updated_date"] = today().isoformat()
-            log = normalize_log_row({
-                "timestamp": now_iso(), "session_id": session_id, "word": row["word"],
-                "quiz_type": quiz_type, "phase": phase, "result": result,
-                "user_answer": raw.get("answer", ""), "expected": raw.get("expected") or row.get("meaning", ""),
-                "error_type": raw.get("error_type", ""),
-            })
-            logs.append(log)
-            seen[identity] = log
-            messages.append(f"{key}: {phase} {result}; {old_level} -> {row['level']}; next_review={row['next_review']}")
-        states = {}
-        for path, fields, values in ((VOCAB_PATH, VOCAB_FIELDS, rows), (LOG_PATH, LOG_FIELDS, logs)):
-            shutil.copy2(path, pending / (path.name + ".old"))
-            if path == VOCAB_PATH and all(record.get("phase", "first") == "repair" for record in records):
-                shutil.copy2(path, pending / (path.name + ".new"))
-            else:
-                write_csv(pending / (path.name + ".new"), fields, values)
-            if file_hash(path) != originals[path.name] or file_hash(pending / (path.name + ".old")) != originals[path.name]:
-                raise ValueError("评分期间主存发生变化，本批次未提交")
-            states[path.name] = {"old": originals[path.name], "new": file_hash(pending / (path.name + ".new"))}
-        manifest_temp = pending / "manifest.tmp"
-        manifest_temp.write_text(json.dumps(states), encoding="utf-8")
-        os.replace(manifest_temp, pending / "manifest.json")
-        for path in (VOCAB_PATH, LOG_PATH):
-            if file_hash(path) != states[path.name]["old"]:
-                raise ValueError("提交前检测到外部变更；保留现场")
-            os.replace(pending / (path.name + ".new"), path)
-        if any(file_hash(DATA_DIR / name) != state["new"] for name, state in states.items()):
-            raise ValueError("评分读回不一致；保留现场")
-    except BaseException:
-        if not (pending / "manifest.json").exists():
-            shutil.rmtree(pending)
-        raise
-    shutil.rmtree(pending)
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        try:
+            pending.mkdir()
+        except FileExistsError:
+            raise ValueError("存在未完成或正在执行的评分；停止其他写入，核对后运行 recover-grade")
+        try:
+            originals = {p.name: file_hash(p) for p in (VOCAB_PATH, LOG_PATH)}
+            for path, fields in ((VOCAB_PATH, VOCAB_FIELDS), (LOG_PATH, LOG_FIELDS)):
+                with path.open(encoding="utf-8-sig", newline="") as handle:
+                    if next(csv.reader(handle), []) != fields:
+                        raise ValueError(f"{path.name} 表头不匹配；先检查版本，不自动迁移")
+            rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
+            logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
+            by_word = {normalize_word(row["word"]): row for row in rows}
+            if len(by_word) != len(rows) or "" in by_word:
+                raise ValueError("词库存在空词或重复词，请先检查")
+            seen = {(log["session_id"], normalize_word(log["word"]), log["phase"]): log for log in logs}
+            first_counts = _first_log_counts(logs)
+            messages = []
+            allowed = {"word", "result", "session_id", "phase", "quiz_type", "answer", "expected", "error_type"}
+            for raw in records:
+                if not isinstance(raw, dict) or set(raw) - allowed or any(not isinstance(value, str) for value in raw.values()):
+                    raise ValueError("评分须为已知字段组成的字符串对象")
+                key = normalize_word(raw.get("word", ""))
+                if key not in by_word:
+                    raise ValueError(f"未找到：{key}")
+                row = by_word[key]
+                try:
+                    rc = int(row.get("review_count") or "0")
+                except ValueError as exc:
+                    raise ValueError(f"{key}: review_count 不是整数") from exc
+                if rc > 0 and first_counts[key] < rc:
+                    raise ValueError(
+                        f"{key}: 词表 review_count={rc} 大于日志首轮记录数（{first_counts[key]}），疑似日志丢失或为空表头；"
+                        "禁止直接评分以免重复计次。请先恢复 review_log.csv，若为旧库无日志导入请先运行 migrate-v2 --seed-missing-logs"
+                    )
+                result = canonical_result(raw.get("result", ""))
+                session_id = raw.get("session_id", "").strip() or f"{today().isoformat()}-default"
+                phase = raw.get("phase", "first")
+                quiz_type = raw.get("quiz_type", "meaning")
+                if result not in RESULTS or phase not in PHASES or quiz_type not in QUIZ_TYPES:
+                    raise ValueError(f"{key}: 无效 result、phase 或 quiz_type")
+                identity = (session_id, key, phase)
+                if identity in seen:
+                    raise ValueError(f"{key}: session {session_id} already has a {phase} result")
+                first = seen.get((session_id, key, "first"))
+                if phase == "repair" and (not first or first["result"] == "mastered"):
+                    raise ValueError(f"{key}: repair requires an uncertain/missed first-pass result")
+                row = by_word[key]
+                old_level = row.get("level") or "新词"
+                if phase == "first":
+                    row["level"] = next_level(old_level, result)
+                    row["review_count"] = str(int(row.get("review_count") or "0") + 1)
+                    first_counts[key] += 1
+                    interval = CORRECT_INTERVALS[row["level"]] if result == "mastered" else WRONG_INTERVAL_DAYS
+                    row["next_review"] = (today() + timedelta(days=interval)).isoformat()
+                    row["updated_date"] = today().isoformat()
+                log = normalize_log_row({
+                    "timestamp": now_iso(), "session_id": session_id, "word": row["word"],
+                    "quiz_type": quiz_type, "phase": phase, "result": result,
+                    "user_answer": raw.get("answer", ""), "expected": raw.get("expected") or row.get("meaning", ""),
+                    "error_type": raw.get("error_type", ""),
+                })
+                logs.append(log)
+                seen[identity] = log
+                messages.append(f"{key}: {phase} {result}; {old_level} -> {row['level']}; next_review={row['next_review']}")
+            states = {}
+            for path, fields, values in ((VOCAB_PATH, VOCAB_FIELDS, rows), (LOG_PATH, LOG_FIELDS, logs)):
+                shutil.copy2(path, pending / (path.name + ".old"))
+                if path == VOCAB_PATH and all(record.get("phase", "first") == "repair" for record in records):
+                    shutil.copy2(path, pending / (path.name + ".new"))
+                else:
+                    write_csv(pending / (path.name + ".new"), fields, values)
+                if file_hash(path) != originals[path.name] or file_hash(pending / (path.name + ".old")) != originals[path.name]:
+                    raise ValueError("评分期间主存发生变化，本批次未提交")
+                states[path.name] = {"old": originals[path.name], "new": file_hash(pending / (path.name + ".new"))}
+            manifest_temp = pending / "manifest.tmp"
+            manifest_temp.write_text(json.dumps(states), encoding="utf-8")
+            os.replace(manifest_temp, pending / "manifest.json")
+            for path in (VOCAB_PATH, LOG_PATH):
+                if file_hash(path) != states[path.name]["old"]:
+                    raise ValueError("提交前检测到外部变更；保留现场")
+                os.replace(pending / (path.name + ".new"), path)
+            if any(file_hash(DATA_DIR / name) != state["new"] for name, state in states.items()):
+                raise ValueError("评分读回不一致；保留现场")
+        except BaseException:
+            if not (pending / "manifest.json").exists():
+                shutil.rmtree(pending)
+            raise
+        shutil.rmtree(pending)
     if len(messages) == 1:
         print(messages[0])
     else:
@@ -863,6 +1132,8 @@ def cmd_grade_batch(args: argparse.Namespace) -> int:
 
 
 def cmd_stats(args: argparse.Namespace) -> int:
+    if args.recent < 0:
+        raise ValueError("--recent must be >= 0 (0 means all first-pass logs)")
     rows = load_vocab()
     logs = load_log()
     level_counts = Counter(row.get("level", "") for row in rows)
@@ -917,6 +1188,8 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 
 def cmd_cram(args: argparse.Namespace) -> int:
+    if args.limit < 0:
+        raise ValueError("--limit must be >= 0 (0 means all matching rows)")
     wanted = {item.strip() for item in args.level.split(",") if item.strip()}
     rows = [row for row in load_vocab() if row.get("level") in wanted]
     rows = sort_for_review(rows)
@@ -993,10 +1266,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args()
     try:
+        _ensure_paths()
         return int(args.func(args))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 

@@ -106,7 +106,93 @@ def main():
             assert tz_rows[0]["date"] == expected_date, (tz_name, tz_rows)
             assert tz_rows[1]["date"] == "2026-01-02", tz_rows
 
-    print("PASS: kaoyan-writing essay_check (Part A/B, en1/en2, residue, repeat) and records (add/repeat/reject/BOM-free/stats/timezone)")
+        # 5. Part/score bounds, year/date/--last validation, --exam filtering, legacy 10-col compat, +99 tz, --help, non-dict profile, concurrency
+        rec_script = str(SCRIPTS / "records.py")
+        val_env = {"KAOYAN_WRITING_DATA_DIR": str(tmp / "val-db"), "KAOYAN_PROFILE_POINTER": str(tmp / "no-ptr.json")}
+
+        r_bad_part = run([py, "-B", rec_script, "add", "--year", "2024", "--part", "C", "--template", "1", "--words", "100", "--score", "8", "--issues", "拼写", "--focus", "x"], env=val_env)
+        assert r_bad_part.returncode != 0
+
+        for bad_args in (
+            ["--year", "2024", "--part", "A", "--template", "1", "--words", "100", "--score", "11", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "A", "--template", "1", "--words", "100", "--score", "11/15", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "B", "--exam", "en2", "--template", "5", "--words", "160", "--score", "16", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "B", "--exam", "英语二", "--template", "5", "--words", "160", "--score", "16/20", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "B", "--exam", "en1", "--template", "5", "--words", "180", "--score", "21", "--issues", "拼写", "--focus", "x"],
+            ["--year", "NOTAYEAR", "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--issues", "拼写", "--focus", "x"],
+            ["--year", "1800", "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--date", "2026-02-30", "--issues", "拼写", "--focus", "x"],
+            ["--year", "2024", "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--date", "2026-1-5", "--issues", "拼写", "--focus", "x"],
+        ):
+            rb = run([py, "-B", rec_script, "add", *bad_args], env=val_env)
+            assert rb.returncode != 0, f"expected failure for {bad_args}, got rc=0"
+
+        assert run([py, "-B", rec_script, "add", "--year", "2024", "--part", "B", "--exam", "en1", "--template", "5", "--words", "180", "--score", "18", "--issues", "论证断裂", "--focus", "补论据"], env=val_env).returncode == 0
+        assert run([py, "-B", rec_script, "add", "--year", "自拟", "--part", "B", "--exam", "英语二", "--template", "none", "--words", "165", "--score", "14/15", "--issues", "数据事实", "--focus", "核对单位"], env=val_env).returncode == 0
+        st_en1 = run([py, "-B", rec_script, "stats", "--exam", "en1"], env=val_env)
+        st_en2 = run([py, "-B", rec_script, "stats", "--exam", "en2"], env=val_env)
+        assert st_en1.returncode == 0 and "篇数: 1" in st_en1.stdout and "平均 18.0" in st_en1.stdout, st_en1.stdout
+        assert st_en2.returncode == 0 and "篇数: 1" in st_en2.stdout and "平均 14.0" in st_en2.stdout, st_en2.stdout
+
+        # --last -1 and --last 0 rejected
+        for bad_last in ("-1", "0"):
+            rl = run([py, "-B", rec_script, "stats", "--last", bad_last], env=val_env)
+            assert rl.returncode != 0, f"--last {bad_last} should fail"
+
+        # Legacy 10-column records.csv read seamlessly and upgraded cleanly on add
+        leg_dir = tmp / "legacy-10col"
+        leg_dir.mkdir()
+        (leg_dir / "records.csv").write_text(
+            "date,year,part,template,words,score,issues,focus,note,source\n"
+            "2026-09-01,2023,A,1,100,8,拼写,检查拼写,,\n",
+            encoding="utf-8",
+        )
+        leg_env = {"KAOYAN_WRITING_DATA_DIR": str(leg_dir), "KAOYAN_PROFILE_POINTER": str(tmp / "no-ptr.json")}
+        assert "篇数: 1" in run([py, "-B", rec_script, "stats"], env=leg_env).stdout
+        assert run([py, "-B", rec_script, "add", "--year", "2024", "--part", "B", "--exam", "en2", "--template", "none", "--words", "160", "--score", "13", "--issues", "拼写", "--focus", "复查"], env=leg_env).returncode == 0
+        assert "篇数: 2" in run([py, "-B", rec_script, "stats"], env=leg_env).stdout
+
+        # timezone: "+99" handled safely without crash
+        tz99_dir = tmp / "tz99"
+        tz99_prof = tmp / "tz99-prof.json"
+        tz99_prof.write_text(json.dumps({"schema": "kaoyan-skills-profile-v1", "timezone": "+99", "paths": {"writing_dir": str(tz99_dir)}}), encoding="utf-8")
+        r_tz99 = run([py, "-B", rec_script, "add", "--year", "2024", "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--issues", "拼写", "--focus", "x"], env={"KAOYAN_PROFILE": str(tz99_prof), "KAOYAN_WRITING_DATA_DIR": ""})
+        assert r_tz99.returncode == 0, r_tz99.stderr
+
+        # --help under bad KAOYAN_PROFILE exits 0
+        r_help = run([py, "-B", rec_script, "--help"], env={"KAOYAN_PROFILE": str(tmp / "missing-prof.json")})
+        assert r_help.returncode == 0, r_help.stderr
+
+        # Non-dict profile.json and truthy non-dict paths rejected cleanly without AttributeError
+        for idx, payload in enumerate(([], {"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]})):
+            bp = tmp / f"bad-w-prof-{idx}.json"
+            bp.write_text(json.dumps(payload), encoding="utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_") and k != "WRITING_DATA_DIR"}
+            clean_env["PYTHONUTF8"] = "1"
+            clean_env["KAOYAN_PROFILE"] = str(bp)
+            pr = subprocess.run([py, "-B", rec_script, "stats"], env=clean_env, capture_output=True, text=True, encoding="utf-8")
+            assert pr.returncode != 0 and "AttributeError" not in pr.stderr, pr.stderr
+
+        # Concurrent 6-process add preserves all 6/6 rows
+        conc_dir = tmp / "conc-writing"
+        conc_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_") and k != "WRITING_DATA_DIR"}
+        conc_env["PYTHONUTF8"] = "1"
+        conc_env["KAOYAN_WRITING_DATA_DIR"] = str(conc_dir)
+        conc_env["KAOYAN_PROFILE_POINTER"] = str(tmp / "no-ptr.json")
+        procs = [
+            subprocess.Popen(
+                [py, "-B", rec_script, "add", "--year", str(2019 + i), "--part", "A", "--template", "1", "--words", "100", "--score", "8", "--issues", "拼写", "--focus", f"f{i}"],
+                env=conc_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8",
+            )
+            for i in range(1, 7)
+        ]
+        for proc in procs:
+            out_s, err_s = proc.communicate(timeout=30)
+            assert proc.returncode == 0, out_s + err_s
+        with (conc_dir / "records.csv").open(encoding="utf-8", newline="") as f:
+            assert len(list(csv.DictReader(f))) == 6
+
+    print("PASS: kaoyan-writing essay_check (Part A/B, en1/en2, residue, repeat) and records (add/repeat/reject/BOM-free/stats/timezone/bounds/exam/last/profile/concurrency)")
 
 
 if __name__ == "__main__":

@@ -203,7 +203,7 @@ class PoliticsLocalTests(unittest.TestCase):
         folder, manifest = self.frozen_batch()
         manifest["confirmed_complete"] = True
         original = (self.root / "data/questions.csv").read_bytes()
-        with patch.object(self.module, "write_two_csv_atomic", side_effect=OSError("test failure")):
+        with patch.dict(os.environ, self.env), patch.object(self.module, "write_two_csv_atomic", side_effect=OSError("test failure")):
             with self.assertRaises(OSError), contextlib.redirect_stdout(io.StringIO()):
                 self.module.cmd_archive_mock(argparse.Namespace(input=str(self.save_manifest(manifest))))
         self.assertEqual((folder / "one.jpg").read_bytes(), b"one.jpg")
@@ -317,6 +317,195 @@ class PoliticsLocalTests(unittest.TestCase):
         wb3_redo = dict(wb3_bad, attempt_type="redo", redo_status="重做仍错")
         self.upsert(wb3_redo)
         self.assertIn("重做仍错", self.run_cli("redo-list"))
+
+    def test_concurrent_six_process_upsert_preserves_all_records(self):
+        procs = []
+        for idx in range(1, 7):
+            p_in = self.root / f"conc-{idx}.jsonl"
+            rec = self.record(batch_id=f"conc-batch-{idx}", question_no=idx)
+            p_in.write_text(json.dumps(rec, ensure_ascii=False) + "\n", encoding="utf-8")
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-B", "-X", "utf8", str(SCRIPT), "upsert", "--input", str(p_in)],
+                    env=self.env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+            )
+        results = []
+        for proc in procs:
+            out, err = proc.communicate(timeout=30)
+            results.append((proc.returncode, out, err))
+        for rc, out, err in results:
+            self.assertEqual(rc, 0, out + err)
+        qs = self.read_csv("questions.csv")
+        atts = self.read_csv("attempts.csv")
+        self.assertEqual(len(qs), 6)
+        self.assertEqual(len(atts), 6)
+        self.assertEqual({int(q["question_no"]) for q in qs}, {1, 2, 3, 4, 5, 6})
+        self.run_cli("validate", "--scope", "data")
+
+    def test_archive_mock_updates_relative_evidence_paths(self):
+        folder = self.root / "inbox/模拟题错题/2027 模拟卷A/第1套"
+        folder.mkdir(parents=True)
+        for name in ("one.jpg", "two.jpg"):
+            (folder / name).write_bytes(name.encode())
+        args = ("freeze-mock", "--folder", folder, "--source-version", "2027", "--source", "模拟卷A", "--paper-no", "第1套", "--date", "2026-11-17")
+        manifest = json.loads(self.run_cli(*args))
+        rel_one = "inbox/模拟题错题/2027 模拟卷A/第1套/one.jpg"
+        rel_two = "inbox/模拟题错题/2027 模拟卷A/第1套/two.jpg"
+        self.upsert(
+            self.record(batch_id=manifest["batch_id"], question_no=17, evidence_paths=[rel_one]),
+            self.record(batch_id=manifest["batch_id"], question_no=18, evidence_paths=[rel_two]),
+        )
+        manifest["confirmed_complete"] = True
+        manifest["items"] = [
+            dict(files=[name], question_id=q["question_id"], resolution="saved", confirmed=True)
+            for q, name in zip(self.read_csv("questions.csv"), ("one.jpg", "two.jpg"))
+        ]
+        self.run_cli("archive-mock", "--input", self.save_manifest(manifest))
+        for table in ("questions.csv", "attempts.csv"):
+            for row in self.read_csv(table):
+                ev = row["evidence_paths"]
+                self.assertNotIn("inbox/", ev)
+                self.assertTrue(ev.startswith(f"processed/{manifest['batch_id']}/"), ev)
+                self.assertTrue((self.root / ev).is_file(), ev)
+
+    def test_same_day_aware_redo_after_naive_initial(self):
+        init_rec = self.record(
+            batch_id="naive-init",
+            seen_date="2026-11-04",
+            timestamp="2026-11-04T00:00:00",
+        )
+        aware_redo = self.record(
+            batch_id="aware-redo",
+            seen_date="2026-11-04",
+            timestamp="2026-11-04T06:00:00+08:00",
+            attempt_type="redo",
+            redo_status="重做已对",
+            performance="确定做对",
+            my_answer="AC",
+            root_cause="",
+            lesson="",
+            analysis="",
+            question_text="",
+        )
+        self.upsert(init_rec)
+        self.upsert(aware_redo)
+        self.assertEqual(len(self.read_csv("attempts.csv")), 2)
+        self.run_cli("validate", "--scope", "data")
+
+    def test_boolean_question_no_and_negative_top_rejected(self):
+        self.upsert(self.record(question_no=True), code=2)
+        self.upsert(self.record(question_no=False), code=2)
+        self.assertEqual(self.read_csv("questions.csv"), [])
+        self.run_cli("weak", "--top", "-1", code=2)
+        self.run_cli("weak", "--top", "0", code=2)
+        self.run_cli("redo-list", "--top", "-1", code=2)
+
+    def test_validate_catches_drifted_counts(self):
+        self.upsert(self.record())
+        q_path = self.root / "data/questions.csv"
+        rows = self.read_csv("questions.csv")
+        rows[0]["attempt_count"] = "5"
+        with q_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+        out = self.run_cli("validate", "--scope", "data", code=1)
+        self.assertIn("attempt_count=5", out)
+        rows[0]["attempt_count"] = "1"
+        rows[0]["wrong_count"] = "0"
+        with q_path.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0].keys()), lineterminator="\n")
+            writer.writeheader()
+            writer.writerows(rows)
+        out2 = self.run_cli("validate", "--scope", "data", code=1)
+        self.assertIn("wrong_count=0", out2)
+
+    def test_timezone_profile_help_and_nondict_profile(self):
+        # --help must succeed even when KAOYAN_PROFILE points to a missing/invalid file
+        bad_env = dict(os.environ, KAOYAN_PROFILE=str(self.root / "does-not-exist.json"))
+        help_res = subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(SCRIPT), "--help"],
+            env=bad_env,
+            text=True,
+            encoding="utf-8",
+            capture_output=True,
+        )
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+
+        # Non-dict profile.json and truthy non-dict paths rejected cleanly without AttributeError
+        for idx, payload in enumerate(([], {"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]})):
+            prof = self.root / f"bad-prof-{idx}.json"
+            prof.write_text(json.dumps(payload), encoding="utf-8")
+            penv = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+            penv["KAOYAN_PROFILE"] = str(prof)
+            res = subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", str(SCRIPT), "validate", "--scope", "data"],
+                env=penv,
+                text=True,
+                encoding="utf-8",
+                capture_output=True,
+            )
+            self.assertNotEqual(res.returncode, 0)
+            self.assertNotIn("AttributeError", res.stderr)
+
+        # Etc/GMT+12 timezone respected by freeze-mock, update-redo, and stats --week
+        import datetime as dt
+        tz_dir = self.root / "tz-politics"
+        tz_prof = self.root / "tz-prof.json"
+        tz_prof.write_text(
+            json.dumps({
+                "schema": "kaoyan-skills-profile-v1",
+                "timezone": "Etc/GMT+12",
+                "paths": {"politics_dir": str(tz_dir)},
+            }),
+            encoding="utf-8",
+        )
+        tz_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+        tz_env["KAOYAN_PROFILE"] = str(tz_prof)
+        fixed_utc = dt.datetime(2026, 12, 23, 5, 0, tzinfo=dt.timezone.utc)  # 2026-12-22 in Etc/GMT+12
+        with patch.dict(os.environ, tz_env, clear=True):
+            spec = importlib.util.spec_from_file_location("politics_tz_mod", SCRIPT)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            with patch.object(mod, "_utc_now", return_value=fixed_utc):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod.cmd_init(argparse.Namespace())
+                folder = tz_dir / "inbox/模拟题错题/2027 卷Z/第1套"
+                folder.mkdir(parents=True)
+                (folder / "p1.jpg").write_bytes(b"img")
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    mod.cmd_freeze_mock(argparse.Namespace(
+                        folder=str(folder), source_version="2027", source="卷Z", paper_no="第1套", date=None,
+                    ))
+                self.assertEqual(json.loads(buf.getvalue())["seen_date"], "2026-12-22")
+                wb = self.record(
+                    batch_id="tz-wb", source_kind="习题集", source="自编", paper_no="",
+                    source_chapter="第一章", mapped_unit="1. 导论", seen_date="2026-12-20",
+                    evidence_paths=[str(folder / "p1.jpg")],
+                )
+                in_j = self.root / "tz-wb.jsonl"
+                in_j.write_text(json.dumps(wb, ensure_ascii=False) + "\n", encoding="utf-8")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod.cmd_upsert(argparse.Namespace(input=str(in_j)))
+                with (tz_dir / "data/questions.csv").open(encoding="utf-8", newline="") as fh:
+                    qid = list(csv.DictReader(fh))[0]["question_id"]
+                with contextlib.redirect_stdout(io.StringIO()):
+                    mod.cmd_update_redo(argparse.Namespace(question_id=qid, status="重做已对", date=None))
+                with (tz_dir / "data/questions.csv").open(encoding="utf-8", newline="") as fh:
+                    q_row = list(csv.DictReader(fh))[0]
+                self.assertEqual(q_row["last_redo_date"], "2026-12-22")
+                # 2026-12-20 is Sunday of previous week relative to Tuesday 2026-12-22
+                st_buf = io.StringIO()
+                with contextlib.redirect_stdout(st_buf):
+                    mod.cmd_stats(argparse.Namespace(week=True))
+                self.assertIn("本周：0 次", st_buf.getvalue())
+                self.assertIn("上周：1 次", st_buf.getvalue())
 
 
 if __name__ == "__main__":

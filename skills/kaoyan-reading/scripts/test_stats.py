@@ -307,7 +307,125 @@ def main():
             row_after = list(csv.DictReader(f))[0]
             assert row_after["attempt_id"] == "B" and row_after["redo_status"] == "重做仍错", row_after
 
-    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/replay-preserve/chronology/link-integrity/migration/en2-variant/stats/trend)")
+        # Concurrent 6-process upsert-attempt preserves all 6/6 attempts
+        conc_db = tmp / "conc-db"
+        conc_env = {"KAOYAN_READING_DATA_DIR": str(conc_db), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        assert run(["init"], conc_env).returncode == 0
+        procs = []
+        merged_conc = os.environ.copy()
+        merged_conc["PYTHONUTF8"] = "1"
+        merged_conc.update(conc_env)
+        for i in range(1, 7):
+            jf = tmp / f"conc-att-{i}.jsonl"
+            jf.write_text(
+                json.dumps({
+                    "attempt_id": f"conc-{i}",
+                    "exam": "en1",
+                    "year": str(2019 + i),
+                    "module": "阅读",
+                    "unit": "Text 1",
+                    "date": "2026-10-01",
+                }) + "\n",
+                encoding="utf-8",
+            )
+            procs.append(
+                subprocess.Popen(
+                    [sys.executable, "-B", str(STATS), "upsert-attempt", "--input", str(jf)],
+                    env=merged_conc,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                )
+            )
+        for proc in procs:
+            out, err_s = proc.communicate(timeout=30)
+            assert proc.returncode == 0, out + err_s
+        with (conc_db / "attempts.csv").open(encoding="utf-8", newline="") as f:
+            conc_rows = list(csv.DictReader(f))
+        assert len(conc_rows) == 6, f"expected 6 concurrent attempts, got {len(conc_rows)}"
+        assert run(["validate"], conc_env).returncode == 0
+
+        # Read-only commands create zero files on missing dir, and fail on half-missing store
+        missing_dir = tmp / "never-created-reading"
+        missing_env = {"KAOYAN_READING_DATA_DIR": str(missing_dir), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        for ro_args in (["validate"], ["stats"], ["compare"], ["worst"], ["trend"]):
+            ro_res = run(ro_args, missing_env)
+            assert ro_res.returncode == 0, f"{ro_args}: {ro_res.stdout} {ro_res.stderr}"
+            assert not missing_dir.exists(), f"{ro_args} created missing dir!"
+
+        half_dir = tmp / "half-missing-reading"
+        half_env = {"KAOYAN_READING_DATA_DIR": str(half_dir), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        assert run(["init"], half_env).returncode == 0
+        (half_dir / "attempts.csv").unlink()
+        for ro_args in (["validate"], ["stats"]):
+            hm_res = run(ro_args, half_env)
+            assert hm_res.returncode != 0, f"{ro_args} should fail on half-missing store"
+            assert not (half_dir / "attempts.csv").exists(), f"{ro_args} silently recreated attempts.csv!"
+
+        # JSON null optional fields become "" (never literal "None")
+        null_db = tmp / "null-db"
+        null_env = {"KAOYAN_READING_DATA_DIR": str(null_db), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        null_att = tmp / "null-att.jsonl"
+        null_att.write_text(json.dumps({
+            "attempt_id": "att-null", "exam": "en1", "year": "2024", "module": "阅读",
+            "unit": "Text 1", "variant": None, "date": "2026-10-01",
+            "time_minutes": None, "score_actual": None, "score_low": None, "score_high": None, "review_page": None,
+        }) + "\n", encoding="utf-8")
+        assert run(["upsert-attempt", "--input", str(null_att)], null_env).returncode == 0
+        null_err = tmp / "null-err.jsonl"
+        null_err.write_text(json.dumps({
+            "attempt_id": "att-null", "exam": "en1", "year": "2024", "module": "阅读",
+            "unit": "Text 1", "variant": None, "item": "21", "item_type": "细节题",
+            "root_cause": "定位", "detail_cause": "定位偏", "result": "做错",
+            "issue_details": None, "lesson": "核对原句", "date": "2026-10-01",
+            "redo_status": None, "review_page": None, "error_group": None,
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        assert run(["upsert", "--input", str(null_err)], null_env).returncode == 0
+        assert "None" not in (null_db / "attempts.csv").read_text(encoding="utf-8")
+        assert "None" not in (null_db / "errors.csv").read_text(encoding="utf-8")
+
+        # Non-UTF8 input fails cleanly with rc=2 and no traceback
+        bad_utf8 = tmp / "bad-utf8.jsonl"
+        bad_utf8.write_bytes(b"\xff\xfe\x00\x01")
+        u_res = run(["upsert-attempt", "--input", str(bad_utf8)], null_env)
+        assert u_res.returncode == 2 and "ERROR:" in u_res.stderr and "Traceback" not in u_res.stderr, u_res.stderr
+
+        import datetime as dt
+        import importlib.util
+        from unittest.mock import patch
+        tz_dir = tmp / "tz-reading"
+        tz_prof = tmp / "tz-reading-prof.json"
+        tz_prof.write_text(json.dumps({
+            "schema": "kaoyan-skills-profile-v1",
+            "timezone": "Etc/GMT+12",
+            "paths": {"reading_dir": str(tz_dir)},
+        }), encoding="utf-8")
+        tz_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+        tz_env["KAOYAN_PROFILE"] = str(tz_prof)
+        with patch.dict(os.environ, tz_env, clear=True):
+            spec = importlib.util.spec_from_file_location("reading_tz_mod", STATS)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            # 2026-12-23T05:00Z is 2026-12-22 in Etc/GMT+12
+            with patch.object(mod, "_utc_now", return_value=dt.datetime(2026, 12, 23, 5, 0, tzinfo=dt.timezone.utc)):
+                assert mod._today_local().isoformat() == "2026-12-22"
+
+        # --help under invalid KAOYAN_PROFILE exits 0
+        h_res = run(["--help"], {"KAOYAN_PROFILE": str(tmp / "missing-profile.json")})
+        assert h_res.returncode == 0, h_res.stderr
+
+        # Non-dict profile.json and truthy non-dict paths rejected cleanly without AttributeError
+        for idx, payload in enumerate(([], {"schema": "kaoyan-skills-profile-v1", "paths": ["bad"]})):
+            bp = tmp / f"bad-reading-prof-{idx}.json"
+            bp.write_text(json.dumps(payload), encoding="utf-8")
+            clean_env = {k: v for k, v in os.environ.items() if not k.startswith("KAOYAN_")}
+            clean_env["PYTHONUTF8"] = "1"
+            clean_env["KAOYAN_PROFILE"] = str(bp)
+            pr = subprocess.run([sys.executable, "-B", str(STATS), "stats"], env=clean_env, capture_output=True, text=True, encoding="utf-8")
+            assert pr.returncode != 0 and "AttributeError" not in pr.stderr, pr.stderr
+
+    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/replay-preserve/chronology/link-integrity/migration/en2-variant/stats/trend/concurrency/read-only/null/utf8/tz/profile)")
 
 
 if __name__ == "__main__":

@@ -17,67 +17,276 @@ Usage:
   Record whole-paper score estimate (or actual score):
     python -B scripts/local_store.py --score 2024 118 126 2026-10-11 --exam 数学二 --basis "选填 70/80，解答 48-56/70" [--real]
 """
+from __future__ import annotations
+
 import argparse
+import contextlib
 import copy
 import csv
+import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import re
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
 
 
-def _load_active_profile():
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
+
+
+def _load_active_profile(*, strict_explicit: bool = True):
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
         p = Path(explicit).expanduser()
         if not p.is_file():
-            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+            if strict_explicit:
+                raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+            return None
         try:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
+            if strict_explicit:
+                raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
+            return None
+        valid = _validate_profile_obj(cfg, p, explicit=strict_explicit)
+        if valid is None:
+            return None
+        return valid, p.resolve()
     candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -103,11 +312,11 @@ def _load_active_profile():
 
 def _resolve_store_dir(*, allow_missing_path: bool = False) -> Path:
     explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
-    loaded_explicit = _load_active_profile() if explicit_prof else None
+    loaded_explicit = _load_active_profile(strict_explicit=True) if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_MATH_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    loaded = loaded_explicit if explicit_prof else _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile(strict_explicit=True)
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("math_dir")
@@ -123,16 +332,16 @@ def _resolve_store_dir(*, allow_missing_path: bool = False) -> Path:
 
 
 def _now_iso() -> str:
-    loaded = _load_active_profile()
+    loaded = _load_active_profile(strict_explicit=False)
     tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai") if loaded else "Asia/Shanghai"
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(tz_name)).isoformat(timespec="seconds")
-    except Exception:
-        return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
+    tz = _resolve_tz(tz_name) or _resolve_tz("Asia/Shanghai") or timezone(timedelta(hours=8))
+    return datetime.now(tz).isoformat(timespec="seconds")
 
 
-DEFAULT_STORE = _resolve_store_dir(allow_missing_path=True)
+def __getattr__(name: str):
+    if name in {"DEFAULT_STORE", "DEFAULT_STORE_DIR"}:
+        return _resolve_store_dir(allow_missing_path=True)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 COLS = [
     "题目", "题号", "题目标识", "卷种", "来源页", "url", "模块", "章节", "题干", "错误类型", "深层错因",
@@ -226,40 +435,31 @@ def _all_snapshot_idents(snap: dict) -> list[str]:
 
 @contextmanager
 def _store_lock(root: Path, timeout_s: float = 3.0):
-    root.mkdir(parents=True, exist_ok=True)
     lock_path = root / ".store.lock"
-    deadline = time.monotonic() + timeout_s
-    fd = None
-    while True:
-        try:
-            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            os.write(fd, str(os.getpid()).encode("ascii"))
-            break
-        except FileExistsError:
-            if time.monotonic() >= deadline:
-                raise SystemExit(f"无法获取本地错题库写锁：{lock_path}（请确认无其他进程正在写入）")
-            time.sleep(0.05)
     try:
-        yield
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            lock_path.unlink()
-        except OSError:
-            pass
+        with _file_lock(lock_path, timeout=timeout_s):
+            yield
+    except TimeoutError as exc:
+        raise SystemExit(f"无法获取本地错题库写锁：{lock_path}（请确认无其他进程正在写入）") from exc
 
 
 def norm_exam(raw: str | None) -> str:
     val = (raw or "").strip()
     if val:
         return EXAM_ALIASES.get(val, val)
-    loaded = _load_active_profile()
+    loaded = _load_active_profile(strict_explicit=False)
     if loaded:
         prof_math = ((loaded[0].get("exam_profile") or {}).get("math") or "").strip()
         if prof_math:
             return EXAM_ALIASES.get(prof_math, prof_math)
     return "数学"
+
+
+def _row_exam_norm(r: dict) -> str:
+    val = cell(r.get("卷种")).strip()
+    if not val:
+        return "数学"
+    return EXAM_ALIASES.get(val, val)
 
 
 def norm_row(r: dict) -> dict:
@@ -297,26 +497,28 @@ def cell(v):
     return "" if v is None else str(v)
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
+def _validate_score_args(score_args) -> tuple[str, str, str, str]:
+    y, lo, hi, date_str = (str(s).strip() for s in score_args)
+    if not re.fullmatch(r"\d{4}", y) or not (1990 <= int(y) <= 2099):
+        raise SystemExit(f"错误：年份格式无效：{y!r}（需为 1990–2099 的四位年份）")
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", newline="", dir=path.parent,
-            prefix=f".{path.name}.", suffix=".tmp", delete=False,
-        ) as fh:
-            tmp = fh.name
-            fh.write(text)
-        os.replace(tmp, path)
-    finally:
-        if tmp and os.path.exists(tmp):
-            os.unlink(tmp)
+        lo_val = float(lo)
+        hi_val = float(hi)
+    except ValueError as exc:
+        raise SystemExit(f"错误：估分上下限必须为数字（收到 {lo!r}、{hi!r}）") from exc
+    if not (math.isfinite(lo_val) and math.isfinite(hi_val)) or not (0 <= lo_val <= hi_val <= 150):
+        raise SystemExit("错误：估分需满足有限数值且 0 ≤ 下限 ≤ 上限 ≤ 150")
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_str):
+        raise SystemExit(f"错误：批改日期格式无效：{date_str!r}（需为 YYYY-MM-DD）")
+    try:
+        date.fromisoformat(date_str)
+    except ValueError as exc:
+        raise SystemExit(f"错误：批改日期不是有效日历日期：{date_str!r}") from exc
+    return y, lo, hi, date_str
 
 
 def set_score(root: Path, a):
-    y, lo, hi, date_str = a.score
-    if not (0 <= float(lo) <= float(hi) <= 150):
-        raise SystemExit("估分需满足 0 ≤ 下限 ≤ 上限 ≤ 150")
+    y, lo, hi, date_str = _validate_score_args(a.score)
     exam = norm_exam(a.exam)
     root.mkdir(parents=True, exist_ok=True)
     path = root / SCORE_FILE
@@ -740,12 +942,20 @@ def _check_derived_recovery_hashes(root: Path, pending_obj: dict) -> list[str]:
 
 def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    if not isinstance(manifest, dict):
+        raise SystemExit("manifest 格式无效：顶层必须是 JSON 对象")
+    if manifest.get("protocol") != "kaoyan-math-write-manifest-v3":
+        raise SystemExit(
+            f"manifest protocol 不支持：{manifest.get('protocol')!r}（需要 'kaoyan-math-write-manifest-v3'）"
+        )
+    raw_hash = manifest.get("manifest_hash")
+    if not isinstance(raw_hash, str) or not raw_hash.strip():
+        raise SystemExit("manifest_hash 校验失败：缺少有效的 manifest_hash")
     content = {k: v for k, v in manifest.items() if k != "manifest_hash"}
     digest = hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    if manifest.get("manifest_hash") and manifest.get("manifest_hash") != digest:
+    if raw_hash != digest:
         raise SystemExit("manifest_hash 校验失败：manifest 在生成后被篡改")
 
-    import sys
     with _store_lock(root):
         pending_path = root / ".manifest-pending.json"
         recovering_same = False
@@ -1074,6 +1284,9 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
 
 
 def main():
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="维护纯本地数学错题库（CSV + Markdown + JSON）")
     ap.add_argument("--manifest", help="应用 review_bundle.py 生成的 manifest.json（原子并发校验落盘）")
     ap.add_argument("--export-live", help="从本地错题库导出 review_bundle.py 使用的 live.json")
@@ -1093,6 +1306,7 @@ def main():
 
     root = Path(a.store_dir) if a.store_dir else _resolve_store_dir()
     if a.score:
+        _validate_score_args(a.score)
         with _store_lock(root):
             set_score(root, a)
         return
@@ -1113,7 +1327,6 @@ def main():
     if not a.table:
         raise SystemExit("需要 --manifest、--table、--score 或 --check")
 
-    import sys
     incoming: dict[str, list[dict]] = {}
     for spec in a.table:
         name, _, path = spec.partition("=")
@@ -1133,6 +1346,45 @@ def main():
         snap["scope"] = "local-only"
         tables = {t["name"]: t for t in snap.get("tables", [])}
         explicit_exams = {"数学一", "数学二", "数学三"}
+
+        projected_tables: dict[str, dict[tuple[str, str], str]] = {}
+        for tname in TABLES:
+            pairs: dict[tuple[str, str], str] = {}
+            if not (a.replace and tname in incoming):
+                for er in tables.get(tname, {}).get("rows", []):
+                    k = key(er)
+                    if k:
+                        pairs[(_row_exam_norm(er), k)] = cell(er.get("题目")) or k
+            for nr in incoming.get(tname, []):
+                k = key(nr)
+                if k:
+                    pairs[(_row_exam_norm(nr), k)] = cell(nr.get("题目")) or k
+            projected_tables[tname] = pairs
+
+        cross_dups: list[str] = []
+        for name, new in incoming.items():
+            seen_pairs: set[tuple[str, str]] = set()
+            for r in new:
+                pair = (_row_exam_norm(r), key(r))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                for other_name in TABLES:
+                    if other_name == name:
+                        continue
+                    if pair in projected_tables.get(other_name, {}):
+                        cross_dups.append(
+                            f"{name} {cell(r.get('题目')) or pair[1]}（卷种={pair[0]}，题目标识={pair[1]}）已存在于 {other_name}"
+                        )
+        if cross_dups:
+            print(
+                "CONFLICT: 检测到跨表重复题目标识，已整批拒绝并保持原文件不变"
+                "（避免周复盘出现重复 uid；请保留在原表或先从原表移除后再迁移）：",
+                file=sys.stderr,
+            )
+            for msg in cross_dups:
+                print(f"  - {msg}", file=sys.stderr)
+            raise SystemExit(2)
 
         if not a.replace and not a.allow_regression:
             regressions: list[str] = []

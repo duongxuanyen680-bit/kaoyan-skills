@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Fetch verbatim template blocks by code from the configured or built-in recitation handbook."""
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -11,40 +13,63 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SKILL_ROOT.parents[1] if len(SKILL_ROOT.parents) >= 2 else SKILL_ROOT
 REPO_PRESET = REPO_ROOT / "presets/politics/essay-2027/recitation-handbook.md"
 LOCAL_PRESET = SKILL_ROOT / "references/recitation-handbook.md"
-HEADER_RE = re.compile(r"^###\s+\[(3[4-8]-\d)\]\s+(.+)$")
+HEADER_RE = re.compile(r"^###\s+\[(3[4-8]-\d+)\]\s+(.+)$")
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
 
 
 def _load_profile_handbook() -> Path | None:
@@ -89,12 +114,12 @@ def _load_profile_handbook() -> Path | None:
 
 
 def resolve_default_handbook() -> Path | None:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_profile_handbook()
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    explicit_hb = _load_profile_handbook() if explicit_prof else None
     env_path = os.environ.get("KAOYAN_POLITICS_ESSAY_HANDBOOK")
     if env_path:
         return Path(env_path).expanduser()
-    prof_path = _load_profile_handbook()
+    prof_path = explicit_hb if explicit_prof else _load_profile_handbook()
     if prof_path:
         return prof_path
     if REPO_PRESET.is_file():
@@ -105,7 +130,7 @@ def resolve_default_handbook() -> Path | None:
 
 
 def parse_handbook(path: Path) -> dict[str, str]:
-    lines = path.read_text(encoding="utf-8").splitlines()
+    lines = path.read_text(encoding="utf-8-sig").splitlines()
     blocks: dict[str, list[str]] = {}
     current_code = None
     for line in lines:
@@ -122,7 +147,15 @@ def parse_handbook(path: Path) -> dict[str, str]:
     return {code: "\n".join(buf).strip() for code, buf in blocks.items()}
 
 
+def _code_sort_key(code: str) -> tuple[int, int]:
+    a, b = code.split("-", 1)
+    return int(a), int(b)
+
+
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="Lookup Kaoyan politics essay templates by code.")
     parser.add_argument("--handbook", default=None, help="Path to recitation handbook Markdown")
     parser.add_argument("--codes", nargs="*", default=[], help="Template codes such as 34-4 37-5")
@@ -138,9 +171,13 @@ def main() -> int:
         )
         return 2
 
-    blocks = parse_handbook(handbook)
+    try:
+        blocks = parse_handbook(handbook)
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"ERROR: 无法读取模板手册 {handbook}：{exc}", file=sys.stderr)
+        return 2
     if args.list:
-        for code in sorted(blocks):
+        for code in sorted(blocks, key=_code_sort_key):
             first_line = blocks[code].splitlines()[0]
             print(f"{code}\t{first_line}")
         return 0

@@ -1,7 +1,10 @@
 """Count unique Politics questions and concept coverage; never write records."""
+from __future__ import annotations
 
+import argparse
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -23,11 +26,23 @@ def summarize(payload):
         points = row.get('points')
         if not isinstance(source, str) or not source.strip():
             raise ValueError(f'Row {i}: source_id is required.')
-        if isinstance(number, bool) or not isinstance(number, (int, str)) or not str(number).strip():
+        if isinstance(number, bool) or not isinstance(number, (int, str)):
             raise ValueError(f'Row {i}: an original whole-question number is required.')
-        number = str(number).strip()
-        if number.isdecimal():
-            number = str(int(number))
+        if isinstance(number, int):
+            if number <= 0:
+                raise ValueError(f'Row {i}: question number must be positive, got {number}.')
+            number = str(number)
+        else:
+            number = number.strip()
+            if not number:
+                raise ValueError(f'Row {i}: an original whole-question number is required.')
+            if re.fullmatch(r'-\d+', number):
+                raise ValueError(f'Row {i}: question number must be positive, got {number!r}.')
+            if number.isdecimal():
+                val = int(number)
+                if val <= 0:
+                    raise ValueError(f'Row {i}: question number must be positive, got {number!r}.')
+                number = str(val)
         if year is not None and (type(year) is not int or year <= 0):
             raise ValueError(f'Row {i}: year must be an integer or null.')
         if not isinstance(kind, str) or kind not in {'真题', '练习', '原创'}:
@@ -94,21 +109,32 @@ def _summarize_items(items):
     return result
 
 
-def main():
-    if len(sys.argv) != 2:
-        raise ValueError('Usage: summarize_questions.py <input.json|->')
-    raw = sys.stdin.read() if sys.argv[1] == '-' else Path(sys.argv[1]).read_text(encoding='utf-8-sig')
-    result = summarize(json.loads(raw))
-    if result['duplicate_rows']:
-        print(f"[INFO] Merged {result['duplicate_rows']} duplicate rows by source, year and number.", file=sys.stderr)
-    if 'by_source_kind' in result:
-        print('[WARN] Mixed sources. For exam frequency use by_source_kind, not the pooled counts.', file=sys.stderr)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description='Count unique Politics questions and concept coverage; never write records.'
+    )
+    parser.add_argument('input', help="JSON input file path, or '-' to read from stdin")
+    return parser
+
+
+def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
+    args = build_parser().parse_args()
+    try:
+        raw = sys.stdin.read() if args.input == '-' else Path(args.input).read_text(encoding='utf-8-sig')
+        result = summarize(json.loads(raw))
+        if result['duplicate_rows']:
+            print(f"[INFO] Merged {result['duplicate_rows']} duplicate rows by source, year and number.", file=sys.stderr)
+        if 'by_source_kind' in result:
+            print('[WARN] Mixed sources. For exam frequency use by_source_kind, not the pooled counts.', file=sys.stderr)
+        print(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False))
+        return 0
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        print(f'ERROR: {exc}', file=sys.stderr)
+        return 2
 
 
 if __name__ == '__main__':
-    try:
-        main()
-    except (ValueError, OSError) as exc:
-        print(f'ERROR: {exc}', file=sys.stderr)
-        sys.exit(1)
+    raise SystemExit(main())

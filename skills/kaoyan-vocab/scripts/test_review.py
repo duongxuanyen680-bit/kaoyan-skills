@@ -205,9 +205,98 @@ def main():
                 assert rows_tz['pinned']['added_date'] == '2026-01-05'
                 assert logs_tz[0]['timestamp'].startswith(expected_day)
                 assert logs_tz[0]['session_id'] == f'{expected_day}-default'
+
+            # Corrupt review_log.csv fails validate (missing session_id, invalid quiz_type, invalid phase)
+            corrupt_dir = Path(directory) / 'corrupt-log'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = corrupt_dir, corrupt_dir / 'vocab.csv', corrupt_dir / 'review_log.csv'
+            for bad_log_row in (
+                {'timestamp': '2026-10-01T10:00:00', 'session_id': '', 'word': 'alpha', 'quiz_type': 'meaning', 'phase': 'first', 'result': 'mastered'},
+                {'timestamp': '2026-10-01T10:00:00', 'session_id': 's1', 'word': 'alpha', 'quiz_type': 'BOGUS', 'phase': 'first', 'result': 'mastered'},
+                {'timestamp': '2026-10-01T10:00:00', 'session_id': 's1', 'word': 'alpha', 'quiz_type': 'meaning', 'phase': 'BOGUS', 'result': 'mastered'},
+            ):
+                r.write_csv(r.VOCAB_PATH, r.VOCAB_FIELDS, [r.default_row({'word': 'alpha', 'meaning': '测试', 'level': '新词'})])
+                r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [bad_log_row])
+                assert r.cmd_validate(argparse.Namespace()) == 1, f'corrupt log should fail validate: {bad_log_row}'
+
+            # Mismatched vocab.csv header rejected by upsert without modifying vocab.csv
+            hdr_dir = Path(directory) / 'bad-header'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = hdr_dir, hdr_dir / 'vocab.csv', hdr_dir / 'review_log.csv'
+            hdr_dir.mkdir(parents=True, exist_ok=True)
+            bad_vocab_content = 'wrong_col1,wrong_col2\nfoo,bar\n'
+            r.VOCAB_PATH.write_text(bad_vocab_content, encoding='utf-8')
+            r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [])
+            ok_in = Path(directory) / 'ok-word.jsonl'
+            ok_in.write_text(json.dumps({'word': 'gamma', 'meaning': '伽马'}) + '\n', encoding='utf-8')
+            rejected(lambda: r.cmd_upsert(argparse.Namespace(input=str(ok_in), dry_run=False)))
+            rejected(lambda: r.cmd_upsert(argparse.Namespace(input=str(ok_in), dry_run=True)))
+            assert r.VOCAB_PATH.read_text(encoding='utf-8') == bad_vocab_content
+
+            # Invalid level / next_review / review_count / non-dict JSONL rejected by upsert atomically
+            val_dir = Path(directory) / 'upsert-validate'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = val_dir, val_dir / 'vocab.csv', val_dir / 'review_log.csv'
+            r.write_csv(r.VOCAB_PATH, r.VOCAB_FIELDS, [r.default_row({'word': 'seed', 'meaning': '种子'})])
+            r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [])
+            seed_bytes = r.VOCAB_PATH.read_bytes()
+            for bad_line in (
+                json.dumps(['not', 'a', 'dict']),
+                json.dumps({'word': 'x1', 'level': '不存在等级'}, ensure_ascii=False),
+                json.dumps({'word': 'x2', 'next_review': '2026-13-45'}),
+                json.dumps({'word': 'x3', 'review_count': -1}),
+                json.dumps({'word': 'x4', 'review_count': 'abc'}),
+                json.dumps({'word': 'x5', 'review_count': True}),
+            ):
+                bad_in = Path(directory) / 'bad-upsert.jsonl'
+                bad_in.write_text(json.dumps({'word': 'good', 'meaning': 'ok'}) + '\n' + bad_line + '\n', encoding='utf-8')
+                rejected(lambda: r.cmd_upsert(argparse.Namespace(input=str(bad_in), dry_run=False)))
+                assert r.VOCAB_PATH.read_bytes() == seed_bytes
+
+            # CLI checks: negative --limit / --recent rejected, --help under bad KAOYAN_PROFILE succeeds,
+            # non-dict profile.json rejected cleanly, and 6-process concurrent upsert preserves 6/6 words
+            import os
+            import subprocess
+            import sys
+            script = Path(__file__).with_name('review.py')
+            cli_dir = Path(directory) / 'cli-checks'
+            base_env = {k: v for k, v in os.environ.items() if not k.startswith('KAOYAN_')}
+            base_env['PYTHONUTF8'] = '1'
+            cli_env = dict(base_env, KAOYAN_VOCAB_DATA_DIR=str(cli_dir), KAOYAN_PROFILE_POINTER=str(Path(directory) / 'no-ptr.json'))
+            assert subprocess.run([sys.executable, '-B', str(script), 'init'], env=cli_env, capture_output=True).returncode == 0
+            for neg_args in (['due', '--limit', '-1'], ['cram', '--limit', '-1'], ['stats', '--recent', '-1']):
+                nr = subprocess.run([sys.executable, '-B', str(script), *neg_args], env=cli_env, capture_output=True, text=True, encoding='utf-8')
+                assert nr.returncode == 2, f'{neg_args}: rc={nr.returncode} err={nr.stderr}'
+            hr = subprocess.run(
+                [sys.executable, '-B', str(script), '--help'],
+                env=dict(base_env, KAOYAN_PROFILE=str(Path(directory) / 'missing-prof.json')),
+                capture_output=True, text=True, encoding='utf-8',
+            )
+            assert hr.returncode == 0, hr.stderr
+            for idx, payload in enumerate(([], {'schema': 'kaoyan-skills-profile-v1', 'paths': ['bad']})):
+                bp = Path(directory) / f'bad-vocab-prof-{idx}.json'
+                bp.write_text(json.dumps(payload), encoding='utf-8')
+                pr = subprocess.run(
+                    [sys.executable, '-B', str(script), 'stats'],
+                    env=dict(base_env, KAOYAN_PROFILE=str(bp)),
+                    capture_output=True, text=True, encoding='utf-8',
+                )
+                assert pr.returncode != 0 and 'AttributeError' not in pr.stderr, pr.stderr
+
+            # Concurrent 6-process upsert
+            procs = []
+            for idx in range(1, 7):
+                wf = Path(directory) / f'conc-w-{idx}.jsonl'
+                wf.write_text(json.dumps({'word': f'concword{idx}', 'meaning': f'义{idx}'}, ensure_ascii=False) + '\n', encoding='utf-8')
+                procs.append(subprocess.Popen(
+                    [sys.executable, '-B', str(script), 'upsert', '--input', str(wf)],
+                    env=cli_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',
+                ))
+            for proc in procs:
+                out_s, err_s = proc.communicate(timeout=30)
+                assert proc.returncode == 0, out_s + err_s
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = cli_dir, cli_dir / 'vocab.csv', cli_dir / 'review_log.csv'
+            assert len(r.load_vocab()) == 6
         finally:
             r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = orig_dir, orig_vp, orig_lp
-    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing/header-only protection, empty error_type, timezone')
+    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing/header-only protection, empty error_type, timezone, corrupt-log/header/upsert/limit/profile/concurrency')
 
 
 if __name__ == '__main__':

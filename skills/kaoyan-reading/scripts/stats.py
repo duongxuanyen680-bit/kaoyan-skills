@@ -4,18 +4,23 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
+import ctypes
+import io
 import json
 import os
 import re
 import shutil
 import sys
 import tempfile
+import time
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.parse import urlparse
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 EXAMS = ["en1", "en2", "待确认"]
@@ -77,37 +82,232 @@ READING_UNITS = ["Text 1", "Text 2", "Text 3", "Text 4"]
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+# >>> SHARED: profile_validation >>>
 PROFILE_STRUCTURE_KEYS = {
     "schema", "paths", "enabled_subjects", "exam_profile", "presets",
     "defaults", "weekly_review", "dashboard", "integrations",
 }
+_PROFILE_DICT_KEYS = (
+    "paths", "presets", "exam_profile", "defaults",
+    "weekly_review", "dashboard", "integrations",
+)
 
 
-def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+def _validate_profile_obj(
+    cfg: object,
+    p: Path,
+    *,
+    explicit: bool,
+    error_cls: type[BaseException] = SystemExit,
+) -> dict | None:
     if not isinstance(cfg, dict):
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+            raise error_cls(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
         return None
     if "schema" in cfg and cfg["schema"] not in (None, ""):
         if not (isinstance(cfg["schema"], str) and cfg["schema"].startswith("kaoyan-skills-profile")):
             if explicit:
-                raise SystemExit(
+                raise error_cls(
                     f"错误：{p} 的 schema 为 {cfg['schema']!r}，属于其他工具产物而非工作区 profile.json；请改传工作区的 profile.json。"
                 )
             return None
     is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
     if "profile_path" in cfg and not is_profile:
         if explicit:
-            raise SystemExit(
+            raise error_cls(
                 f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
                 f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
             )
         return None
     if not is_profile:
         if explicit:
-            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+            raise error_cls(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    for k in _PROFILE_DICT_KEYS:
+        val = cfg.get(k)
+        if val is not None and not isinstance(val, dict):
+            if explicit:
+                raise error_cls(f"错误：配置文件 {p} 的 {k} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+            return None
+    es = cfg.get("enabled_subjects")
+    if es is not None and not isinstance(es, list):
+        if explicit:
+            raise error_cls(f"错误：配置文件 {p} 的 enabled_subjects 字段必须是列表，当前为 {type(es).__name__}")
         return None
     return cfg
+# <<< SHARED: profile_validation <<<
+
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
 
 
 def _load_active_profile() -> tuple[dict, Path] | None:
@@ -165,21 +365,30 @@ def _resolve_data_dir() -> Path:
     return SKILL_ROOT / "data"
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
 def _today_local() -> date:
     loaded = _load_active_profile()
     tz_name = str(loaded[0].get("timezone") or "Asia/Shanghai") if loaded else "Asia/Shanghai"
-    try:
-        from zoneinfo import ZoneInfo
-        return datetime.now(ZoneInfo(tz_name)).date()
-    except Exception:
-        if tz_name in {"Asia/Shanghai", "Asia/Chongqing", "Asia/Hong_Kong", "CST"}:
-            return datetime.now(timezone(timedelta(hours=8))).date()
-        return date.today()
+    tz = _resolve_tz(tz_name) or _resolve_tz("Asia/Shanghai") or timezone(timedelta(hours=8))
+    return _utc_now().astimezone(tz).date()
 
 
-DATA_DIR = _resolve_data_dir()
-ERRORS_PATH = DATA_DIR / "errors.csv"
-ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
+DATA_DIR: Path | None = None
+ERRORS_PATH: Path | None = None
+ATTEMPTS_PATH: Path | None = None
+
+
+def _ensure_paths() -> None:
+    global DATA_DIR, ERRORS_PATH, ATTEMPTS_PATH
+    if DATA_DIR is None:
+        DATA_DIR = _resolve_data_dir()
+    if ERRORS_PATH is None:
+        ERRORS_PATH = DATA_DIR / "errors.csv"
+    if ATTEMPTS_PATH is None:
+        ATTEMPTS_PATH = DATA_DIR / "attempts.csv"
 
 
 class DataError(ValueError):
@@ -194,26 +403,11 @@ def _header(path: Path) -> list[str] | None:
 
 
 def _atomic_write(path: Path, fields: list[str], rows: list[dict[str, str]]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            "w",
-            delete=False,
-            dir=path.parent,
-            prefix=f".{path.stem}-",
-            suffix=".tmp",
-            encoding="utf-8",
-            newline="",
-        ) as handle:
-            temporary = handle.name
-            writer = csv.DictWriter(handle, fieldnames=fields)
-            writer.writeheader()
-            writer.writerows(rows)
-        os.replace(temporary, path)
-    finally:
-        if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=fields, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    _atomic_write_text(path, buf.getvalue(), encoding="utf-8")
 
 
 def _read_csv(path: Path, expected: list[str]) -> list[dict[str, str]]:
@@ -229,7 +423,7 @@ def _read_csv(path: Path, expected: list[str]) -> list[dict[str, str]]:
 
 
 def _clean(raw: dict[str, object], fields: list[str]) -> dict[str, str]:
-    return {name: str(raw.get(name, "")).strip() for name in fields}
+    return {name: "" if raw.get(name) is None else str(raw.get(name)).strip() for name in fields}
 
 
 def _normalize_exam(value: str, *, context: str) -> str:
@@ -242,7 +436,7 @@ def _normalize_exam(value: str, *, context: str) -> str:
 
 
 def _positive_item(value: object, *, context: str) -> str:
-    raw = str(value).strip()
+    raw = "" if value is None else str(value).strip()
     if not re.fullmatch(r"[1-9]\d*", raw):
         raise DataError(f"{context}: item 必须是正整数，收到 {raw!r}")
     return str(int(raw))
@@ -386,20 +580,31 @@ def _assert_unique(rows: list[dict[str, str]], key_fn, *, context: str) -> None:
         raise DataError(f"{context}: 存在重复唯一键：{', '.join(duplicates)}")
 
 
+def _check_store_pair() -> bool:
+    """Return True if both CSVs exist, False if neither exists; raise on half-missing store."""
+    _ensure_paths()
+    has_err = ERRORS_PATH.is_file()
+    has_att = ATTEMPTS_PATH.is_file()
+    if has_err != has_att:
+        missing = "attempts.csv" if has_err else "errors.csv"
+        raise DataError(
+            f"数据目录不完整（缺少 {missing}）；拒绝自动补建空表，请先从备份恢复缺失文件：{DATA_DIR}"
+        )
+    return has_err
+
+
 def ensure_storage() -> tuple[bool, bool]:
+    if _check_store_pair():
+        return False, False
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    created_errors = created_attempts = False
-    if not ERRORS_PATH.exists():
-        _atomic_write(ERRORS_PATH, ERROR_FIELDS, [])
-        created_errors = True
-    if not ATTEMPTS_PATH.exists():
-        _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, [])
-        created_attempts = True
-    return created_errors, created_attempts
+    _atomic_write(ERRORS_PATH, ERROR_FIELDS, [])
+    _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, [])
+    return True, True
 
 
 def read_attempts() -> list[dict[str, str]]:
-    ensure_storage()
+    if not _check_store_pair():
+        return []
     if _header(ATTEMPTS_PATH) == PREV_ATTEMPT_FIELDS:
         raise DataError("attempts.csv 缺少 exam 列；请先运行 migrate")
     rows = [normalize_attempt(row, context=f"attempts.csv 第{i}行") for i, row in enumerate(_read_csv(ATTEMPTS_PATH, ATTEMPT_FIELDS), 2)]
@@ -408,7 +613,8 @@ def read_attempts() -> list[dict[str, str]]:
 
 
 def read_errors() -> list[dict[str, str]]:
-    ensure_storage()
+    if not _check_store_pair():
+        return []
     hdr = _header(ERRORS_PATH)
     if hdr in (LEGACY_FIELDS, PREV_ERROR_FIELDS):
         raise DataError("errors.csv 仍是旧版结构；请先运行 migrate")
@@ -418,11 +624,13 @@ def read_errors() -> list[dict[str, str]]:
 
 
 def write_attempts(rows: list[dict[str, str]]) -> None:
+    _ensure_paths()
     ordered = sorted(rows, key=lambda row: (row["date"], row["exam"], row["attempt_id"]))
     _atomic_write(ATTEMPTS_PATH, ATTEMPT_FIELDS, ordered)
 
 
 def write_errors(rows: list[dict[str, str]]) -> None:
+    _ensure_paths()
     _atomic_write(ERRORS_PATH, ERROR_FIELDS, sorted(rows, key=_error_sort))
 
 
@@ -461,7 +669,9 @@ def _legacy_attempt_id(row: dict[str, str]) -> str:
 
 
 def cmd_init(_: argparse.Namespace) -> None:
-    created_errors, created_attempts = ensure_storage()
+    _check_store_pair()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        created_errors, created_attempts = ensure_storage()
     states = [
         f"errors.csv {'已创建' if created_errors else '已存在'}",
         f"attempts.csv {'已创建' if created_attempts else '已存在'}",
@@ -470,101 +680,120 @@ def cmd_init(_: argparse.Namespace) -> None:
 
 
 def cmd_migrate(_: argparse.Namespace) -> None:
-    ensure_storage()
-    err_header = _header(ERRORS_PATH)
-    att_header = _header(ATTEMPTS_PATH)
+    _ensure_paths()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        has_err = ERRORS_PATH.is_file()
+        has_att = ATTEMPTS_PATH.is_file()
+        if not has_err and not has_att:
+            ensure_storage()
+            print("无需迁移：数据已经是新版结构")
+            return
+        if not has_err and has_att:
+            raise DataError(f"数据目录不完整（缺少 errors.csv）；拒绝迁移：{DATA_DIR}")
+        err_header = _header(ERRORS_PATH)
+        att_header = _header(ATTEMPTS_PATH) if has_att else None
+        if has_err and not has_att and err_header != LEGACY_FIELDS:
+            raise DataError(f"数据目录不完整（缺少 attempts.csv）；拒绝迁移：{DATA_DIR}")
 
-    if err_header == ERROR_FIELDS and att_header == ATTEMPT_FIELDS:
-        read_errors()
-        read_attempts()
-        print("无需迁移：数据已经是新版结构")
-        return
+        if err_header == ERROR_FIELDS and att_header == ATTEMPT_FIELDS:
+            read_errors()
+            read_attempts()
+            print("无需迁移：数据已经是新版结构")
+            return
 
-    backups: list[str] = []
-    migrated_attempts: list[dict[str, str]] = []
-    if att_header == ATTEMPT_FIELDS:
-        migrated_attempts = read_attempts()
-    elif att_header == PREV_ATTEMPT_FIELDS:
-        backups.append(str(_backup(ATTEMPTS_PATH)))
-        prev_att = _read_csv(ATTEMPTS_PATH, PREV_ATTEMPT_FIELDS)
-        migrated_attempts = [
-            normalize_attempt({**row, "exam": "待确认"}, context=f"旧 attempts.csv 第{i}行")
-            for i, row in enumerate(prev_att, 2)
-        ]
-    else:
-        raise DataError(f"无法迁移未知 attempts.csv 表头：{att_header}")
+        backups: list[str] = []
+        migrated_attempts: list[dict[str, str]] = []
+        if att_header is None:
+            migrated_attempts = []
+        elif att_header == ATTEMPT_FIELDS:
+            migrated_attempts = [
+                normalize_attempt(row, context=f"attempts.csv 第{i}行")
+                for i, row in enumerate(_read_csv(ATTEMPTS_PATH, ATTEMPT_FIELDS), 2)
+            ]
+        elif att_header == PREV_ATTEMPT_FIELDS:
+            backups.append(str(_backup(ATTEMPTS_PATH)))
+            prev_att = _read_csv(ATTEMPTS_PATH, PREV_ATTEMPT_FIELDS)
+            migrated_attempts = [
+                normalize_attempt({**row, "exam": "待确认"}, context=f"旧 attempts.csv 第{i}行")
+                for i, row in enumerate(prev_att, 2)
+            ]
+        else:
+            raise DataError(f"无法迁移未知 attempts.csv 表头：{att_header}")
 
-    attempts_by_id = {row["attempt_id"]: row for row in migrated_attempts}
-    errors: list[dict[str, str]] = []
+        attempts_by_id = {row["attempt_id"]: row for row in migrated_attempts}
+        errors: list[dict[str, str]] = []
 
-    if err_header == ERROR_FIELDS:
-        errors = read_errors()
-    elif err_header == PREV_ERROR_FIELDS:
-        backups.append(str(_backup(ERRORS_PATH)))
-        prev_err = _read_csv(ERRORS_PATH, PREV_ERROR_FIELDS)
-        for i, raw in enumerate(prev_err, 2):
-            errors.append(normalize_error({**raw, "exam": "待确认"}, context=f"旧 errors.csv 第{i}行"))
-    elif err_header == LEGACY_FIELDS:
-        backups.append(str(_backup(ERRORS_PATH)))
-        legacy = _read_csv(ERRORS_PATH, LEGACY_FIELDS)
-        for index, raw in enumerate(legacy, 2):
-            context = f"旧 errors.csv 第{index}行"
-            if raw["text"] not in READING_UNITS:
-                raise DataError(f"{context}: text 必须是 {READING_UNITS}")
-            if raw["cause"] not in ROOT_CAUSES[:-1]:
-                raise DataError(f"{context}: cause 无法迁移：{raw['cause']!r}")
-            attempt_id = _legacy_attempt_id(raw)
-            attempts_by_id.setdefault(
-                attempt_id,
-                normalize_attempt(
-                    {
-                        "attempt_id": attempt_id,
-                        "exam": "待确认",
-                        "year": raw["year"],
-                        "module": "阅读",
-                        "unit": raw["text"],
-                        "variant": "",
-                        "date": raw["date"],
-                        "time_minutes": "",
-                        "score_actual": "",
-                        "score_low": "",
-                        "score_high": "",
-                        "review_page": raw["review_page"],
-                    },
-                    context=context,
-                ),
-            )
-            errors.append(
-                normalize_error(
-                    {
-                        "attempt_id": attempt_id,
-                        "exam": "待确认",
-                        "year": raw["year"],
-                        "module": "阅读",
-                        "unit": raw["text"],
-                        "variant": "",
-                        "item": raw["question"],
-                        "item_type": raw["qtype"],
-                        "root_cause": raw["cause"],
-                        "detail_cause": raw["qtype"],
-                        "result": raw["result"],
-                        "issue_details": "",
-                        "lesson": raw["lesson"],
-                        "date": raw["date"],
-                        "redo_status": raw["redo_status"],
-                        "review_page": raw["review_page"],
-                        "error_group": "",
-                    },
-                    context=context,
+        if err_header == ERROR_FIELDS:
+            errors = [
+                normalize_error(row, context=f"errors.csv 第{i}行")
+                for i, row in enumerate(_read_csv(ERRORS_PATH, ERROR_FIELDS), 2)
+            ]
+        elif err_header == PREV_ERROR_FIELDS:
+            backups.append(str(_backup(ERRORS_PATH)))
+            prev_err = _read_csv(ERRORS_PATH, PREV_ERROR_FIELDS)
+            for i, raw in enumerate(prev_err, 2):
+                errors.append(normalize_error({**raw, "exam": "待确认"}, context=f"旧 errors.csv 第{i}行"))
+        elif err_header == LEGACY_FIELDS:
+            backups.append(str(_backup(ERRORS_PATH)))
+            legacy = _read_csv(ERRORS_PATH, LEGACY_FIELDS)
+            for index, raw in enumerate(legacy, 2):
+                context = f"旧 errors.csv 第{index}行"
+                if raw["text"] not in READING_UNITS:
+                    raise DataError(f"{context}: text 必须是 {READING_UNITS}")
+                if raw["cause"] not in ROOT_CAUSES[:-1]:
+                    raise DataError(f"{context}: cause 无法迁移：{raw['cause']!r}")
+                attempt_id = _legacy_attempt_id(raw)
+                attempts_by_id.setdefault(
+                    attempt_id,
+                    normalize_attempt(
+                        {
+                            "attempt_id": attempt_id,
+                            "exam": "待确认",
+                            "year": raw["year"],
+                            "module": "阅读",
+                            "unit": raw["text"],
+                            "variant": "",
+                            "date": raw["date"],
+                            "time_minutes": "",
+                            "score_actual": "",
+                            "score_low": "",
+                            "score_high": "",
+                            "review_page": raw["review_page"],
+                        },
+                        context=context,
+                    ),
                 )
-            )
-    else:
-        raise DataError(f"无法迁移未知 errors.csv 表头：{err_header}")
+                errors.append(
+                    normalize_error(
+                        {
+                            "attempt_id": attempt_id,
+                            "exam": "待确认",
+                            "year": raw["year"],
+                            "module": "阅读",
+                            "unit": raw["text"],
+                            "variant": "",
+                            "item": raw["question"],
+                            "item_type": raw["qtype"],
+                            "root_cause": raw["cause"],
+                            "detail_cause": raw["qtype"],
+                            "result": raw["result"],
+                            "issue_details": "",
+                            "lesson": raw["lesson"],
+                            "date": raw["date"],
+                            "redo_status": raw["redo_status"],
+                            "review_page": raw["review_page"],
+                            "error_group": "",
+                        },
+                        context=context,
+                    )
+                )
+        else:
+            raise DataError(f"无法迁移未知 errors.csv 表头：{err_header}")
 
-    _assert_unique(errors, error_key, context="迁移结果")
-    _assert_unique(list(attempts_by_id.values()), lambda row: row["attempt_id"], context="迁移尝试结果")
-    write_attempts(list(attempts_by_id.values()))
-    write_errors(errors)
+        _assert_unique(errors, error_key, context="迁移结果")
+        _assert_unique(list(attempts_by_id.values()), lambda row: row["attempt_id"], context="迁移尝试结果")
+        write_attempts(list(attempts_by_id.values()))
+        write_errors(errors)
     backup_note = "；备份 " + "、".join(backups) if backups else ""
     print(f"迁移完成：错误 {len(errors)} 条，尝试 {len(attempts_by_id)} 条（旧行 exam 标为 待确认）{backup_note}")
 
@@ -581,6 +810,9 @@ def _attempt_error_mismatches(err: dict[str, str], att: dict[str, str]) -> list[
 
 
 def cmd_validate(_: argparse.Namespace) -> None:
+    if not _check_store_pair():
+        print(f"EMPTY: {DATA_DIR} 尚未初始化（未找到 errors.csv 与 attempts.csv，只读检查未创建文件）")
+        return
     attempts = read_attempts()
     errors = read_errors()
     attempts_by_id = {row["attempt_id"]: row for row in attempts}
@@ -617,21 +849,24 @@ def _upsert(existing: list[dict[str, str]], incoming: list[dict[str, str]], key_
 def cmd_upsert_attempt(args: argparse.Namespace) -> None:
     incoming = _load_jsonl(Path(args.input), normalize_attempt)
     _assert_unique(incoming, lambda row: row["attempt_id"], context="输入 JSONL")
-    errors_by_attempt: dict[str, list[dict[str, str]]] = {}
-    for err in read_errors():
-        errors_by_attempt.setdefault(err["attempt_id"], []).append(err)
-    for row in incoming:
-        linked = errors_by_attempt.get(row["attempt_id"])
-        if not linked:
-            continue
-        diffs = sorted({d for err in linked for d in _attempt_error_mismatches(err, row)})
-        if diffs:
-            raise DataError(
-                f"attempt {row['attempt_id']} 已被 {len(linked)} 条错题引用，禁止单边修改关联字段："
-                f"{', '.join(diffs)}（如需跨卷或元数据迁移，请先同步处理引用错题）"
-            )
-    rows, added, updated, unchanged = _upsert(read_attempts(), incoming, lambda row: row["attempt_id"])
-    write_attempts(rows)
+    _check_store_pair()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        ensure_storage()
+        errors_by_attempt: dict[str, list[dict[str, str]]] = {}
+        for err in read_errors():
+            errors_by_attempt.setdefault(err["attempt_id"], []).append(err)
+        for row in incoming:
+            linked = errors_by_attempt.get(row["attempt_id"])
+            if not linked:
+                continue
+            diffs = sorted({d for err in linked for d in _attempt_error_mismatches(err, row)})
+            if diffs:
+                raise DataError(
+                    f"attempt {row['attempt_id']} 已被 {len(linked)} 条错题引用，禁止单边修改关联字段："
+                    f"{', '.join(diffs)}（如需跨卷或元数据迁移，请先同步处理引用错题）"
+                )
+        rows, added, updated, unchanged = _upsert(read_attempts(), incoming, lambda row: row["attempt_id"])
+        write_attempts(rows)
     print(f"attempt upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}")
 
 
@@ -639,47 +874,50 @@ def cmd_upsert(args: argparse.Namespace) -> None:
     pairs = _load_jsonl_with_raw(Path(args.input), normalize_error)
     incoming = [row for _, row in pairs]
     _assert_unique(incoming, error_key, context="输入 JSONL")
-    attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
-    missing = sorted({row["attempt_id"] for row in incoming} - set(attempts_by_id))
-    if missing:
-        raise DataError(f"请先写入对应 attempt：{', '.join(missing)}")
-    for row in incoming:
-        att = attempts_by_id[row["attempt_id"]]
-        diffs = _attempt_error_mismatches(row, att)
-        if diffs:
-            raise DataError(f"error {error_key(row)} 与 attempt {att['attempt_id']} 关联字段不一致：{', '.join(diffs)}")
-    existing_errors = read_errors()
-    existing_by_key = {error_key(row): row for row in existing_errors}
-    merged_incoming: list[dict[str, str]] = []
-    preserved_redo = 0
-    for raw, row in pairs:
-        old = existing_by_key.get(error_key(row))
-        if old is not None:
-            if row["attempt_id"] == old["attempt_id"]:
-                if old["redo_status"] in {"重做已对", "重做仍错"}:
-                    explicit_redo = str(raw.get("redo_status") or "").strip() if isinstance(raw, dict) else ""
-                    if not explicit_redo or explicit_redo == "未重做":
-                        row = dict(row)
-                        row["redo_status"] = old["redo_status"]
-                        preserved_redo += 1
-            else:
-                new_d = row["date"]
-                old_d = old["date"]
-                new_att_d = attempts_by_id[row["attempt_id"]]["date"]
-                old_att_d = attempts_by_id.get(old["attempt_id"], {}).get("date", "")
-                if new_d < old_d or (old_att_d and new_att_d < old_att_d):
-                    raise DataError(
-                        f"error {'|'.join(error_key(row))}: 拒绝用较早作答 {row['attempt_id']}（{new_d}）"
-                        f"覆盖较新诊断 {old['attempt_id']}（{old_d}）"
-                    )
-                if new_d == old_d or (old_att_d and new_att_d == old_att_d):
-                    raise DataError(
-                        f"error {'|'.join(error_key(row))}: 同日存在不同作答 {old['attempt_id']} 与 "
-                        f"{row['attempt_id']}（{new_d}），时序不明已中止"
-                    )
-        merged_incoming.append(row)
-    rows, added, updated, unchanged = _upsert(existing_errors, merged_incoming, error_key)
-    write_errors(rows)
+    _check_store_pair()
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        ensure_storage()
+        attempts_by_id = {row["attempt_id"]: row for row in read_attempts()}
+        missing = sorted({row["attempt_id"] for row in incoming} - set(attempts_by_id))
+        if missing:
+            raise DataError(f"请先写入对应 attempt：{', '.join(missing)}")
+        for row in incoming:
+            att = attempts_by_id[row["attempt_id"]]
+            diffs = _attempt_error_mismatches(row, att)
+            if diffs:
+                raise DataError(f"error {error_key(row)} 与 attempt {att['attempt_id']} 关联字段不一致：{', '.join(diffs)}")
+        existing_errors = read_errors()
+        existing_by_key = {error_key(row): row for row in existing_errors}
+        merged_incoming: list[dict[str, str]] = []
+        preserved_redo = 0
+        for raw, row in pairs:
+            old = existing_by_key.get(error_key(row))
+            if old is not None:
+                if row["attempt_id"] == old["attempt_id"]:
+                    if old["redo_status"] in {"重做已对", "重做仍错"}:
+                        explicit_redo = str(raw.get("redo_status") or "").strip() if isinstance(raw, dict) else ""
+                        if not explicit_redo or explicit_redo == "未重做":
+                            row = dict(row)
+                            row["redo_status"] = old["redo_status"]
+                            preserved_redo += 1
+                else:
+                    new_d = row["date"]
+                    old_d = old["date"]
+                    new_att_d = attempts_by_id[row["attempt_id"]]["date"]
+                    old_att_d = attempts_by_id.get(old["attempt_id"], {}).get("date", "")
+                    if new_d < old_d or (old_att_d and new_att_d < old_att_d):
+                        raise DataError(
+                            f"error {'|'.join(error_key(row))}: 拒绝用较早作答 {row['attempt_id']}（{new_d}）"
+                            f"覆盖较新诊断 {old['attempt_id']}（{old_d}）"
+                        )
+                    if new_d == old_d or (old_att_d and new_att_d == old_att_d):
+                        raise DataError(
+                            f"error {'|'.join(error_key(row))}: 同日存在不同作答 {old['attempt_id']} 与 "
+                            f"{row['attempt_id']}（{new_d}），时序不明已中止"
+                        )
+            merged_incoming.append(row)
+        rows, added, updated, unchanged = _upsert(existing_errors, merged_incoming, error_key)
+        write_errors(rows)
     extra = f"（保留既有重做状态 {preserved_redo} 条）" if preserved_redo else ""
     print(f"error upsert：新增 {added}，更新 {updated}，未变化 {unchanged}；总计 {len(rows)}{extra}")
 
@@ -699,23 +937,27 @@ def _target_from_args(args: argparse.Namespace) -> tuple[str | None, str, str, s
 
 
 def cmd_update_redo(args: argparse.Namespace) -> None:
-    rows = read_errors()
     exam, year, module, unit, variant, item = _target_from_args(args)
-    if exam is not None:
-        target = (exam, year, module, unit, variant, item)
-        matches = [row for row in rows if error_key(row) == target]
-    else:
-        tail = (year, module, unit, variant, item)
-        matches = [row for row in rows if error_key(row)[1:] == tail]
-        if len(matches) > 1:
-            exams = sorted({row["exam"] for row in matches})
-            raise DataError(f"命中多卷同题记录（{', '.join(exams)}），请显式传入 --exam")
-    if len(matches) != 1:
+    if not _check_store_pair():
         desc = "|".join([exam or "*", year, module, unit, variant, item])
-        raise DataError(f"目标记录数量应为 1，实际 {len(matches)}：{desc}")
-    old = matches[0]["redo_status"]
-    matches[0]["redo_status"] = args.status
-    write_errors(rows)
+        raise DataError(f"目标记录数量应为 1，实际 0（尚未初始化数据）：{desc}")
+    with _file_lock(DATA_DIR / ".store.lock", timeout=15.0):
+        rows = read_errors()
+        if exam is not None:
+            target = (exam, year, module, unit, variant, item)
+            matches = [row for row in rows if error_key(row) == target]
+        else:
+            tail = (year, module, unit, variant, item)
+            matches = [row for row in rows if error_key(row)[1:] == tail]
+            if len(matches) > 1:
+                exams = sorted({row["exam"] for row in matches})
+                raise DataError(f"命中多卷同题记录（{', '.join(exams)}），请显式传入 --exam")
+        if len(matches) != 1:
+            desc = "|".join([exam or "*", year, module, unit, variant, item])
+            raise DataError(f"目标记录数量应为 1，实际 {len(matches)}：{desc}")
+        old = matches[0]["redo_status"]
+        matches[0]["redo_status"] = args.status
+        write_errors(rows)
     print(f"{'|'.join(error_key(matches[0]))}：{old} -> {args.status}")
 
 
@@ -891,13 +1133,17 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     parser = build_parser()
     args = parser.parse_args()
     if getattr(args, "count", 1) <= 0 or getattr(args, "top", 1) <= 0:
         parser.error("--count 和 --top 必须大于 0")
     try:
+        _ensure_paths()
         args.func(args)
-    except DataError as exc:
+    except (DataError, OSError, UnicodeDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     return 0
