@@ -196,7 +196,52 @@ def main():
                                   "entries": [{"id": va, "rating": "熟练", "complete": True, "expected_version": 2, "source": "weekly_review"}]})
         assert ok_v2["recorded"][0]["source"] == "weekly_review"
         assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["review_count"] == 1
-    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/rest/extra/expected_version feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
+
+        # Issue #7: weekly_review requires valid expected_version (omitted or null rejected; normal adhoc allowed)
+        r.run(ver_store, {"op": "upsert", "date": "2026-10-03", "questions": [{"id": va, "answer": "新答案v3"}]})
+        rejects(lambda: r.run(ver_store, {"op": "feedback", "batch_id": "wk-omit", "date": "2026-10-03",
+                                          "entries": [{"id": va, "rating": "熟练", "complete": True, "source": "weekly_review"}]}))
+        rejects(lambda: r.run(ver_store, {"op": "feedback", "batch_id": "wk-null", "date": "2026-10-03",
+                                          "entries": [{"id": va, "rating": "熟练", "complete": True, "expected_version": None, "source": "weekly_review"}]}))
+        rejects(lambda: r.run(ver_store, {"op": "feedback", "batch_id": "wk-top", "date": "2026-10-03", "source": "weekly_review",
+                                          "entries": [{"id": va, "rating": "熟练", "complete": True}]}))
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["version_reviews"] == 0
+        # Normal adhoc without expected_version still works
+        r.run(ver_store, {"op": "feedback", "batch_id": "adhoc-v3", "date": "2026-10-03",
+                          "entries": [{"id": va, "rating": "熟练", "complete": True}]})
+        assert r.run(ver_store, {"op": "inspect", "ids": [va]})[0]["summary"]["version_reviews"] == 1
+
+        # Issue #7: split-batch feedback matches single-batch feedback (half-question A stays incomplete)
+        def _seed_pair(st_path):
+            ids_p = r.run(st_path, {"op": "upsert", "date": "2026-10-01", "questions": [
+                {"source_page": "p", "source_key": "A", "title": "题A", "chapter": "c", "kind": "简答/论述", "question": "qA", "answer": "aA", "minutes": 5},
+                {"source_page": "p", "source_key": "B", "title": "题B", "chapter": "c", "kind": "简答/论述", "question": "qB", "answer": "aB", "minutes": 5},
+            ]})["changed"]
+            pl = r.run(st_path, {"op": "plan", "date": "2026-10-01", "plan_id": "z1", "minutes": 10})
+            assert [t["whole"] for t in pl["tasks"]] == [True, True]
+            return ids_p[0], ids_p[1]
+
+        sp_store = Path(directory) / "split.json"
+        sa, sb = _seed_pair(sp_store)
+        r.run(sp_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b1",
+                         "entries": [{"id": sa, "rating": "熟练", "complete": False, "raw": "A只背了一半"}]})
+        r.run(sp_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b2",
+                         "rest_completed": True, "raw": "其余整题都完成且无问题"})
+        sg_store = Path(directory) / "single.json"
+        ga, gb = _seed_pair(sg_store)
+        r.run(sg_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "one",
+                         "rest_completed": True,
+                         "entries": [{"id": ga, "rating": "熟练", "complete": False, "raw": "A只背了一半"}]})
+        sp_a = r.run(sp_store, {"op": "inspect", "ids": [sa]})[0]["summary"]
+        sg_a = r.run(sg_store, {"op": "inspect", "ids": [ga]})[0]["summary"]
+        assert sp_a == sg_a and sp_a["review_count"] == 0 and sp_a["version_reviews"] == 0 and sp_a["level"] == -1
+        assert r.run(sp_store, {"op": "inspect", "ids": [sb]})[0]["summary"]["review_count"] == 1
+        assert r.run(sg_store, {"op": "inspect", "ids": [gb]})[0]["summary"]["review_count"] == 1
+        # Explicit later completion of A advances A
+        r.run(sp_store, {"op": "feedback", "date": "2026-10-01", "plan_id": "z1", "batch_id": "b3",
+                         "entries": [{"id": sa, "rating": "熟练", "complete": True, "raw": "补背完A"}]})
+        assert r.run(sp_store, {"op": "inspect", "ids": [sa]})[0]["summary"]["review_count"] == 1
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack")
 
 
 if __name__ == "__main__":

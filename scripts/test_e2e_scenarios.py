@@ -673,6 +673,49 @@ def scenario_6_issue_3_4_regressions(base: Path) -> None:
     assert b1_out.startswith("BUILT:") and b2_out.startswith("UP_TO_DATE:")
     assert (d_ws / "views" / "dashboard.html").is_file()
 
+    # 6. Issue #8: passing active-profile.json pointer or {} via KAOYAN_PROFILE fails fast with zero fallback writes
+    b_ws = base / "s6-ws-b"
+    b_ptr = base / "s6-ptr-b.json"
+    env_b = {"KAOYAN_PROFILE_POINTER": str(b_ptr)}
+    run_py(INIT_SCRIPT, ["--dir", str(b_ws), "--subjects", "math,writing,reading", "--set-default"], env_b)
+    b_writing_csv = b_ws / "data/writing/records.csv"
+    b_before = b_writing_csv.read_bytes()
+    empty_json = base / "empty-obj.json"
+    empty_json.write_text("{}", encoding="utf-8")
+    for label, bad_cfg in [("pointer", b_ptr), ("empty", empty_json)]:
+        bad_env = {"KAOYAN_PROFILE_POINTER": str(b_ptr), "KAOYAN_PROFILE": str(bad_cfg)}
+        for sc, sc_args in [
+            (writing_py, ["add", "--year", "2024", "--part", "B", "--template", "5", "--words", "176", "--score", "12/15", "--issues", "数据事实", "--focus", "先算倍数"]),
+            (reading_py, ["validate"]),
+            (math_store_py, ["--score", "2024", "108", "120", "2026-10-01", "--exam", "数学二"]),
+            (vocab_py, ["stats"]),
+            (politics_py, ["validate", "--scope", "data"]),
+            (major_py, ["--input", "-"]),
+            (dash_root_py, ["inspect"]),
+            (weekly_py, ["plan"]),
+        ]:
+            rb = run_raw(sc, sc_args, bad_env)
+            assert rb.returncode != 0, f"{label} {sc.name} should have failed! stdout={rb.stdout} stderr={rb.stderr}"
+    assert b_writing_csv.read_bytes() == b_before
+    # Valid profile missing paths.vocab_dir must refuse writing into skill-local data/
+    no_vocab_env = {"KAOYAN_PROFILE_POINTER": str(b_ptr), "KAOYAN_PROFILE": str(b_ws / "profile.json")}
+    r_nv = run_raw(vocab_py, ["stats"], no_vocab_env)
+    assert r_nv.returncode != 0 and "paths.vocab_dir" in (r_nv.stdout + r_nv.stderr), r_nv.stdout + r_nv.stderr
+    # Verify skill-local data directories were NOT created
+    for sk in ("kaoyan-writing", "kaoyan-reading", "kaoyan-math-review", "kaoyan-vocab"):
+        assert not (ROOT / "skills" / sk / "data").exists(), f"polluted skill data dir: {sk}"
+
+    # 7. Issue #8.2: updating workspace without --subjects preserves existing subject set & math_quota_total=0
+    w2 = base / "s6-w2"
+    w2_env = {"KAOYAN_PROFILE_POINTER": str(base / "s6-w2-ptr.json")}
+    run_py(INIT_SCRIPT, ["--dir", str(w2), "--subjects", "writing,vocab", "--english-exam", "en2"], w2_env)
+    upd_w2 = run_py(INIT_SCRIPT, ["--dir", str(w2), "--with-dashboard", "--target-year", "2028"], w2_env).stdout
+    w2_prof = json.loads((w2 / "profile.json").read_text(encoding="utf-8"))
+    assert w2_prof["enabled_subjects"] == ["writing", "vocab"], w2_prof
+    assert w2_prof["exam_profile"]["target_year"] == 2028
+    assert "math_quota_total=0" in upd_w2, upd_w2
+    assert not (w2 / "data/math").exists() and not (w2 / "data/reading").exists() and not (w2 / "data/politics").exists() and not (w2 / "data/major").exists()
+
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:

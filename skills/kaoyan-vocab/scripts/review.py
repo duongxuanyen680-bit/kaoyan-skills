@@ -23,6 +23,32 @@ from typing import Any
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, Any] | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -33,9 +59,7 @@ def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -50,27 +74,33 @@ def _load_active_profile() -> tuple[dict[str, Any], Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
 def _resolve_data_dir() -> Path:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_VOCAB_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("vocab_dir")
         if rel:
             target = Path(str(rel)).expanduser()
             return target if target.is_absolute() else (prof_path.parent / target).resolve()
+        if explicit_prof:
+            raise SystemExit(
+                f"错误：显式指定的配置文件 {prof_path} 未配置 paths.vocab_dir，"
+                "拒绝回退到技能目录；请传入目标工作区 profile.json 或设置 KAOYAN_VOCAB_DATA_DIR。"
+            )
     return SKILL_ROOT / "data"
 
 
@@ -150,14 +180,28 @@ def parse_date(value: str | None) -> date | None:
         return None
 
 
-def ensure_data_files() -> None:
+def _assert_store_pair_intact(*, allow_uninitialized: bool) -> bool:
+    """Return True if both vocab.csv and review_log.csv exist; raise if half-missing."""
     if (DATA_DIR / ".grade-pending").exists():
         raise ValueError("评分事务未完成；停止其他写入，先运行 recover-grade 核对恢复")
+    has_vocab = VOCAB_PATH.is_file()
+    has_log = LOG_PATH.is_file()
+    if has_vocab != has_log:
+        missing = "review_log.csv" if has_vocab else "vocab.csv"
+        raise ValueError(
+            f"检测到词表与日志不完整（缺少 {missing}）；禁止自动补建空文件以免破坏会话去重保护，请先从备份恢复缺失文件"
+        )
+    if not has_vocab and not allow_uninitialized:
+        raise ValueError("缺少词库与日志（vocab.csv / review_log.csv），请先完成首次 init")
+    return has_vocab
+
+
+def ensure_data_files() -> None:
+    if _assert_store_pair_intact(allow_uninitialized=True):
+        return
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if not VOCAB_PATH.exists():
-        write_csv(VOCAB_PATH, VOCAB_FIELDS, [])
-    if not LOG_PATH.exists():
-        write_csv(LOG_PATH, LOG_FIELDS, [])
+    write_csv(VOCAB_PATH, VOCAB_FIELDS, [])
+    write_csv(LOG_PATH, LOG_FIELDS, [])
 
 
 def read_csv(path: Path, fields: list[str]) -> list[dict[str, str]]:
@@ -181,7 +225,8 @@ def write_csv(path: Path, fields: list[str], rows: list[dict[str, str]]) -> None
 
 
 def load_vocab() -> list[dict[str, str]]:
-    ensure_data_files()
+    if not _assert_store_pair_intact(allow_uninitialized=True):
+        return []
     return read_csv(VOCAB_PATH, VOCAB_FIELDS)
 
 
@@ -190,7 +235,8 @@ def save_vocab(rows: list[dict[str, str]]) -> None:
 
 
 def load_log() -> list[dict[str, str]]:
-    ensure_data_files()
+    if not _assert_store_pair_intact(allow_uninitialized=True):
+        return []
     return [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
 
 
@@ -383,10 +429,14 @@ def cmd_init(_: argparse.Namespace) -> int:
 
 
 def cmd_validate(_: argparse.Namespace) -> int:
-    ensure_data_files()
+    try:
+        _assert_store_pair_intact(allow_uninitialized=False)
+    except ValueError as exc:
+        print(f"Validation failed:\n- {exc}")
+        return 1
     errors: list[str] = []
     rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
-    logs = load_log()
+    logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
 
     seen: set[str] = set()
     for i, row in enumerate(rows, start=2):
@@ -433,8 +483,9 @@ def cmd_validate(_: argparse.Namespace) -> int:
 
 
 def cmd_migrate_v2(_: argparse.Namespace) -> int:
-    rows = load_vocab()
-    logs = load_log()
+    _assert_store_pair_intact(allow_uninitialized=False)
+    rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
+    logs = [normalize_log_row(row) for row in read_csv(LOG_PATH, LOG_FIELDS)]
     spelling_tags_removed = 0
     for row in rows:
         tags = split_values(row.get("error_types", ""), "|,;")
@@ -475,10 +526,10 @@ def cmd_migrate_v2(_: argparse.Namespace) -> int:
 
 def cmd_upsert(args: argparse.Namespace) -> int:
     if args.dry_run:
-        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS) if VOCAB_PATH.exists() else []
+        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS) if _assert_store_pair_intact(allow_uninitialized=True) else []
     else:
         ensure_data_files()
-        rows = load_vocab()
+        rows = read_csv(VOCAB_PATH, VOCAB_FIELDS)
     by_word = {normalize_word(row["word"]): i for i, row in enumerate(rows) if row.get("word")}
     added = 0
     merged = 0
@@ -657,7 +708,7 @@ def apply_grades(records: list[dict[str, str]]) -> int:
                 "timestamp": now_iso(), "session_id": session_id, "word": row["word"],
                 "quiz_type": quiz_type, "phase": phase, "result": result,
                 "user_answer": raw.get("answer", ""), "expected": raw.get("expected") or row.get("meaning", ""),
-                "error_type": raw.get("error_type") or row.get("error_types", ""),
+                "error_type": raw.get("error_type", ""),
             })
             logs.append(log)
             seen[identity] = log

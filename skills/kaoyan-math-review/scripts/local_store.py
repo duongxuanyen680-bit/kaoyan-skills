@@ -33,6 +33,32 @@ from pathlib import Path
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_active_profile():
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -43,9 +69,7 @@ def _load_active_profile():
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -60,27 +84,33 @@ def _load_active_profile():
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
-def _resolve_store_dir() -> Path:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+def _resolve_store_dir(*, allow_missing_path: bool = False) -> Path:
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_MATH_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("math_dir")
         if rel:
             target = Path(str(rel)).expanduser()
             return target if target.is_absolute() else (prof_path.parent / target).resolve()
+        if explicit_prof and not allow_missing_path:
+            raise SystemExit(
+                f"错误：显式指定的配置文件 {prof_path} 未配置 paths.math_dir，"
+                "拒绝回退到技能目录；请传入目标工作区 profile.json、设置 KAOYAN_MATH_DATA_DIR 或传入 --store-dir。"
+            )
     return SKILL_ROOT / "data"
 
 
@@ -94,7 +124,7 @@ def _now_iso() -> str:
         return datetime.now(timezone(timedelta(hours=8))).isoformat(timespec="seconds")
 
 
-DEFAULT_STORE = _resolve_store_dir()
+DEFAULT_STORE = _resolve_store_dir(allow_missing_path=True)
 
 COLS = [
     "题目", "题号", "题目标识", "卷种", "来源页", "url", "模块", "章节", "题干", "错误类型", "深层错因",
@@ -147,8 +177,35 @@ def resolve_existing_body_path(folder: Path, ident: str, all_idents: list[str] |
     return None
 
 
-def report_name(page_id: str) -> str:
+def legacy_report_name(page_id: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "_", page_id.strip()) + ".md"
+
+
+def report_name(page_id: str) -> str:
+    """Collision-free deterministic report filename derived from page_id."""
+    c = page_id.strip()
+    stem = re.sub(r'[\\/:*?"<>|]', "_", c)
+    h = hashlib.sha256(c.encode("utf-8")).hexdigest()[:8]
+    return f"{stem}__{h}.md"
+
+
+def resolve_existing_report_path(
+    folder: Path, page_id: str, all_page_ids: list[str] | set[str] | None = None
+) -> tuple[Path | None, bool]:
+    """Return (existing_path, is_ambiguous_legacy)."""
+    c = page_id.strip()
+    hashed = folder / report_name(c)
+    if hashed.is_file():
+        return hashed, False
+    old_name = legacy_report_name(c)
+    old = folder / old_name
+    if old.is_file():
+        if all_page_ids is not None:
+            colliders = {x.strip() for x in all_page_ids if legacy_report_name(x) == old_name}
+            if len(colliders) > 1:
+                return None, True
+        return old, False
+    return None, False
 
 
 def _norm_text(s: str) -> str:
@@ -284,15 +341,15 @@ def set_score(root: Path, a):
     print(f"{y} 年 {exam} {'实分' if a.real else '估分'} {lo}–{hi}（已保存本地）")
 
 
-def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
+def _build_derived_files(root: Path, snap: dict) -> dict[str, str]:
     files = {"记录快照.json": json.dumps(snap, ensure_ascii=False, indent=2) + "\n"}
     all_idents = _all_snapshot_idents(snap)
     index = [HEAD]
-    for t in snap["tables"]:
+    for t in snap.get("tables", []):
         buf = io.StringIO()
         w = csv.writer(buf, lineterminator="\n")
         w.writerow(COLS)
-        for r in t["rows"]:
+        for r in t.get("rows", []):
             w.writerow([cell(r.get(c)) for c in COLS])
         files[t["name"] + ".csv"] = buf.getvalue()
 
@@ -309,11 +366,16 @@ def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
             )
 
         index.append(
-            f"\n## {t['name']}\n\n共 {len(t['rows'])} 条。[打开表格]({t['name']}.csv)\n\n"
+            f"\n## {t['name']}\n\n共 {len(t.get('rows', []))} 条。[打开表格]({t['name']}.csv)\n\n"
             "| 题号 | 卷种 | 模块 | 章节 | 错误类型 | 掌握等级 | 正文 | 题干 |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n"
-            + "".join(_row_md_line(r) for r in t["rows"])
+            + "".join(_row_md_line(r) for r in t.get("rows", []))
         )
     files["索引.md"] = "".join(index) + "\n"
+    return files
+
+
+def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
+    files = _build_derived_files(root, snap)
     root.mkdir(parents=True, exist_ok=True)
     for fn, text in files.items():
         _atomic_write_text(root / fn, text)
@@ -327,8 +389,60 @@ def _write_store_snapshot(root: Path, snap: dict) -> dict[str, str]:
     return files
 
 
-def check(root: Path, snap: dict) -> int:
+def _derived_inconsistencies(root: Path, snap: dict) -> list[str]:
+    issues: list[str] = []
+    has_tables = bool(snap.get("tables"))
+    manifest_path = root / "manifest.json"
+    has_csv = any((root / f"{t}.csv").is_file() for t in TABLES)
+    if not (has_tables or manifest_path.is_file() or has_csv):
+        return issues
+    expected = _build_derived_files(root, snap)
+    for fn, exp_text in expected.items():
+        fpath = root / fn
+        if not fpath.is_file():
+            issues.append(f"派生文件缺失：{fn}")
+            continue
+        if fn == "索引.md":
+            # 索引.md link targets depend on body files present at snapshot write time;
+            # integrity is verified below via manifest.json SHA-256.
+            continue
+        actual_text = fpath.read_text(encoding="utf-8-sig")
+        if actual_text.replace("\r\n", "\n") != exp_text.replace("\r\n", "\n"):
+            issues.append(f"派生文件与快照不一致：{fn}")
+    if has_tables or manifest_path.is_file():
+        if not manifest_path.is_file():
+            issues.append("摘要文件缺失：manifest.json")
+        else:
+            try:
+                m_obj = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                m_files = m_obj.get("files") if isinstance(m_obj, dict) else None
+                if not isinstance(m_files, dict):
+                    issues.append("摘要文件格式无效：manifest.json")
+                else:
+                    for fn, exp_hash in sorted(m_files.items()):
+                        fpath = root / fn
+                        if not fpath.is_file():
+                            issues.append(f"manifest.json 引用文件缺失：{fn}")
+                        else:
+                            act_hash = hashlib.sha256(fpath.read_bytes()).hexdigest()
+                            if act_hash != exp_hash:
+                                issues.append(f"manifest.json 哈希不一致：{fn}")
+                    for fn in sorted(expected):
+                        if fn not in m_files:
+                            issues.append(f"manifest.json 缺少派生文件条目：{fn}")
+            except (OSError, json.JSONDecodeError) as exc:
+                issues.append(f"manifest.json 无法解析：{exc}")
+    return issues
+
+
+def check(root: Path, snap: dict, *, ignore_pending: bool = False) -> int:
     bad = 0
+    if not ignore_pending and (root / ".manifest-pending.json").exists():
+        print("未完成事务：检测到 .manifest-pending.json，上次 manifest 写入可能中断，请用原 manifest 重试恢复")
+        bad += 1
+    for issue in _derived_inconsistencies(root, snap):
+        print(issue)
+        bad += 1
     all_idents = _all_snapshot_idents(snap)
     legacy_groups: dict[str, set[str]] = {}
     for ident in all_idents:
@@ -358,8 +472,9 @@ def check(root: Path, snap: dict) -> int:
                 print(f"缺题干：{t['name']} {cell(r.get('题目'))} → 正文/题干/{name}")
                 bad += 1
             rep = cell(r.get("最近报告"))
-            if rep and not rep.startswith(("http://", "https://")) and not (root / rep).exists():
-                if not (root / "正文" / "报告" / Path(rep).name).exists():
+            if rep and not rep.startswith(("http://", "https://")):
+                rel_rep = rep[len("local:"):] if rep.startswith("local:") else rep
+                if not (root / rel_rep).exists() and not (root / "正文" / "报告" / Path(rel_rep).name).exists():
                     print(f"缺报告：{rep}")
                     bad += 1
     print("检查通过" if not bad else f"共 {bad} 项需处理")
@@ -473,12 +588,15 @@ def export_live(root: Path, output_path: Path, keys: list[str] | None, summary_i
             "body": body_text,
         }]
     pages_out: dict[str, dict] = {}
-    for sid in (summary_ids or []):
-        sid_clean = sid.strip()
-        if not sid_clean:
-            continue
-        rpath = root / "正文" / "报告" / report_name(sid_clean)
-        body_text = _norm_text(rpath.read_text(encoding="utf-8-sig")) if rpath.is_file() else ""
+    clean_sids = [sid.strip() for sid in (summary_ids or []) if sid.strip()]
+    for sid_clean in clean_sids:
+        rpath, is_ambig = resolve_existing_report_path(root / "正文" / "报告", sid_clean, clean_sids)
+        if is_ambig:
+            raise SystemExit(
+                f"报告旧文件名存在歧义：{legacy_report_name(sid_clean)}（被多个报告 ID 共享），"
+                "已保留原文件，请核对后分别迁移到哈希防撞文件名"
+            )
+        body_text = _norm_text(rpath.read_text(encoding="utf-8-sig")) if rpath is not None else ""
         pages_out[sid_clean] = {
             "page_id": sid_clean,
             "title": sid_clean,
@@ -508,6 +626,24 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
 
     import sys
     with _store_lock(root):
+        pending_path = root / ".manifest-pending.json"
+        recovering_same = False
+        if pending_path.is_file():
+            try:
+                pending_obj = json.loads(pending_path.read_text(encoding="utf-8-sig"))
+            except (OSError, json.JSONDecodeError) as exc:
+                print(f"CONFLICT: 待恢复事务文件损坏（{pending_path}：{exc}），已中止并保留现场。", file=sys.stderr)
+                raise SystemExit(2)
+            if not isinstance(pending_obj, dict) or pending_obj.get("manifest_hash") != digest:
+                bid = pending_obj.get("batch_id", "未知") if isinstance(pending_obj, dict) else "未知"
+                print(
+                    f"CONFLICT: 存在另一份未完成的 manifest 事务（batch_id={bid}），"
+                    "请先用原 manifest 重试恢复，已保留现场。",
+                    file=sys.stderr,
+                )
+                raise SystemExit(2)
+            recovering_same = True
+
         snap_path = root / "记录快照.json"
         snap = json.loads(snap_path.read_text(encoding="utf-8-sig")) if snap_path.exists() else {"tables": []}
         snap["scope"] = "local-only"
@@ -523,10 +659,20 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
         stem_dir = root / "正文" / "题干"
         report_dir = root / "正文" / "报告"
 
+        ops = manifest.get("operations", [])
+        batch_sids = [str(op.get("key") or (op.get("expected") or {}).get("page_id") or "summary").strip() for op in ops if op.get("kind") == "summary"]
+        report_targets: dict[str, str] = {}
+        for sid in batch_sids:
+            rname = report_name(sid)
+            if rname in report_targets and report_targets[rname] != sid:
+                print(f"CONFLICT: 批内报告路径冲突：{report_targets[rname]} 与 {sid} 映射到同一文件 {rname}", file=sys.stderr)
+                raise SystemExit(2)
+            report_targets[rname] = sid
+
         # Atomic pre-check of ALL operations before touching any file.
         plans: list[dict] = []
         conflicts: list[str] = []
-        for op in manifest.get("operations", []):
+        for op in ops:
             kind = op.get("kind")
             expected = op.get("expected") or {}
             before = op.get("before")
@@ -555,6 +701,36 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 stem_matches_exp = (not exp_stem) or (cur_stem == exp_stem)
                 if row_matches_exp and body_matches_exp and stem_matches_exp:
                     plans.append({"action": "skip", "kind": kind, "stable": stable})
+                    continue
+
+                if recovering_same:
+                    if before is None:
+                        row_ok_rec = (cur_row_raw is None) or row_matches_exp
+                        body_ok_rec = (cur_body is None) or body_matches_exp
+                        stem_ok_rec = (not exp_stem) or (cur_stem is None) or stem_matches_exp
+                    else:
+                        bef_props = dict(before.get("properties") or {})
+                        bef_cmp = _norm_cmp_row(bef_props, stable)
+                        bef_body = _norm_text(str(before.get("body") or ""))
+                        bef_stem = _norm_text(cell(bef_props.get("题干")))
+                        row_ok_rec = row_matches_exp or (cur_cmp is not None and _rows_equal(cur_cmp, bef_cmp)[0])
+                        body_ok_rec = body_matches_exp or (cur_body == bef_body)
+                        stem_ok_rec = (not exp_stem) or stem_matches_exp or (cur_stem is None) or (bool(bef_stem) and cur_stem == bef_stem)
+                    if row_ok_rec and body_ok_rec and stem_ok_rec:
+                        plans.append({
+                            "action": "apply", "kind": kind, "stable": stable,
+                            "row": exp_row, "body": exp_body, "stem": exp_stem,
+                            "old_body_path": cur_body_path, "old_stem_path": cur_stem_path,
+                        })
+                    else:
+                        reasons = []
+                        if not row_ok_rec:
+                            reasons.append("记录既不匹配基线也不匹配目标（可能已有后续修改）")
+                        if not body_ok_rec:
+                            reasons.append("正文既不匹配基线也不匹配目标（可能已有手写备注）")
+                        if not stem_ok_rec:
+                            reasons.append("题干既不匹配基线也不匹配目标")
+                        conflicts.append(f"{stable}（恢复冲突，保留当前改动）：" + "；".join(reasons))
                     continue
 
                 # Safe to apply from `before`?
@@ -601,22 +777,37 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                             reasons.append("题干与基线不一致")
                         conflicts.append(f"{stable}（冲突，拒绝覆盖）：" + "；".join(reasons))
             elif kind == "summary":
-                page_id = str(op.get("key") or expected.get("page_id") or "summary")
-                rpath = report_dir / report_name(page_id)
+                page_id = str(op.get("key") or expected.get("page_id") or "summary").strip()
+                cur_rpath, is_ambig = resolve_existing_report_path(report_dir, page_id, batch_sids)
+                if is_ambig:
+                    conflicts.append(f"summary:{page_id}（旧文件名歧义）：{legacy_report_name(page_id)} 被多个 ID 共享，已保留原文件")
+                    continue
                 exp_text = _norm_text(str(expected.get("body") or ""))
-                cur_text = _norm_text(rpath.read_text(encoding="utf-8-sig")) if rpath.is_file() else None
-                if cur_text == exp_text:
+                cur_text = _norm_text(cur_rpath.read_text(encoding="utf-8-sig")) if cur_rpath is not None else None
+                hashed_rpath = report_dir / report_name(page_id)
+                if cur_text == exp_text and hashed_rpath.is_file():
                     plans.append({"action": "skip", "kind": kind, "page_id": page_id})
+                    continue
+                if recovering_same:
+                    if before is None:
+                        ok_rec = (cur_text is None) or (cur_text == exp_text)
+                    else:
+                        bef_text = _norm_text(str(before.get("body") or ""))
+                        ok_rec = (cur_text == exp_text) or ((cur_text or "") == bef_text)
+                    if ok_rec:
+                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text, "old_report_path": cur_rpath})
+                    else:
+                        conflicts.append(f"summary:{page_id}（恢复冲突，保留当前改动）：报告正文既不匹配基线也不匹配目标")
                     continue
                 if before is None:
                     if cur_text is None:
-                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text})
+                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text, "old_report_path": None})
                     else:
                         conflicts.append(f"summary:{page_id}（新建冲突）：报告文件已存在")
                 else:
                     bef_text = _norm_text(str(before.get("body") or ""))
                     if (cur_text or "") == bef_text:
-                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text})
+                        plans.append({"action": "apply", "kind": kind, "page_id": page_id, "body": exp_text, "old_report_path": cur_rpath})
                     else:
                         conflicts.append(f"summary:{page_id}（冲突，拒绝覆盖）：报告正文已与基线不一致")
 
@@ -629,8 +820,29 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
         to_apply = [p for p in plans if p["action"] == "apply"]
         skipped = sum(1 for p in plans if p["action"] == "skip")
         if not to_apply:
+            if recovering_same:
+                _write_store_snapshot(root, snap)
+                saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8-sig"))
+                bad = check(root, saved_snap, ignore_pending=True)
+                if bad:
+                    raise SystemExit(f"manifest 恢复后自检发现 {bad} 项问题")
+                pending_path.unlink(missing_ok=True)
+                print(f"MANIFEST RECOVERED: skipped={skipped}")
+                return
+            bad = check(root, snap)
+            if bad:
+                raise SystemExit(f"自检发现 {bad} 项不一致（快照/CSV/索引/摘要/正文），未报告保存成功")
             print(f"MANIFEST ALREADY APPLIED: skipped={skipped}")
             return
+
+        _atomic_write_text(
+            pending_path,
+            json.dumps(
+                {"manifest_hash": digest, "batch_id": manifest.get("batch_id", ""), "default_table": default_table},
+                ensure_ascii=False,
+                indent=2,
+            ) + "\n",
+        )
 
         written_bodies: list[Path] = []
         written_stems: list[Path] = []
@@ -666,6 +878,9 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
                 rpath = report_dir / report_name(item["page_id"])
                 _atomic_write_text(rpath, item["body"] + "\n")
                 written_reports.append(rpath)
+                old_rp = item.get("old_report_path")
+                if old_rp is not None and old_rp.resolve() != rpath.resolve():
+                    superseded_legacy.append(old_rp)
 
         snap["tables"] = [tables[n] for n in TABLES if n in tables]
         _write_store_snapshot(root, snap)
@@ -673,17 +888,19 @@ def apply_manifest(root: Path, manifest_path: Path, default_table: str) -> None:
         for p in written_bodies + written_stems + written_reports:
             if not p.is_file() or p.stat().st_size == 0:
                 raise SystemExit(f"落盘读回失败：{p}")
-        saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8"))
-        bad = check(root, saved_snap)
+        saved_snap = json.loads((root / "记录快照.json").read_text(encoding="utf-8-sig"))
+        bad = check(root, saved_snap, ignore_pending=True)
         if bad:
             raise SystemExit(f"manifest 落盘后自检发现 {bad} 项问题")
+        pending_path.unlink(missing_ok=True)
         for old_p in superseded_legacy:
             try:
                 old_p.unlink(missing_ok=True)
             except OSError:
                 pass
+        prefix = "MANIFEST RECOVERED" if recovering_same else "MANIFEST APPLIED"
         print(
-            f"MANIFEST APPLIED: rows/transfers={len(written_bodies)} skipped={skipped} "
+            f"{prefix}: rows/transfers={len(written_bodies)} skipped={skipped} "
             f"stems={len(written_stems)} reports={len(written_reports)}"
         )
 
@@ -702,10 +919,10 @@ def main():
     ap.add_argument("--exam", help="卷种：数学一 / 数学二 / 数学三 / 数学（默认读取 profile.json）")
     ap.add_argument("--basis", help="估分依据，如各题型得分区间")
     ap.add_argument("--real", action="store_true", help="实际得分而非估分")
-    ap.add_argument("--store-dir", default=str(DEFAULT_STORE), help="本地错题库目录")
+    ap.add_argument("--store-dir", default=None, help="本地错题库目录")
     a = ap.parse_args()
 
-    root = Path(a.store_dir)
+    root = Path(a.store_dir) if a.store_dir else _resolve_store_dir()
     if a.score:
         set_score(root, a)
         return

@@ -27,6 +27,7 @@ MAJOR_RATINGS = {"熟练": 0, "模糊": 1, "有问题": 2, "忘记": 3}
 ANSWER_DIVIDER = "## 参考答案与历史诊断（作答后再核对）"
 ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
 ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
+FORMAL_MANIFEST_RE = re.compile(r"^manifest-\d{4}-\d{2}-\d{2}(?:-[\w-]+)?\.json$")
 STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
 SPOILER_PATTERNS = (
     re.compile(r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因|参考解析|标准解析)\s*[：:]"),
@@ -47,6 +48,9 @@ class SourceTracker:
 
     def record_missing(self, logical_key: str) -> None:
         self.entries.append((logical_key, "__MISSING__"))
+
+    def record_state(self, logical_key: str, state: str) -> None:
+        self.entries.append((logical_key, hashlib.sha256(state.encode("utf-8")).hexdigest()))
 
     def read_text(self, path: Path, logical_key: str) -> str:
         raw = path.read_bytes()
@@ -184,8 +188,16 @@ def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> di
         return _empty_result("math", "unavailable")
 
     warnings: list[str] = []
-    if (store_dir / ".store.lock").exists():
+    lock_exists = (store_dir / ".store.lock").exists()
+    tracker.record_state("math:.store.lock", "present" if lock_exists else "absent")
+    if lock_exists:
         warnings.append("数学错题库当前存在 .store.lock，可能有写入进行中；建议稍后重新构建。")
+    pending_path = store_dir / ".manifest-pending.json"
+    if pending_path.is_file():
+        tracker.record_bytes("math:.manifest-pending.json", pending_path.read_bytes())
+        warnings.append("数学错题库存在未完成事务 .manifest-pending.json，建议先用原 manifest 重试恢复。")
+    else:
+        tracker.record_state("math:.manifest-pending.json", "absent")
 
     rows_raw: list[tuple[str, dict[str, Any]]] = []
     snap_path = store_dir / "记录快照.json"
@@ -244,6 +256,8 @@ def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> di
                 )
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"数学 真题估分.csv 读取失败：{exc}")
+    else:
+        tracker.record_missing("math:真题估分.csv")
 
     # Load optional reports list for resources view.
     reports: list[dict[str, str]] = []
@@ -417,6 +431,10 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
             _, errors = tracker.read_csv_rows(err_path, "reading:errors.csv")
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"阅读 errors.csv 读取失败：{exc}")
+    else:
+        tracker.record_missing("reading:errors.csv")
+    if not att_path.is_file():
+        tracker.record_missing("reading:attempts.csv")
 
     att_by_id = {r.get("attempt_id", ""): r for r in attempts if r.get("attempt_id")}
     link_fields = ("exam", "year", "module", "unit", "variant")
@@ -424,6 +442,7 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
     items: list[dict[str, Any]] = []
     events: list[dict[str, Any]] = []
     event_keys: set[tuple[str, ...]] = set()
+    pending_event_keys: set[tuple[str, ...]] = set()
     attempt_scores: list[dict[str, Any]] = []
 
     for r in attempts:
@@ -472,6 +491,8 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
         ev_key = (exam, year, module, unit, variant, ev_token)
         event_keys.add(ev_key)
         redo = clean(r.get("redo_status")) or "未重做"
+        if redo != "重做已对":
+            pending_event_keys.add(ev_key)
         exam_label = {"en1": "英语一", "en2": "英语二"}.get(exam, exam)
         title = f"{year} {unit}" + (f"（{variant}）" if variant else "") + f" · 第{item_no}题"
         handoff = f"只复核 {exam_label} {year} {module} {unit} 第{item_no}题，先给原文证据和错因判断，暂不保存。"
@@ -530,6 +551,7 @@ def load_reading(store_dir: Path | None, tracker: SourceTracker, as_of: date) ->
         "meta": {
             "attempts_count": len(attempts),
             "events_count": len(event_keys),
+            "pending_events_count": len(pending_event_keys),
             "attempt_scores": attempt_scores,
             "attempts_preview": [
                 {
@@ -554,8 +576,16 @@ def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> d
         return _empty_result("vocab", "unavailable")
 
     warnings: list[str] = []
-    if (store_dir / ".grade-pending").exists():
+    pending_dir = store_dir / ".grade-pending"
+    if pending_dir.exists():
+        p_manifest = pending_dir / "manifest.json"
+        if p_manifest.is_file():
+            tracker.record_bytes("vocab:.grade-pending/manifest.json", p_manifest.read_bytes())
+        else:
+            tracker.record_state("vocab:.grade-pending", "present")
         warnings.append("难词库存在未决评分事务 .grade-pending；请先运行 review.py recover-grade 核对恢复。")
+    else:
+        tracker.record_state("vocab:.grade-pending", "absent")
 
     vp = store_dir / "vocab.csv"
     lp = store_dir / "review_log.csv"
@@ -575,6 +605,8 @@ def load_vocab(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> d
             _, logs = tracker.read_csv_rows(lp, "vocab:review_log.csv")
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"难词 review_log.csv 读取失败：{exc}")
+    else:
+        tracker.record_missing("vocab:review_log.csv")
 
     logs_by_word: dict[str, list[dict[str, str]]] = defaultdict(list)
     events: list[dict[str, Any]] = []
@@ -805,6 +837,8 @@ def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -
             _, a_rows = tracker.read_csv_rows(ap, f"{prefix}/attempts.csv")
         except (OSError, UnicodeDecodeError) as exc:
             warnings.append(f"政治 attempts.csv 读取失败：{exc}")
+    else:
+        tracker.record_missing(f"{prefix}/attempts.csv")
 
     summary_md = ""
     sp = data_dir / "summary.md"
@@ -813,13 +847,16 @@ def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -
             summary_md = tracker.read_text(sp, f"{prefix}/summary.md")
         except (OSError, UnicodeDecodeError):
             pass
+    else:
+        tracker.record_missing(f"{prefix}/summary.md")
 
-    wrong_redo_qids = {
-        clean(a.get("question_id"))
-        for a in a_rows
-        if clean(a.get("attempt_type")) == "redo"
-        and clean(a.get("performance")) in {"单选误选", "多选漏选", "多选错选", "多选漏且错"}
-    }
+    latest_wrong_redo_date: dict[str, str] = {}
+    for a in a_rows:
+        if clean(a.get("attempt_type")) == "redo" and clean(a.get("performance")) in {"单选误选", "多选漏选", "多选错选", "多选漏且错"}:
+            aqid = clean(a.get("question_id"))
+            ad = clean(a.get("timestamp"))[:10]
+            if aqid and (aqid not in latest_wrong_redo_date or ad > latest_wrong_redo_date[aqid]):
+                latest_wrong_redo_date[aqid] = ad
     events: list[dict[str, Any]] = []
     for a in a_rows:
         pd = _parse_date(clean(a.get("timestamp")))
@@ -836,7 +873,10 @@ def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -
         is_mock = skind == "模拟题"
         redo = clean(r.get("redo_status")) or "未重做"
         flags: list[str] = []
-        if not is_mock and redo == "重做仍错" and qid not in wrong_redo_qids:
+        if not is_mock and redo == "重做仍错" and (
+            qid not in latest_wrong_redo_date
+            or (clean(r.get("last_redo_date")) and clean(r.get("last_redo_date"))[:10] > latest_wrong_redo_date[qid])
+        ):
             status_only_cnt += 1
             flags.append("待补重做证据")
         if is_mock:
@@ -952,7 +992,9 @@ def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> 
         return _empty_result("major", "unavailable")
 
     warnings: list[str] = []
-    if store_path.with_suffix(".json.lock").exists():
+    major_lock = store_path.with_suffix(".json.lock").exists()
+    tracker.record_state("major:recite-store.json.lock", "present" if major_lock else "absent")
+    if major_lock:
         warnings.append("专业课背诵台账存在 .lock 文件，可能有写入进行中；建议稍后重新构建。")
     try:
         store = json.loads(tracker.read_text(store_path, "major:recite-store.json"))
@@ -1032,29 +1074,34 @@ def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> 
     # Read ONLY already saved plans matching as_of (never generates a new plan).
     plans = store.get("plans") if isinstance(store.get("plans"), dict) else {}
     today_plan = None
-    today_candidates = [
-        p for p in plans.values()
-        if isinstance(p, dict) and clean(p.get("date"))[:10] == as_of.isoformat()
-    ]
-    if today_candidates:
-        latest = sorted(today_candidates, key=lambda p: clean(p.get("plan_id")))[-1]
-        done_qids = {clean(e.get("qid")) for e in effective if clean(e.get("date"))[:10] >= as_of.isoformat()}
-        today_plan = {
-            "plan_id": clean(latest.get("plan_id")),
-            "date": clean(latest.get("date"))[:10],
-            "minutes": latest.get("minutes", 0),
-            "tasks": [
+    latest = _latest_plan_for_day(plans, as_of)
+    if latest is not None:
+        plan_id = clean(latest.get("plan_id"))
+        plan_date = clean(latest.get("date"))[:10]
+        plan_tasks = []
+        for t in (latest.get("tasks") or []):
+            if not isinstance(t, dict):
+                continue
+            t_qid = clean(t.get("id"))
+            done, has_partial = _task_completion_state(t, plan_id, plan_date, ev_by_q.get(t_qid, []))
+            plan_tasks.append(
                 {
-                    "item_id": qid_to_item_id.get(clean(t.get("id")), ""),
-                    "qid": clean(t.get("id")),
+                    "item_id": qid_to_item_id.get(t_qid, ""),
+                    "qid": t_qid,
                     "title": clean(t.get("title")),
                     "minutes": t.get("minutes", 0),
                     "whole": bool(t.get("whole", True)),
-                    "done": clean(t.get("id")) in done_qids,
+                    "version": t.get("version"),
+                    "done": done,
+                    "has_partial": has_partial,
+                    "done_source": "台账已确认" if done else "",
                 }
-                for t in (latest.get("tasks") or [])
-                if isinstance(t, dict)
-            ],
+            )
+        today_plan = {
+            "plan_id": plan_id,
+            "date": plan_date,
+            "minutes": latest.get("minutes", 0),
+            "tasks": plan_tasks,
         }
 
     return {
@@ -1067,6 +1114,36 @@ def load_major(store_path: Path | None, tracker: SourceTracker, as_of: date) -> 
     }
 
 
+def _task_completion_state(
+    task: dict[str, Any], plan_id: str, plan_date: str, q_events: list[dict[str, Any]]
+) -> tuple[bool, bool]:
+    """Return (done, has_partial) matching task version, plan_id, date, and scope."""
+    task_ver = task.get("version")
+    matched = [
+        e
+        for e in q_events
+        if clean(e.get("date"))[:10] == plan_date
+        and e.get("version") == task_ver
+        and (not clean(e.get("plan_id")) or clean(e.get("plan_id")) == plan_id)
+    ]
+    if bool(task.get("whole", True)):
+        done = any(bool(e.get("complete")) for e in matched)
+        has_partial = (not done) and any(not bool(e.get("complete")) for e in matched)
+        return done, has_partial
+    done = any(clean(e.get("plan_id")) == plan_id or bool(e.get("complete")) for e in matched)
+    return done, False
+
+
+def _latest_plan_for_day(plans: dict[str, Any], as_of: date) -> dict[str, Any] | None:
+    # Align with kaoyan-major-recite export-md scope=today: max(reversed(plans), key=date)
+    # picks the most recently saved plan matching as_of.
+    today_candidates = [
+        p for p in plans.values()
+        if isinstance(p, dict) and clean(p.get("date"))[:10] == as_of.isoformat()
+    ]
+    return today_candidates[-1] if today_candidates else None
+
+
 def _norm_block(text: str) -> str:
     lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
     while lines and not lines[0].strip():
@@ -1076,33 +1153,87 @@ def _norm_block(text: str) -> str:
     return "\n".join(lines)
 
 
-def _validate_weekly_page(manifest: dict[str, Any], page_text: str) -> list[str]:
+def _validate_weekly_manifest(manifest: dict[str, Any]) -> list[str]:
     errs: list[str] = []
+    sections = manifest.get("sections")
+    if not isinstance(sections, dict):
+        return ["manifest sections 必须是对象"]
+    section_uids: list[str] = []
+    for bkey, arr in sections.items():
+        if not isinstance(arr, list):
+            errs.append(f"清单分节 {bkey} 必须是列表")
+            continue
+        for idx, it in enumerate(arr, 1):
+            if not isinstance(it, dict):
+                errs.append(f"清单条目无效：{bkey} #{idx}")
+                continue
+            uid = clean(it.get("uid"))
+            if not uid:
+                errs.append(f"清单条目缺少 uid：{bkey} #{idx}")
+            else:
+                section_uids.append(uid)
+            if not _norm_block(str(it.get("prompt") or "")):
+                errs.append(f"manifest {bkey} #{idx}（{uid or '?'}）题干为空")
+    if len(section_uids) != len(set(section_uids)):
+        errs.append("manifest sections 中存在重复 uid")
+    if len(section_uids) != manifest.get("total_selected"):
+        errs.append("manifest selected 总数与各模块之和不一致")
+    raw_selected = manifest.get("selected_ids")
+    if not isinstance(raw_selected, list):
+        errs.append("manifest selected_ids 必须是列表")
+    else:
+        selected_ids = [str(x) for x in raw_selected]
+        if len(selected_ids) != len(set(selected_ids)):
+            errs.append("manifest selected_ids 存在重复")
+        missing = sorted(set(section_uids) - set(selected_ids))
+        extra = sorted(set(selected_ids) - set(section_uids))
+        if missing:
+            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing)}")
+        if extra:
+            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra)}")
+    return errs
+
+
+def _validate_weekly_page(manifest: dict[str, Any], page_text: str) -> list[str]:
+    errs = _validate_weekly_manifest(manifest)
     norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
     if ANSWER_DIVIDER not in norm_page:
-        return [f"缺少答案分隔标题：{ANSWER_DIVIDER}"]
-    q_part, _, _ = norm_page.partition(ANSWER_DIVIDER)
+        return errs + [f"缺少答案分隔标题：{ANSWER_DIVIDER}"]
+    q_part_raw, _, _ = norm_page.partition(ANSWER_DIVIDER)
+    q_part = re.sub(r"\n---\s*\Z", "", q_part_raw.rstrip())
     if _has_spoiler(q_part):
         errs.append("题面区检测到答案或诊断标记")
     expected_uids: list[str] = []
     expected_prompts: list[str] = []
-    for bucket in manifest.get("sections", {}):
-        for it in manifest["sections"].get(bucket, []):
+    expected_headings: list[tuple[str, str]] = []
+    sections = manifest.get("sections") if isinstance(manifest.get("sections"), dict) else {}
+    for bucket, arr in sections.items():
+        if not isinstance(arr, list):
+            continue
+        for idx, it in enumerate(arr, 1):
+            if not isinstance(it, dict):
+                continue
             expected_uids.append(clean(it.get("uid")))
             expected_prompts.append(_norm_block(str(it.get("prompt") or "")))
+            expected_headings.append((str(idx), clean(it.get("title"))))
     anchors = list(ITEM_ANCHOR_RE.finditer(q_part))
     found_uids = [m.group(1).replace("--&gt;", "-->") for m in anchors]
     if found_uids != expected_uids:
         errs.append("题面锚点与清单不一致")
     else:
         for idx, (m, exp_p) in enumerate(zip(anchors, expected_prompts), 1):
-            tail = q_part[m.end():]
-            b = re.search(r"^(?:##\s|###\s|---\s*$)", tail, re.M)
+            start = m.end()
+            end = anchors[idx].start() if idx < len(anchors) else len(q_part)
+            tail = q_part[start:end]
+            b = re.search(r"^(?:##\s+\d+\.\s|###\s+\d+\.\s)", tail, re.M)
             body = _norm_block(tail[: b.start()] if b else tail)
             if not body:
                 errs.append(f"第 {idx} 题正文为空")
             elif body != exp_p:
                 errs.append(f"第 {idx} 题正文与清单不符")
+    found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(q_part)]
+    if found_headings != expected_headings:
+        errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
     return errs
 
 
@@ -1111,8 +1242,14 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
         tracker.record_missing("weekly:dir")
         return {"status": "unavailable", "sheets": [], "cooldown": [], "warnings": [], "events": []}
 
-    manifests = {p.name.removeprefix("manifest-").removesuffix(".json"): p for p in sorted(output_dir.glob("manifest-*.json"))}
-    pages = {p.name.removeprefix("weekly-review-").removesuffix(".md"): p for p in sorted(output_dir.glob("weekly-review-*.md"))}
+    manifest_files = [p for p in sorted(output_dir.glob("manifest-*.json")) if FORMAL_MANIFEST_RE.match(p.name)]
+    page_files = sorted(output_dir.glob("weekly-review-*.md"))
+    tracker.record_state(
+        "weekly:listing",
+        ",".join([p.name for p in manifest_files] + [p.name for p in page_files]),
+    )
+    manifests = {p.name.removeprefix("manifest-").removesuffix(".json"): p for p in manifest_files}
+    pages = {p.name.removeprefix("weekly-review-").removesuffix(".md"): p for p in page_files}
     suffixes = sorted(set(manifests) | set(pages))
     if not suffixes:
         return {"status": "empty", "sheets": [], "cooldown": [], "warnings": [], "events": []}
@@ -1133,40 +1270,58 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
                 m_data = json.loads(tracker.read_text(mp, f"weekly:manifest-{suf}.json"))
             except (OSError, json.JSONDecodeError) as exc:
                 warnings.append(f"周练清单解析失败：manifest-{suf}.json（{exc}）")
+        if m_data is not None and isinstance(m_data, dict) and m_data.get("artifact_kind") == "plan":
+            # Skip preview plans even if placed under a formal manifest filename.
+            if pp is None:
+                continue
         if pp is not None:
             try:
                 p_text = tracker.read_text(pp, f"weekly:weekly-review-{suf}.md")
             except (OSError, UnicodeDecodeError) as exc:
                 warnings.append(f"周练卷读取失败：weekly-review-{suf}.md（{exc}）")
 
-        gen_date = clean(m_data.get("generated_date"))[:10] if m_data else suf[:10]
+        val_errs: list[str] = []
+        manifest_valid = False
+        if isinstance(m_data, dict) and pp is not None:
+            val_errs = _validate_weekly_page(m_data, p_text)
+            manifest_valid = not val_errs
+        elif isinstance(m_data, dict) and pp is None:
+            m_errs = _validate_weekly_manifest(m_data)
+            manifest_valid = not m_errs
+            val_errs = m_errs + ["卷页缺失（清单仍按规则计入冷却）" if manifest_valid else "卷页缺失"]
+        elif m_data is None and pp is not None:
+            val_errs = ["清单缺失（无法确认冷却状态）"]
+        elif m_data is not None:
+            val_errs = ["清单格式无效（不是 JSON 对象）"]
+
+        gen_date = clean(m_data.get("generated_date"))[:10] if isinstance(m_data, dict) else suf[:10]
         pd = _parse_date(gen_date)
-        if pd and pd <= as_of and m_data is not None:
+        if pd and pd <= as_of and isinstance(m_data, dict) and manifest_valid:
             events.append({"date": pd.isoformat(), "subject": "weekly", "kind": "sheet"})
             if cutoff is not None and pd >= cutoff:
                 for uid in m_data.get("selected_ids", []):
                     us = clean(uid)
                     if us and (us not in cooldown_latest or pd.isoformat() > cooldown_latest[us]):
                         cooldown_latest[us] = pd.isoformat()
-
-        val_errs: list[str] = []
-        if m_data is not None and pp is not None:
-            val_errs = _validate_weekly_page(m_data, p_text)
-        elif m_data is not None and pp is None:
-            val_errs = ["卷页缺失（清单仍按规则计入冷却）"]
-        elif m_data is None and pp is not None:
-            val_errs = ["清单缺失（无法确认冷却状态）"]
+        elif isinstance(m_data, dict) and not manifest_valid:
+            warnings.append(f"周练清单 manifest-{suf}.json 校验未通过（已跳过冷却计数）：{val_errs[0] if val_errs else '格式异常'}")
 
         practice_items: list[dict[str, Any]] = []
-        if m_data is not None and not val_errs:
+        if isinstance(m_data, dict) and pp is not None and not val_errs:
             labels = m_data.get("section_labels") or {}
+            section_index = 0
             for bkey, arr in (m_data.get("sections") or {}).items():
+                if not arr:
+                    continue
+                section_index += 1
                 sec_label = clean(labels.get(bkey)) or bkey
-                for it in arr or []:
+                for sec_item_idx, it in enumerate(arr, 1):
                     practice_items.append(
                         {
                             "uid": clean(it.get("uid")),
                             "section": sec_label,
+                            "section_index": section_index,
+                            "section_item_index": sec_item_idx,
                             "title": clean(it.get("title")),
                             "prompt": str(it.get("prompt") or ""),
                             "answer_note": str(it.get("answer_note") or ""),
@@ -1179,11 +1334,11 @@ def load_weekly(output_dir: Path, tracker: SourceTracker, as_of: date, cooldown_
                 "id": f"weekly-{suf}",
                 "suffix": suf,
                 "date": gen_date,
-                "total": int(m_data.get("total_selected", 0)) if m_data else 0,
-                "cooldown_days": m_data.get("cooldown_days", cooldown_days) if m_data else cooldown_days,
-                "skipped_in_cooldown": m_data.get("skipped_in_cooldown", 0) if m_data else 0,
-                "includes_other_exams": bool(m_data.get("includes_other_exams", False)) if m_data else False,
-                "status": "valid" if (m_data is not None and pp is not None and not val_errs) else "warning",
+                "total": int(m_data.get("total_selected", 0)) if isinstance(m_data, dict) and isinstance(m_data.get("total_selected"), int) else 0,
+                "cooldown_days": m_data.get("cooldown_days", cooldown_days) if isinstance(m_data, dict) else cooldown_days,
+                "skipped_in_cooldown": m_data.get("skipped_in_cooldown", 0) if isinstance(m_data, dict) else 0,
+                "includes_other_exams": bool(m_data.get("includes_other_exams", False)) if isinstance(m_data, dict) else False,
+                "status": "valid" if (isinstance(m_data, dict) and pp is not None and not val_errs) else "warning",
                 "issues": val_errs,
                 "has_manifest": mp is not None,
                 "has_page": pp is not None,

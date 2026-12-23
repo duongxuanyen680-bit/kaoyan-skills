@@ -235,7 +235,7 @@ class PoliticsLocalTests(unittest.TestCase):
         self.run_cli("validate", "--scope", "data")
 
         # Issue #4 P2-3: update-redo warns and export-summary flags status_only_redo without inventing lessons.
-        upd_out = self.run_cli("update-redo", "--question-id", by_src["肖1000"]["question_id"], "--status", "重做仍错")
+        upd_out = self.run_cli("update-redo", "--question-id", by_src["肖1000"]["question_id"], "--status", "重做仍错", "--date", "2026-11-18")
         self.assertIn("export-summary", upd_out)
         exp_out = self.run_cli("export-summary")
         self.assertIn("items=0", exp_out)
@@ -244,12 +244,55 @@ class PoliticsLocalTests(unittest.TestCase):
         self.assertIn("待补录重做证据", summary_md)
         self.assertNotIn("**肖1000教训**", summary_md)
         # Full redo upsert enters formal summary
-        redo = dict(xiao, batch_id="xiao-redo-1", attempt_type="redo", redo_status="重做仍错", lesson="完整重做教训")
+        redo = dict(xiao, batch_id="xiao-redo-1", attempt_type="redo", redo_status="重做仍错", lesson="完整重做教训", seen_date="2026-11-19")
         self.upsert(redo)
         exp_out2 = self.run_cli("export-summary")
         self.assertIn("items=1", exp_out2)
         self.assertIn("status_only_redo=0", exp_out2)
         self.assertIn("**完整重做教训**", (self.root / "data/summary.md").read_text(encoding="utf-8"))
+
+    def test_chronology_weak_root_cause_and_later_status_only_redo(self):
+        # Workbook: Nov 1 initial wrong (记忆不准), Nov 3 redo wrong (审题失误)
+        base_wb = self.record(
+            batch_id="wb-1", source_kind="习题集", source="自编习题集", paper_no="",
+            source_chapter="第一章", mapped_unit="1. 导论", qtype="单选", question_no=1,
+            my_answer="A", correct_answer="B", performance="单选误选", root_cause="记忆不准",
+            lesson="初错教训", seen_date="2026-11-01",
+        )
+        redo_nov3 = dict(
+            base_wb, batch_id="wb-2", attempt_type="redo", redo_status="重做仍错",
+            my_answer="C", root_cause="审题失误", lesson="3日重做教训", seen_date="2026-11-03",
+        )
+        self.upsert(base_wb, redo_nov3)
+        # Backdated Nov 2 right must be rejected and redo-list still contains the question
+        back_nov2 = dict(
+            base_wb, batch_id="wb-back", attempt_type="redo", redo_status="重做已对",
+            my_answer="B", performance="确定做对", root_cause="", lesson="", seen_date="2026-11-02",
+        )
+        self.upsert(back_nov2, code=2)
+        self.run_cli("update-redo", "--question-id", base_wb["question_id"] if "question_id" in base_wb else self.read_csv("questions.csv")[0]["question_id"], "--status", "重做已对", "--date", "2026-11-02", code=2)
+        self.assertIn("重做仍错", self.run_cli("redo-list"))
+        # Same-day mock chronology: 18:00 wrong -> 08:00 right must be rejected
+        mock_18 = self.record(
+            batch_id="mk-18", seen_date="2026-11-04", timestamp="2026-11-04T18:00:00",
+            paper_no="第2套", performance="多选漏选", my_answer="A", correct_answer="AC",
+        )
+        mock_08 = dict(
+            mock_18, batch_id="mk-08", attempt_type="redo", redo_status="重做已对",
+            timestamp="2026-11-04T08:00:00", performance="确定做对", my_answer="AC", root_cause="", lesson="",
+        )
+        self.upsert(mock_18)
+        self.upsert(mock_08, code=2)
+        # weak --by root-cause counts per attempt: 记忆不准=2 (wb initial + mock_18), 审题失误=1 (wb redo)
+        weak_out = self.run_cli("weak", "--by", "root-cause", "--top", "10")
+        self.assertIn("记忆不准: 题目 2，错误次数 2，重复错题 0，总作答 2", weak_out)
+        self.assertIn("审题失误: 题目 1，错误次数 1，重复错题 0，总作答 1", weak_out)
+        # Nov 5 status-only update-redo after Nov 3 full redo must keep Nov 3 lesson AND flag status_only_redo=1
+        wb_qid = [q["question_id"] for q in self.read_csv("questions.csv") if q["source"] == "自编习题集"][0]
+        self.run_cli("update-redo", "--question-id", wb_qid, "--status", "重做仍错", "--date", "2026-11-05")
+        exp = self.run_cli("export-summary")
+        self.assertIn("status_only_redo=1", exp)
+        self.assertIn("**3日重做教训**", (self.root / "data/summary.md").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

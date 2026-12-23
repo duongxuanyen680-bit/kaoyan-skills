@@ -348,10 +348,11 @@ def run():
         m1 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
         assert m1.returncode == 0, m1.stdout + m1.stderr
         # Body, pure stem, report must ALL exist automatically under collision-free hashed filenames
+        paper_hashed = f"paper__{hashlib.sha256('paper'.encode('utf-8')).hexdigest()[:8]}.md"
         assert (empty_store / "正文" / "错题" / hashed).is_file()
         assert (empty_store / "正文" / "题干" / hashed).is_file()
         assert "完整推导" not in (empty_store / "正文" / "题干" / hashed).read_text(encoding="utf-8")
-        assert (empty_store / "正文" / "报告" / "paper.md").is_file()
+        assert (empty_store / "正文" / "报告" / paper_hashed).is_file()
         # Re-apply manifest idempotently
         m2 = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--manifest", str(mpath)], capture_output=True, text=True, encoding="utf-8")
         assert m2.returncode == 0 and "ALREADY APPLIED" in m2.stdout, m2.stdout + m2.stderr
@@ -361,6 +362,171 @@ def run():
         c_chk = subprocess.run([sys.executable, "-B", "-X", "utf8", str(ls), "--store-dir", str(empty_store), "--check"], capture_output=True, text=True, encoding="utf-8")
         assert c_chk.returncode == 0, c_chk.stdout + c_chk.stderr
     checks.append("Math III probability module, exam-aware summary heading, full --manifest save, pure stem isolation, and idempotency")
+
+    # Issue #5.1: crash recovery when CSV replace or snapshot replace fails + post-crash edit conflict
+    import hashlib as _h5
+    import importlib.util as _ilu5
+    from unittest.mock import patch as _patch5
+    ls_path = Path(r.__file__).with_name("local_store.py")
+    spec5 = _ilu5.spec_from_file_location("local_store_issue5", ls_path)
+    ls_mod = _ilu5.module_from_spec(spec5)
+    spec5.loader.exec_module(ls_mod)
+
+    def _run_ls(store_dir, args):
+        return subprocess.run(
+            [sys.executable, "-B", "-X", "utf8", str(ls_path), "--store-dir", str(store_dir), *args],
+            capture_output=True, text=True, encoding="utf-8",
+        )
+
+    for fail_target in ("数学错题复盘记录.csv", "记录快照.json"):
+        with test_directory() as tmp:
+            st = tmp / "crash-db"
+            b1, l1, k1 = fixture()
+            b1["questions"][0].update(
+                observation=observation("2026-09-08", outcome="卡住"),
+                prior_attempts=[],
+                diagnosis=diagnosis(),
+                diagnosis_confirmed=True,
+                mastery=r.D,
+                recurrence=None,
+                deep_dive="#### 题眼\n先找零点。",
+            )
+            l1["rows"][k1] = []
+            m1_obj = r.build_manifest(b1, l1)
+            m1_p = tmp / "d1.json"
+            m1_p.write_text(json.dumps(m1_obj, ensure_ascii=False), encoding="utf-8")
+            res1 = _run_ls(st, ["--manifest", str(m1_p)])
+            assert res1.returncode == 0, res1.stdout + res1.stderr
+
+            live2_p = tmp / "live2.json"
+            assert _run_ls(st, ["--export-live", str(live2_p)]).returncode == 0
+            live2 = json.loads(live2_p.read_text(encoding="utf-8"))
+            b2, _, _ = fixture()
+            b2["batch_id"] = "day2"
+            b2["questions"][0].update(
+                observation=observation("2026-09-09", outcome="独立做对"),
+                prior_attempts=[observation("2026-09-08", outcome="卡住")],
+                mastery=r.B,
+                recurrence="有所改善但未稳定",
+                history={"coverage_complete": True, "reason": "次日独立完成。", "references": [b2["questions"][0]["source"]["url"]]},
+            )
+            m2_obj = r.build_manifest(b2, live2)
+            m2_p = tmp / "d2.json"
+            m2_p.write_text(json.dumps(m2_obj, ensure_ascii=False), encoding="utf-8")
+
+            real_replace = ls_mod.os.replace
+            def _fail_once(src, dst, _tgt=fail_target, _hit={"n": 0}):
+                if Path(dst).name == _tgt and _hit["n"] == 0:
+                    _hit["n"] += 1
+                    raise OSError(f"simulated lock on {_tgt}")
+                return real_replace(src, dst)
+
+            try:
+                with _patch5.object(ls_mod.os, "replace", side_effect=_fail_once):
+                    ls_mod.apply_manifest(st, m2_p, "数学错题复盘记录")
+                raise AssertionError("expected simulated replace failure")
+            except OSError:
+                pass
+            # --check MUST fail before recovery!
+            chk_fail = _run_ls(st, ["--check"])
+            assert chk_fail.returncode != 0, f"--check falsely passed after {fail_target} failure"
+            # Retry same manifest recovers cleanly
+            rec = _run_ls(st, ["--manifest", str(m2_p)])
+            assert rec.returncode == 0 and "MANIFEST RECOVERED" in rec.stdout, rec.stdout + rec.stderr
+            chk_ok = _run_ls(st, ["--check"])
+            assert chk_ok.returncode == 0, chk_ok.stdout + chk_ok.stderr
+            csv_txt = (st / "数学错题复盘记录.csv").read_text(encoding="utf-8")
+            assert "B｜基本掌握但不稳定" in csv_txt and "2026-09-09" in csv_txt
+            assert not (st / ".manifest-pending.json").exists()
+
+            # Test post-crash manual edit conflict preserves user edit
+            if fail_target == "记录快照.json":
+                st2 = tmp / "crash-edit-db"
+                assert _run_ls(st2, ["--manifest", str(m1_p)]).returncode == 0
+                l2b_p = tmp / "live2b.json"
+                assert _run_ls(st2, ["--export-live", str(l2b_p)]).returncode == 0
+                m2b_p = tmp / "d2b.json"
+                m2b_p.write_text(json.dumps(r.build_manifest(b2, json.loads(l2b_p.read_text(encoding="utf-8"))), ensure_ascii=False), encoding="utf-8")
+                try:
+                    with _patch5.object(ls_mod.os, "replace", side_effect=lambda s, d, _h={"n": 0}: (_h.__setitem__("n", 1), (_ for _ in ()).throw(OSError("snap fail")))[1] if Path(d).name == "记录快照.json" and _h["n"] == 0 else real_replace(s, d)):
+                        ls_mod.apply_manifest(st2, m2b_p, "数学错题复盘记录")
+                except OSError:
+                    pass
+                b_file = next((st2 / "正文" / "错题").glob("*.md"))
+                b_file.write_text(b_file.read_text(encoding="utf-8") + "\n手写保留备注。\n", encoding="utf-8")
+                rec_conf = _run_ls(st2, ["--manifest", str(m2b_p)])
+                assert rec_conf.returncode == 2 and "手写保留备注" in b_file.read_text(encoding="utf-8"), rec_conf.stdout + rec_conf.stderr
+    checks.append("Issue #5.1: crash recovery after CSV/snapshot replace failure, --check detects inconsistency, post-crash user edits preserved")
+
+    # Issue #5.2: two colliding report IDs (paper/a vs paper_a) in same batch stay separate
+    with test_directory() as tmp:
+        st_rep = tmp / "rep-col-db"
+        live_rep_p = tmp / "live-rep.json"
+        assert _run_ls(st_rep, ["--export-live", str(live_rep_p), "--summary-ids", "paper/a,paper_a"]).returncode == 0
+        live_rep = json.loads(live_rep_p.read_text(encoding="utf-8"))
+        sa = summary()
+        sa.update(page_id="paper/a", body="### 考法\n\n甲卷内容。")
+        sb_s = summary()
+        sb_s.update(page_id="paper_a", body="### 考法\n\n乙卷内容。")
+        rb = {"protocol": r.BUNDLE_PROTOCOL, "batch_id": "rep-col", "questions": [], "summaries": [sa, sb_s], "transfers": []}
+        rm = r.build_manifest(rb, live_rep)
+        rm_p = tmp / "rep-manifest.json"
+        rm_p.write_text(json.dumps(rm, ensure_ascii=False), encoding="utf-8")
+        assert _run_ls(st_rep, ["--manifest", str(rm_p)]).returncode == 0
+        assert _run_ls(st_rep, ["--check"]).returncode == 0
+        live_back_p = tmp / "live-back.json"
+        assert _run_ls(st_rep, ["--export-live", str(live_back_p), "--summary-ids", "paper/a,paper_a"]).returncode == 0
+        back = json.loads(live_back_p.read_text(encoding="utf-8"))
+        assert "甲卷内容" in back["pages"]["paper/a"]["body"] and "乙卷内容" in back["pages"]["paper_a"]["body"]
+        # Re-apply idempotently
+        rm_re = _run_ls(st_rep, ["--manifest", str(rm_p)])
+        assert rm_re.returncode == 0 and "ALREADY APPLIED" in rm_re.stdout
+        # Ambiguous legacy file preserved & rejected
+        st_amb = tmp / "rep-amb-db"
+        (st_amb / "正文" / "报告").mkdir(parents=True)
+        (st_amb / "正文" / "报告" / "paper_a.md").write_text("旧文件歧义内容", encoding="utf-8")
+        amb_exp = _run_ls(st_amb, ["--export-live", str(tmp / "amb.json"), "--summary-ids", "paper/a,paper_a"])
+        assert amb_exp.returncode != 0 and "歧义" in amb_exp.stderr
+        assert "旧文件歧义内容" in (st_amb / "正文" / "报告" / "paper_a.md").read_text(encoding="utf-8")
+    checks.append("Issue #5.2: colliding report IDs stored separately, idempotent replay, ambiguous legacy preserved")
+
+    # Issue #5.3: correction omitting deep_dive preserves it; explicit remove_deep_dive warns in preview
+    cb, cl, ck = fixture()
+    cb["questions"][0].update(
+        observation=observation("2026-09-08", outcome="做错"),
+        prior_attempts=[],
+        diagnosis=diagnosis(),
+        diagnosis_confirmed=True,
+        mastery=r.C,
+        recurrence=None,
+        deep_dive="#### 题眼\n\n必须保留的深讲段落。",
+    )
+    cl["rows"][ck] = []
+    cm1 = r.build_manifest(cb, cl)
+    co1 = cm1["operations"][0]
+    assert "**深讲**" in co1["entry"]
+    cl2 = copy.deepcopy(cl)
+    cl2["rows"][ck] = [{**co1["expected"], "page_id": "row-c", "url": "local:row-c"}]
+    cb_corr = copy.deepcopy(cb)
+    cb_corr["questions"][0].pop("deep_dive", None)
+    cb_corr["questions"][0].update(
+        event="correction",
+        feedback="仅更正核对结论。",
+        prior_attempts=[observation("2026-09-08", outcome="做错")],
+        old_entry=co1["entry"],
+    )
+    cm_keep = r.build_manifest(cb_corr, cl2)
+    assert "必须保留的深讲段落。" in cm_keep["operations"][0]["expected"]["body"]
+    cb_rm = copy.deepcopy(cb_corr)
+    cb_rm["questions"][0]["remove_deep_dive"] = True
+    cm_rm = r.build_manifest(cb_rm, cl2)
+    assert "**深讲**" not in cm_rm["operations"][0]["expected"]["body"]
+    assert "将删除既有深讲段" in r.preview(cm_rm)
+    # Non-correction remove_deep_dive rejected
+    cb_bad_rm = copy.deepcopy(cb)
+    cb_bad_rm["questions"][0]["remove_deep_dive"] = True
+    reject(lambda: r.gate(cb_bad_rm))
+    checks.append("Issue #5.3: correction preserves omitted deep_dive and explicit removal warns in preview")
     return {"status": "PASS", "count": len(checks), "checks": checks}
 
 

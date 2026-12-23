@@ -647,7 +647,9 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     state.libTab = subject;
     state.query = "";
     state.filters = { exam: "", status: "", group: "" };
-    state.memberFilter = members && members.length ? { ids: new Set(members), label: label || "钻取结果" } : null;
+    state.memberFilter = Array.isArray(members)
+      ? { ids: new Set(members), label: label || "钻取结果" }
+      : null;
     state.page = 1;
     setView("lib");
   }
@@ -738,12 +740,16 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       taskCard.appendChild(h("div", { class: "task-grp" }, title));
       const ul = h("ul", { class: "task-list" });
       for (const t of rows) {
-        const isDone = Boolean(t.done || ticks[t.id]);
+        const ledgerDone = Boolean(t.done);
+        const isDone = ledgerDone || Boolean(ticks[t.id]);
         const li = h("li", { class: "task-row" + (isDone ? " done" : ""), style: `--sc:${COLOR_MAP[t.subject] || "var(--accent)"}` },
           h("button", {
-            class: "task-chk", type: "button", "aria-label": isDone ? "取消勾选" : "勾选完成",
+            class: "task-chk", type: "button",
+            disabled: ledgerDone,
+            title: ledgerDone ? "已由台账确认完成，不可在只读看板取消" : (isDone ? "取消本机勾选" : "勾选完成"),
+            "aria-label": ledgerDone ? "台账已确认完成" : (isDone ? "取消勾选" : "勾选完成"),
             onclick: () => {
-              if (t.done) return;
+              if (ledgerDone) return;
               const next = { ...loadTicks(), [t.id]: !loadTicks()[t.id] };
               saveTicks(next);
               renderToday();
@@ -755,7 +761,10 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
               if (t.members && t.members.length) openLibrarySubset(t.subject, t.members, t.label);
               else if (t.handoff) copyText(t.handoff, "已复制交给原技能的任务");
             },
-          }, h("b", {}, t.label), h("small", {}, t.reason)),
+          },
+            h("b", {}, t.label, ledgerDone ? h("span", { class: "chip good", style: "margin-left:6px;font-size:11px" }, t.done_source || "台账已确认") : null),
+            h("small", {}, t.reason)
+          ),
           h("button", { class: "icon-btn", type: "button", onclick: () => copyText(t.handoff || t.label, "已复制交接指令") }, "复制")
         );
         ul.appendChild(li);
@@ -811,7 +820,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       if (c.status === "ok" || c.status === "empty") {
         card.appendChild(h("button", {
           class: "subj-big", type: "button",
-          onclick: () => openLibrarySubset(c.subject, c.members, c.label),
+          onclick: () => openLibrarySubset(c.subject, Array.isArray(c.members) ? c.members : null, `${c.label} · ${c.unit}`),
         }, String(c.headline ?? 0), h("small", {}, c.unit)));
         if (c.sub) card.appendChild(h("div", { class: "subj-sub" }, c.sub));
         if (c.lines && c.lines.length) {
@@ -819,12 +828,20 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
           for (const ln of c.lines) {
             kv.appendChild(h("li", {},
               h("span", { class: "k" }, ln.k),
-              ln.members && ln.members.length
+              Array.isArray(ln.members) && ln.members.length
                 ? h("button", { class: "link", type: "button", onclick: () => openLibrarySubset(c.subject, ln.members, `${c.label} · ${ln.k}`) }, ln.v)
                 : h("span", {}, ln.v)
             ));
           }
           card.appendChild(kv);
+        }
+        if (c.status === "ok" && (c.total_count || 0) > 0) {
+          card.appendChild(h("div", { style: "margin-top:8px" },
+            h("button", {
+              class: "link", type: "button",
+              onclick: () => openLibrarySubset(c.subject, null, null),
+            }, `浏览全库 (${c.total_count})`)
+          ));
         }
         if (c.status === "empty") card.appendChild(h("div", { class: "subj-sub" }, c.onboard));
       } else {
@@ -1086,12 +1103,13 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         pCard.appendChild(h("div", { class: "muted", style: "font-size:12px" }, "提示：私人看板仅在交互区隐藏答案，如需分发请勿直接发送本完整 HTML。"));
         (sel.practice_items || []).forEach((it, idx) => {
           const rev = Boolean(state.revealedAnswers[sel.id + ":" + idx]);
+          const secNo = it.section_item_index || (idx + 1);
           const blk = h("div", { class: "weekly-item" },
-            h("div", { class: "head" }, h("span", { class: "chip accent" }, it.section), h("b", {}, `${idx + 1}. ${it.title}`), it.answer_version ? h("span", { class: "chip" }, `v${it.answer_version}`) : null),
+            h("div", { class: "head" }, h("span", { class: "chip accent" }, it.section), h("b", {}, `第 ${secNo} 题 · ${it.title}`), it.answer_version ? h("span", { class: "chip" }, `v${it.answer_version}`) : null),
             renderMarkdown(it.prompt),
             h("div", { style: "display:flex;gap:8px;flex-wrap:wrap" },
               h("button", { class: "btn", type: "button", onclick: () => { state.revealedAnswers[sel.id + ":" + idx] = !rev; renderLib(); } }, rev ? "隐藏参考信息" : "核对答案"),
-              h("button", { class: "btn", type: "button", onclick: () => copyText(`批改周练 ${sel.suffix} 第 ${idx + 1} 题（${it.uid}${it.answer_version ? "，答案基线 v" + it.answer_version : ""}），先给反馈和写回预览，暂不直接落盘。`, "已复制单题批改指令") }, "复制批改指令")
+              h("button", { class: "btn", type: "button", onclick: () => copyText(`批改周练 ${sel.suffix}「${it.section}」第 ${secNo} 题（${it.uid}${it.answer_version ? "，答案基线 v" + it.answer_version : ""}），先给反馈和写回预览，暂不直接落盘。`, "已复制单题批改指令") }, "复制批改指令")
             ),
             rev ? h("div", { class: "ans-box" }, renderMarkdown(it.answer_note)) : null
           );

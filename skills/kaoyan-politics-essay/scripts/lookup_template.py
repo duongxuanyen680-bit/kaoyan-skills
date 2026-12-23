@@ -14,6 +14,32 @@ LOCAL_PRESET = SKILL_ROOT / "references/recitation-handbook.md"
 HEADER_RE = re.compile(r"^###\s+\[(3[4-8]-\d)\]\s+(.+)$")
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_profile_handbook() -> Path | None:
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -21,11 +47,10 @@ def _load_profile_handbook() -> Path | None:
         if not p.is_file():
             raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        cfg = _validate_profile_obj(raw, p, explicit=True)
         val = (cfg.get("presets") or {}).get("politics_essay")
         if val:
             target = Path(str(val)).expanduser()
@@ -45,10 +70,11 @@ def _load_profile_handbook() -> Path | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        val = (cfg.get("presets") or {}).get("politics_essay") if isinstance(cfg, dict) else None
+        cfg = _validate_profile_obj(raw, p, explicit=False)
+        val = (cfg.get("presets") or {}).get("politics_essay") if cfg is not None else None
         if val:
             target = Path(str(val)).expanduser()
             return target if target.is_absolute() else (p.resolve().parent / target).resolve()

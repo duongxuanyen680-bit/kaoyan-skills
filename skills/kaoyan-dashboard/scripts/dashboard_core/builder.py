@@ -57,7 +57,9 @@ def collect_data(cfg: dict[str, Any]) -> tuple[dict[str, Any], str]:
             loaded[subj] = fn()
     weekly = load_weekly(cfg["weekly_output_dir"], tracker, as_of, cfg["cooldown_days"])
 
-    # Include template + KaTeX asset digests so upgrades trigger rebuild under --if-stale.
+    # Include configured resources existence + template + KaTeX asset digests so changes trigger rebuild under --if-stale.
+    for res in cfg["dashboard"]["resources"]:
+        tracker.record_state(f"resource:{res['id']}", f"{res['rel_path']}:{res['exists']}")
     tracker.record_bytes("asset:template.html", TEMPLATE_PATH.read_bytes())
     tracker.record_bytes("asset:katex.min.js", (KATEX_DIR / "katex.min.js").read_bytes())
     tracker.record_bytes("asset:katex.min.css", (KATEX_DIR / "katex.min.css").read_bytes())
@@ -200,5 +202,4 @@ def build_dashboard(cfg: dict[str, Any], *, if_stale: bool = False) -> tuple[str
             raise BuildError("模板缺少生成器标识标记。")
 
         _atomic_write(out_path, html)
-        _atomic_write(out_path.parent / "stamp.js", f"window.STAMP = {json.dumps(model['built_at'])};\n")
         return "BUILT", model

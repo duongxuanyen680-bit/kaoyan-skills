@@ -20,6 +20,32 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DATA_ROOT = SKILL_ROOT / "data"
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_active_profile() -> tuple[dict, Path] | None:
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -30,9 +56,7 @@ def _load_active_profile() -> tuple[dict, Path] | None:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -47,27 +71,33 @@ def _load_active_profile() -> tuple[dict, Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
 def _resolve_data_root() -> Path:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_POLITICS_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("politics_dir")
         if rel:
             target = Path(str(rel)).expanduser()
             return target if target.is_absolute() else (prof_path.parent / target).resolve()
+        if explicit_prof:
+            raise SystemExit(
+                f"错误：显式指定的配置文件 {prof_path} 未配置 paths.politics_dir，"
+                "拒绝回退到技能目录；请传入目标工作区 profile.json 或设置 KAOYAN_POLITICS_DATA_DIR。"
+            )
     return DEFAULT_DATA_ROOT
 
 
@@ -746,6 +776,13 @@ def load_jsonl(path: Path) -> list[dict]:
     return records
 
 
+def _ts_sort_key(ts_str: str) -> datetime:
+    dt = parse_iso_timestamp(ts_str)
+    if dt.tzinfo is not None:
+        return dt.astimezone(timezone.utc)
+    return dt.replace(tzinfo=timezone.utc)
+
+
 def cmd_upsert(args: argparse.Namespace) -> int:
     records = load_jsonl(Path(args.input))
     questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
@@ -754,6 +791,15 @@ def cmd_upsert(args: argparse.Namespace) -> int:
     if len(question_by_id) != len(questions):
         raise PoliticsError("questions.csv 存在重复 question_id，请先运行 validate 并修复")
     attempt_ids = {row["attempt_id"] for row in attempts}
+    latest_ts_by_qid: dict[str, datetime] = {}
+    for a_row in attempts:
+        try:
+            ts_dt = _ts_sort_key(a_row["timestamp"])
+        except PoliticsError:
+            continue
+        qid = a_row["question_id"]
+        if qid not in latest_ts_by_qid or ts_dt > latest_ts_by_qid[qid]:
+            latest_ts_by_qid[qid] = ts_dt
     new_attempts = 0
     created = 0
     updated = 0
@@ -765,14 +811,24 @@ def cmd_upsert(args: argparse.Namespace) -> int:
         existing = question_by_id.get(record["question_id"])
         if record["attempt_type"] == "redo" and existing is None:
             raise PoliticsError(f"重做找不到原题：{record['question_id']}")
+        if existing:
+            rec_ts = _ts_sort_key(record["timestamp"])
+            if record["seen_date"] < existing["last_seen"]:
+                raise PoliticsError("历史作答日期早于当前最新状态，拒绝倒序覆盖；请按时间先后补录或单独核实")
+            if existing["last_redo_date"] and record["seen_date"] < existing["last_redo_date"]:
+                raise PoliticsError("历史作答日期早于最近重做日期，拒绝倒序覆盖；请按时间先后补录或单独核实")
+            prev_ts = latest_ts_by_qid.get(record["question_id"])
+            if prev_ts is not None and rec_ts < prev_ts:
+                raise PoliticsError("历史作答时间早于同日已有记录，拒绝倒序覆盖；请按时间先后补录或单独核实")
         if record["source_kind"] == "模拟题" and existing:
             if record["attempt_type"] != "redo":
                 raise PoliticsError("模拟题已存在；确认是新一次作答后使用 redo，同批重试沿用 batch_id")
-            if record["seen_date"] < existing["last_seen"]:
-                raise PoliticsError("历史模拟题复盘不能覆盖较新的状态，请单独核实补录顺序")
             if record["subject"] == "时政" and not (record["event_context"] or existing["event_context"]):
                 raise PoliticsError("时政题重做仍需保留已核实的对应事件")
         attempt_ids.add(record["attempt_id"])
+        rec_ts_val = _ts_sort_key(record["timestamp"])
+        if record["question_id"] not in latest_ts_by_qid or rec_ts_val > latest_ts_by_qid[record["question_id"]]:
+            latest_ts_by_qid[record["question_id"]] = rec_ts_val
         attempts.append(
             {
                 "attempt_id": record["attempt_id"],
@@ -1110,11 +1166,35 @@ def cmd_stats(args: argparse.Namespace) -> int:
 
 def cmd_weak(args: argparse.Namespace) -> int:
     questions = read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)
+    if args.by in {"root-cause", "performance"}:
+        attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
+        field = "root_cause" if args.by == "root-cause" else "performance"
+        groups_a: dict[str, list[dict[str, str]]] = defaultdict(list)
+        for row in attempts:
+            if args.by == "root-cause" and row.get("performance") == "确定做对" and not row.get("root_cause"):
+                continue
+            groups_a[row.get(field, "") or "未填写"].append(row)
+        ranked = []
+        for key, rows in groups_a.items():
+            wrongs_by_q: Counter[str] = Counter(
+                r["question_id"] for r in rows if r.get("performance") in WRONG_PERFORMANCES
+            )
+            wrongs = sum(wrongs_by_q.values())
+            repeat_wrong = sum(1 for cnt in wrongs_by_q.values() if cnt >= 2)
+            distinct_qs = len({r["question_id"] for r in rows})
+            ranked.append((wrongs, repeat_wrong, len(rows), key, distinct_qs))
+        ranked.sort(key=lambda item: (-item[0], -item[1], -item[2], item[3]))
+        for wrongs, repeat_wrong, total_att, key, distinct_qs in ranked[: args.top]:
+            print(
+                f"{key}: 题目 {distinct_qs}，错误次数 {wrongs}，"
+                f"重复错题 {repeat_wrong}，总作答 {total_att}"
+            )
+        if not ranked:
+            print("暂无记录")
+        return 0
     field = {
         "concept": "confirmed_concept",
         "mapped-unit": "mapped_unit",
-        "root-cause": "root_cause",
-        "performance": "performance",
     }[args.by]
     groups: dict[str, list[dict[str, str]]] = defaultdict(list)
     for row in questions:
@@ -1189,6 +1269,10 @@ def cmd_update_redo(args: argparse.Namespace) -> int:
         raise PoliticsError("模拟题重做请使用已确认的 redo JSONL 执行 upsert，以保留本次作答和总结状态")
     redo_date = args.date or date.today().isoformat()
     parse_iso_date(redo_date, "redo date")
+    if redo_date < target["last_seen"]:
+        raise PoliticsError(f"重做日期 {redo_date} 早于当前最新记录日期 {target['last_seen']}，拒绝倒序覆盖")
+    if target["last_redo_date"] and redo_date < target["last_redo_date"]:
+        raise PoliticsError(f"重做日期 {redo_date} 早于最近重做日期 {target['last_redo_date']}，拒绝倒序覆盖")
     target["redo_status"] = args.status
     target["last_redo_date"] = redo_date
     write_single_csv_atomic(QUESTIONS_PATH, questions, QUESTIONS_FIELDS)
@@ -1207,7 +1291,7 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
     questions = {q["question_id"]: q for q in read_csv_strict(QUESTIONS_PATH, QUESTIONS_FIELDS)}
     attempts = read_csv_strict(ATTEMPTS_PATH, ATTEMPTS_FIELDS)
     grouped: dict[str, list[tuple[dict, dict]]] = defaultdict(list)
-    wrong_redo_qids: set[str] = set()
+    latest_wrong_redo_date: dict[str, str] = {}
     for attempt in attempts:
         if attempt["performance"] not in WRONG_PERFORMANCES:
             continue
@@ -1217,12 +1301,18 @@ def cmd_export_summary(args: argparse.Namespace) -> int:
         if q["source_kind"] == "模拟题" or attempt["attempt_type"] == "redo":
             grouped[q["subject"]].append((q, attempt))
             if attempt["attempt_type"] == "redo":
-                wrong_redo_qids.add(attempt["question_id"])
+                att_d = attempt["timestamp"][:10]
+                qid = attempt["question_id"]
+                if qid not in latest_wrong_redo_date or att_d > latest_wrong_redo_date[qid]:
+                    latest_wrong_redo_date[qid] = att_d
     status_only_redo = [
         q for q in questions.values()
         if q["source_kind"] != "模拟题"
         and q["redo_status"] == "重做仍错"
-        and q["question_id"] not in wrong_redo_qids
+        and (
+            q["question_id"] not in latest_wrong_redo_date
+            or (q["last_redo_date"] and q["last_redo_date"] > latest_wrong_redo_date[q["question_id"]])
+        )
     ]
     lines = [
         "# 考研政治错题一句话教训总结",

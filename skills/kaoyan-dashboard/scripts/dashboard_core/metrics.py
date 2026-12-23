@@ -189,6 +189,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "sub": "已录错题总量（含 A 级）",
                     "lines": lines[:3],
                     "members": [it["id"] for it in items],
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-math-review 录入第一道错题。",
                 }
             )
@@ -234,7 +235,8 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "unit": "到期",
                     "sub": f"难词本共 {len(items)} 词" if status == "ok" else "",
                     "lines": lines[:3],
-                    "members": due_ids if due_ids else [it["id"] for it in items],
+                    "members": due_ids,
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-vocab 导入第一批难词。",
                 }
             )
@@ -242,11 +244,11 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
         elif subj == "reading":
             pending_ids = [it["id"] for it in items if it["needs_review"]]
             att_cnt = res["meta"].get("attempts_count", 0)
-            ev_cnt = res["meta"].get("events_count", 0)
+            pending_ev_cnt = res["meta"].get("pending_events_count", 0)
             scores = res["meta"].get("attempt_scores") or []
             lines = []
             if status == "ok":
-                lines.append({"k": "待重做", "v": f"{len(pending_ids)} 条明细 / {ev_cnt} 个事件", "members": pending_ids})
+                lines.append({"k": "待重做", "v": f"{len(pending_ids)} 条明细 / {pending_ev_cnt} 个事件", "members": pending_ids})
                 lines.append({"k": "作答尝试", "v": f"{att_cnt} 次（含全对）", "members": []})
                 exams = Counter(it["exam_label"] for it in items)
                 lines.append({"k": "卷别分布", "v": " / ".join(f"{k} {v}" for k, v in exams.most_common(3)) or "暂无错题", "members": []})
@@ -282,7 +284,8 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "unit": "待重做",
                     "sub": f"累计尝试 {att_cnt} 次" if status == "ok" else "",
                     "lines": lines[:3],
-                    "members": pending_ids if pending_ids else [it["id"] for it in items],
+                    "members": pending_ids,
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-reading 录入第一篇阅读或翻译复盘。",
                 }
             )
@@ -327,6 +330,7 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "sub": "已记录习作（仅状态展示，不进周练）",
                     "lines": lines[:3],
                     "members": [it["id"] for it in items],
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-writing 批改并记录第一篇习作。",
                 }
             )
@@ -373,7 +377,8 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "unit": "待重做",
                     "sub": f"累计题库 {len(items)} 题" if status == "ok" else "",
                     "lines": lines[:3],
-                    "members": pending_ids if pending_ids else [it["id"] for it in items],
+                    "members": pending_ids,
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-politics 录入第一批选择题错题。",
                 }
             )
@@ -394,13 +399,18 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                 lines.append({"k": "有历史问题", "v": f"{len(prob_ids)} 题", "members": prob_ids})
                 if tp and tp.get("tasks"):
                     for t in tp["tasks"]:
+                        reason_txt = f"已排计划 {t['minutes']} 分钟"
+                        if t.get("has_partial"):
+                            reason_txt += " · 已记录半题（未完整题）"
                         today_plan.append(
                             {
                                 "id": f"plan-major-{tp['plan_id']}-{t['qid']}",
                                 "subject": "major",
                                 "label": t["title"] + ("" if t["whole"] else "（分段）"),
-                                "reason": f"已排计划 {t['minutes']} 分钟",
+                                "reason": reason_txt,
                                 "done": t["done"],
+                                "has_partial": bool(t.get("has_partial", False)),
+                                "done_source": t.get("done_source", ""),
                                 "members": [t["item_id"]] if t["item_id"] else [],
                                 "handoff": f"按今日已保存计划抽查专业课「{t['title']}」（plan_id={tp['plan_id']}）。",
                             }
@@ -436,7 +446,8 @@ def build_view_model(cfg: dict[str, Any], loaded: dict[str, dict[str, Any]], wee
                     "unit": "到期",
                     "sub": f"已录 {len(items)} 题 · 新题 {len(new_ids)} 题" if status == "ok" else "",
                     "lines": lines[:3],
-                    "members": due_ids if due_ids else [it["id"] for it in items],
+                    "members": due_ids,
+                    "total_count": len(items),
                     "onboard": "使用 kaoyan-major-recite 录入第一批背诵题。",
                 }
             )

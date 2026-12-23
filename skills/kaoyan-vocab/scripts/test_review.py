@@ -116,7 +116,46 @@ def main():
         changed = state()
         rejected(lambda: r.recover_grade(argparse.Namespace()))
         assert state() == changed
-    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict')
+
+        # Issue #6 (vocab): missing review_log.csv must NOT be auto-created by validate/due/select/stats/init
+        half_dir = Path(directory) / 'half-missing'
+        orig_dir, orig_vp, orig_lp = r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH
+        try:
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = half_dir, half_dir / 'vocab.csv', half_dir / 'review_log.csv'
+            reset()
+            r.apply_grades([dict(word='alpha', result='mastered', session_id='s1')])
+            r.LOG_PATH.unlink()
+            assert not r.LOG_PATH.exists()
+            assert r.cmd_validate(argparse.Namespace()) == 1
+            assert not r.LOG_PATH.exists(), 'validate created replacement review_log.csv!'
+            rejected(lambda: r.cmd_due(argparse.Namespace(limit=0, format='json')))
+            rejected(lambda: r.cmd_select(argparse.Namespace(daily=False, added_date=None, due_only=False, level=None, count=0, format='json')))
+            rejected(lambda: r.cmd_stats(argparse.Namespace(recent=0, format='json')))
+            rejected(lambda: r.cmd_init(argparse.Namespace()))
+            rejected(lambda: r.apply_grades([dict(word='alpha', result='mastered', session_id='s1')]))
+            assert not r.LOG_PATH.exists()
+            # Uninitialized directory: validate returns 1 without creating files
+            empty_dir = Path(directory) / 'brand-new-empty'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = empty_dir, empty_dir / 'vocab.csv', empty_dir / 'review_log.csv'
+            assert r.cmd_validate(argparse.Namespace()) == 1
+            assert not empty_dir.exists()
+
+            # Issue #6 P2 (vocab): empty error_type stays empty instead of copying card tags
+            p2_dir = Path(directory) / 'empty-error-type'
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = p2_dir, p2_dir / 'vocab.csv', p2_dir / 'review_log.csv'
+            r.write_csv(r.VOCAB_PATH, r.VOCAB_FIELDS, [r.default_row({
+                'word': 'issue', 'meaning': '问题；发行', 'level': '新词', 'error_types': '熟词僻义|搭配',
+            })])
+            r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [])
+            r.apply_grades([dict(word='issue', session_id='s2', result='uncertain', answer='问题？', error_type='')])
+            assert r.load_log()[0]['error_type'] == ''
+            stats_buf = io.StringIO()
+            with contextlib.redirect_stdout(stats_buf):
+                r.cmd_stats(argparse.Namespace(recent=10, format='json'))
+            assert json.loads(stats_buf.getvalue())['recent_problem_error_types'] == {}
+        finally:
+            r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = orig_dir, orig_vp, orig_lp
+    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing protection, empty error_type')
 
 
 if __name__ == '__main__':

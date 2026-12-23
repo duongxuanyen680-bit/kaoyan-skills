@@ -255,7 +255,59 @@ def main():
         val_bad = run(["validate"], rep_env)
         assert val_bad.returncode != 0 and "关联字段不一致" in val_bad.stderr, val_bad.stdout + val_bad.stderr
 
-    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/replay-preserve/link-integrity/migration/en2-variant/stats/trend)")
+        # Issue #6 (reading): replay same attempt keeps 重做已对; newer attempt resets to 未重做; backdated/same-day rejected
+        r6_db = tmp / "r6-db"
+        r6_env = {"KAOYAN_READING_DATA_DIR": str(r6_db), "KAOYAN_PROFILE_POINTER": str(tmp / "no-pointer.json")}
+        r6_atts = tmp / "r6-atts.jsonl"
+        r6_atts.write_text(
+            "\n".join([
+                json.dumps({"attempt_id": "A", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-01"}),
+                json.dumps({"attempt_id": "B", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-15"}),
+                json.dumps({"attempt_id": "C-same", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "date": "2026-10-15"}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        assert run(["upsert-attempt", "--input", str(r6_atts)], r6_env).returncode == 0
+        err_a = tmp / "r6-ea.jsonl"
+        err_a.write_text(json.dumps({
+            "attempt_id": "A", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "variant": "",
+            "item": "21", "item_type": "细节题", "root_cause": "定位", "detail_cause": "限定词", "result": "做错",
+            "lesson": "先圈限定词", "date": "2026-10-01", "redo_status": "未重做", "review_page": "A.md",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        err_b = tmp / "r6-eb.jsonl"
+        err_b.write_text(json.dumps({
+            "attempt_id": "B", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "variant": "",
+            "item": "21", "item_type": "细节题", "root_cause": "定位", "detail_cause": "主语", "result": "做错",
+            "lesson": "核对主语", "date": "2026-10-15", "redo_status": "未重做", "review_page": "B.md",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        err_c = tmp / "r6-ec.jsonl"
+        err_c.write_text(json.dumps({
+            "attempt_id": "C-same", "exam": "en1", "year": "2024", "module": "阅读", "unit": "Text 1", "variant": "",
+            "item": "21", "item_type": "细节题", "root_cause": "推理", "detail_cause": "同日歧义", "result": "做错",
+            "lesson": "同日冲突", "date": "2026-10-15", "redo_status": "未重做", "review_page": "C.md",
+        }, ensure_ascii=False) + "\n", encoding="utf-8")
+        assert run(["upsert", "--input", str(err_a)], r6_env).returncode == 0
+        assert run(["update-redo", "--exam", "en1", "--year", "2024", "--module", "阅读", "--unit", "Text 1", "--item", "21", "--status", "重做已对"], r6_env).returncode == 0
+        assert run(["upsert", "--input", str(err_a)], r6_env).returncode == 0
+        with (r6_db / "errors.csv").open(encoding="utf-8", newline="") as f:
+            assert list(csv.DictReader(f))[0]["redo_status"] == "重做已对"
+        # Newer attempt B resets redo_status to 未重做!
+        assert run(["upsert", "--input", str(err_b)], r6_env).returncode == 0
+        with (r6_db / "errors.csv").open(encoding="utf-8", newline="") as f:
+            row_b = list(csv.DictReader(f))[0]
+            assert row_b["attempt_id"] == "B" and row_b["redo_status"] == "未重做", row_b
+        assert run(["update-redo", "--exam", "en1", "--year", "2024", "--module", "阅读", "--unit", "Text 1", "--item", "21", "--status", "重做仍错"], r6_env).returncode == 0
+        # Backfilling older A over B must be rejected
+        back_res = run(["upsert", "--input", str(err_a)], r6_env)
+        assert back_res.returncode != 0 and "较早作答" in back_res.stderr, back_res.stdout + back_res.stderr
+        # Same-day different attempt_id must be rejected
+        same_res = run(["upsert", "--input", str(err_c)], r6_env)
+        assert same_res.returncode != 0 and "时序不明" in same_res.stderr, same_res.stdout + same_res.stderr
+        with (r6_db / "errors.csv").open(encoding="utf-8", newline="") as f:
+            row_after = list(csv.DictReader(f))[0]
+            assert row_after["attempt_id"] == "B" and row_after["redo_status"] == "重做仍错", row_after
+
+    print("PASS: kaoyan-reading stats.py (exam-isolation/coexistence/ambig-redo/replay-preserve/chronology/link-integrity/migration/en2-variant/stats/trend)")
 
 
 if __name__ == "__main__":

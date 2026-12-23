@@ -108,8 +108,8 @@ def main() -> int:
     ap.add_argument("--dir", required=True, help="Target workspace directory (recommended: outside the repo, e.g. ../my-kaoyan-data)")
     ap.add_argument(
         "--subjects",
-        default=",".join(ALL_SUBJECTS),
-        help="Comma-separated subset of: math,vocab,reading,writing,politics,major",
+        default=None,
+        help="Comma-separated subset of: math,vocab,reading,writing,politics,major (new workspace defaults to all; updating preserves existing when omitted)",
     )
     ap.add_argument("--math-exam", help="数学一 / 数学二 / 数学三（可省略）")
     ap.add_argument("--english-exam", help="en1 / en2 / 英语一 / 英语二（可省略）")
@@ -122,10 +122,29 @@ def main() -> int:
     ap.add_argument("--set-default", action="store_true", help="将该 profile.json 写入活动配置指针")
     args = ap.parse_args()
 
-    subjects = [s.strip() for s in args.subjects.split(",") if s.strip()]
-    unknown = [s for s in subjects if s not in ALL_SUBJECTS]
-    if unknown:
-        ap.error(f"Unknown subject(s): {', '.join(unknown)}")
+    ws = Path(args.dir).expanduser().resolve()
+    ws.mkdir(parents=True, exist_ok=True)
+    cfg_path = ws / "profile.json"
+    existing: dict[str, Any] = {}
+    if cfg_path.is_file():
+        existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+
+    if args.subjects is None:
+        if existing:
+            prev_subjects = [s for s in (existing.get("enabled_subjects") or []) if s in ALL_SUBJECTS]
+            subjects = list(prev_subjects)
+        else:
+            subjects = list(ALL_SUBJECTS)
+    else:
+        req_subjects = [s.strip() for s in args.subjects.split(",") if s.strip()]
+        unknown = [s for s in req_subjects if s not in ALL_SUBJECTS]
+        if unknown:
+            ap.error(f"Unknown subject(s): {', '.join(unknown)}")
+        if existing:
+            prev_subjects = [s for s in (existing.get("enabled_subjects") or []) if s in ALL_SUBJECTS]
+            subjects = list(dict.fromkeys(prev_subjects + [s for s in req_subjects if s not in prev_subjects]))
+        else:
+            subjects = req_subjects
 
     math_exam = MATH_EXAM_ALIASES.get(args.math_exam.strip(), args.math_exam.strip()) if args.math_exam else None
     english_exam = EN_EXAM_ALIASES.get(args.english_exam.strip(), args.english_exam.strip()) if args.english_exam else None
@@ -138,8 +157,6 @@ def main() -> int:
         except ValueError:
             ap.error("--exam-date must be YYYY-MM-DD")
 
-    ws = Path(args.dir).expanduser().resolve()
-    ws.mkdir(parents=True, exist_ok=True)
     data = ws / "data"
     weekly_out = ws / "weekly-reviews"
     weekly_out.mkdir(parents=True, exist_ok=True)
@@ -220,11 +237,6 @@ def main() -> int:
         math_modules = dict(default_math_q13)
     else:
         math_modules = dict(default_math_q2)
-
-    cfg_path = ws / "profile.json"
-    existing: dict[str, Any] = {}
-    if cfg_path.is_file():
-        existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
 
     base_profile: dict[str, Any] = {
         "schema": "kaoyan-skills-profile-v1",

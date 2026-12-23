@@ -77,6 +77,32 @@ READING_UNITS = ["Text 1", "Text 2", "Text 3", "Text 4"]
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_active_profile() -> tuple[dict, Path] | None:
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -87,9 +113,7 @@ def _load_active_profile() -> tuple[dict, Path] | None:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -104,27 +128,33 @@ def _load_active_profile() -> tuple[dict, Path] | None:
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
 def _resolve_data_dir() -> Path:
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_READING_DATA_DIR")
     if env_dir:
         return Path(env_dir).expanduser()
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("reading_dir")
         if rel:
             target = Path(str(rel)).expanduser()
             return target if target.is_absolute() else (prof_path.parent / target).resolve()
+        if explicit_prof:
+            raise SystemExit(
+                f"错误：显式指定的配置文件 {prof_path} 未配置 paths.reading_dir，"
+                "拒绝回退到技能目录；请传入目标工作区 profile.json 或设置 KAOYAN_READING_DATA_DIR。"
+            )
     return SKILL_ROOT / "data"
 
 
@@ -617,12 +647,29 @@ def cmd_upsert(args: argparse.Namespace) -> None:
     preserved_redo = 0
     for raw, row in pairs:
         old = existing_by_key.get(error_key(row))
-        if old is not None and old["redo_status"] in {"重做已对", "重做仍错"}:
-            explicit_redo = str(raw.get("redo_status") or "").strip() if isinstance(raw, dict) else ""
-            if not explicit_redo or explicit_redo == "未重做":
-                row = dict(row)
-                row["redo_status"] = old["redo_status"]
-                preserved_redo += 1
+        if old is not None:
+            if row["attempt_id"] == old["attempt_id"]:
+                if old["redo_status"] in {"重做已对", "重做仍错"}:
+                    explicit_redo = str(raw.get("redo_status") or "").strip() if isinstance(raw, dict) else ""
+                    if not explicit_redo or explicit_redo == "未重做":
+                        row = dict(row)
+                        row["redo_status"] = old["redo_status"]
+                        preserved_redo += 1
+            else:
+                new_d = row["date"]
+                old_d = old["date"]
+                new_att_d = attempts_by_id[row["attempt_id"]]["date"]
+                old_att_d = attempts_by_id.get(old["attempt_id"], {}).get("date", "")
+                if new_d < old_d or (old_att_d and new_att_d < old_att_d):
+                    raise DataError(
+                        f"error {'|'.join(error_key(row))}: 拒绝用较早作答 {row['attempt_id']}（{new_d}）"
+                        f"覆盖较新诊断 {old['attempt_id']}（{old_d}）"
+                    )
+                if new_d == old_d or (old_att_d and new_att_d == old_att_d):
+                    raise DataError(
+                        f"error {'|'.join(error_key(row))}: 同日存在不同作答 {old['attempt_id']} 与 "
+                        f"{row['attempt_id']}（{new_d}），时序不明已中止"
+                    )
         merged_incoming.append(row)
     rows, added, updated, unchanged = _upsert(existing_errors, merged_incoming, error_key)
     write_errors(rows)

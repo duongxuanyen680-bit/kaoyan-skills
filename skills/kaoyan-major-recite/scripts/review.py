@@ -18,6 +18,32 @@ STATES = {"未开始", "待复习", "待核对", "暂停"}
 STRUCT_FIELDS = ("exam_code", "source", "year", "paper", "question_no", "subquestion")
 
 
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
+
+
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_active_profile():
     explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
     if explicit:
@@ -28,9 +54,7 @@ def _load_active_profile():
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -45,27 +69,33 @@ def _load_active_profile():
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
-def _resolve_store_path():
-    if (os.environ.get("KAOYAN_PROFILE") or "").strip():
-        _load_active_profile()
+def _resolve_store_path(*, allow_missing_path: bool = False):
+    explicit_prof = bool((os.environ.get("KAOYAN_PROFILE") or "").strip())
+    loaded_explicit = _load_active_profile() if explicit_prof else None
     env_dir = os.environ.get("KAOYAN_MAJOR_DATA_DIR")
     if env_dir:
         return str(Path(env_dir).expanduser() / "recite-store.json")
-    loaded = _load_active_profile()
+    loaded = loaded_explicit if explicit_prof else _load_active_profile()
     if loaded:
         cfg, prof_path = loaded
         rel = (cfg.get("paths") or {}).get("major_store")
         if rel:
             target = Path(str(rel)).expanduser()
             return str(target if target.is_absolute() else (prof_path.parent / target).resolve())
+        if explicit_prof and not allow_missing_path:
+            raise SystemExit(
+                f"错误：显式指定的配置文件 {prof_path} 未配置 paths.major_store，"
+                "拒绝回退到技能目录；请传入目标工作区 profile.json、设置 KAOYAN_MAJOR_DATA_DIR 或传入 --store。"
+            )
     return str(SKILL_ROOT / "data" / "recite-store.json")
 
 
@@ -81,7 +111,7 @@ def _profile_defaults():
     return intervals, minutes
 
 
-DEFAULT_STORE = _resolve_store_path()
+DEFAULT_STORE = _resolve_store_path(allow_missing_path=True)
 
 
 def require(ok, message):
@@ -359,9 +389,17 @@ def execute(store, request):
         if request.get("rest_completed"):
             plan = store["plans"][request["plan_id"]]
             require(plan["date"] == when, "其余完成只能用于指定同日计划")
+            plan_task_ver = {task["id"]: task["version"] for task in plan["tasks"]}
+            already_reported = {
+                e["qid"]
+                for e in effective_events(store)
+                if e.get("plan_id") == plan["plan_id"]
+                and e.get("date") == when
+                and e.get("version") == plan_task_ver.get(e["qid"])
+            }
             for task in plan["tasks"]:
                 require(task["version"] == store["questions"][task["id"]]["version"], "计划中的答案版本已变，请重新安排")
-                if task["id"] not in ids and task["whole"]:
+                if task["id"] not in ids and task["id"] not in already_reported and task["whole"]:
                     entries.append({"id": task["id"], "rating": "熟练", "complete": True,
                                     "raw": request.get("raw", "其余任务已完成且无问题")})
         require(entries, "没有可登记反馈")
@@ -404,12 +442,26 @@ def execute(store, request):
                 target = active.get(replaced)
                 require(target and (target["qid"], target["date"], target["version"]) ==
                         (item["id"], when, q["version"]), "修正必须指向同题同日同版本有效事件")
+            raw_source = (
+                item.get("source")
+                if isinstance(item.get("source"), str) and item.get("source").strip()
+                else (
+                    request.get("source")
+                    if isinstance(request.get("source"), str) and request.get("source").strip()
+                    else ""
+                )
+            )
+            if raw_source == "weekly_review":
+                require(
+                    "expected_version" in item and item["expected_version"] is not None,
+                    f"周练回写题目 {item['id']} 必须提供有效的正整数 expected_version；若旧清单缺少答案版本，请先对照当前题库重新核对",
+                )
             if is_extra:
                 source_tag = "extra"
             elif plan_id:
                 source_tag = "plan"
             else:
-                source_tag = item.get("source") if isinstance(item.get("source"), str) and item.get("source") else "adhoc"
+                source_tag = raw_source or "adhoc"
             event = {"id": batch + ":" + str(i), "qid": item["id"], "version": q["version"],
                      "date": when, "rating": rating, "complete": item["complete"],
                      "issue": item.get("issue", ""), "raw": item.get("raw", request.get("raw", "")),
@@ -515,12 +567,13 @@ def run(path, request):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--store", default=DEFAULT_STORE)
+    parser.add_argument("--store", default=None)
     parser.add_argument("--input", required=True, help="UTF-8 request JSON file, or - for stdin")
     args = parser.parse_args()
     try:
+        store_path = args.store if args.store else _resolve_store_path()
         request = json.load(sys.stdin) if args.input == "-" else json.loads(Path(args.input).read_text(encoding="utf-8-sig"))
-        print(json.dumps(run(args.store, request), ensure_ascii=False, separators=(",", ":")))
+        print(json.dumps(run(store_path, request), ensure_ascii=False, separators=(",", ":")))
     except (ValueError, KeyError, TypeError, OSError) as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=False), file=sys.stderr)
         return 1

@@ -321,6 +321,11 @@ def gate(batch):
         need(q.get("event") in {"new", "correction"}, "event must be new or correction; retry reuses manifest")
         if q["event"] == "new" and dates:
             need(q["observation"]["attempt_at"] > max(dates), "new attempt must follow existing chronology")
+        if q.get("remove_deep_dive") is not None:
+            need(type(q["remove_deep_dive"]) is bool, "remove_deep_dive boolean required")
+            if q["remove_deep_dive"]:
+                need(q["event"] == "correction", "remove_deep_dive only allowed on correction")
+                need(not q.get("deep_dive"), "cannot specify both deep_dive and remove_deep_dive=true")
         if q.get("deep_dive") is not None:
             public(q["deep_dive"], key + ".deep_dive")
             need(not re.search(r"(?m)^#{1,3} ", q["deep_dive"]), "deep_dive may only use #### or bold subheadings")
@@ -428,6 +433,13 @@ def snapshot_check(s):
     need(isinstance(s.get("properties"), dict) and isinstance(s.get("body"), str), "snapshot requires complete properties and body")
 
 
+def _extract_deep_dive(entry_text):
+    if not isinstance(entry_text, str):
+        return None
+    m = re.search(r"(?m)^\*\*深讲\*\*\s*\n", entry_text)
+    return entry_text[m.end():] if m else None
+
+
 def build_manifest(batch, live):
     gate(batch)
     text(live.get("schema_signature"), "schema_signature")
@@ -437,16 +449,19 @@ def build_manifest(batch, live):
     used = set()
     rows_changed = set()
 
-    def add(key, kind, old, expected, entry, property_patch, match_key=None):
+    def add(key, kind, old, expected, entry, property_patch, match_key=None, removed_deep_dive=None):
         if old is not None:
             snapshot_check(old)
         token = old["page_id"] if old else "new:" + key
         need(token not in used and token not in readonly, "duplicate or readonly mutation target: " + token)
         used.add(token)
         need(set(property_patch) <= (ROW_FIELDS | OPTIONAL_ROW_FIELDS), "unapproved database field")
-        operations.append({"key": key, "kind": kind, "page_id": old["page_id"] if old else None,
+        op_obj = {"key": key, "kind": kind, "page_id": old["page_id"] if old else None,
             "stable_key": match_key, "before": old, "expected": expected, "property_patch": property_patch,
-            "entry": entry, "before_hash": sha256_json(old), "expected_hash": sha256_json(expected)})
+            "entry": entry, "before_hash": sha256_json(old), "expected_hash": sha256_json(expected)}
+        if removed_deep_dive is not None:
+            op_obj["removed_deep_dive"] = removed_deep_dive
+        operations.append(op_obj)
 
     def row(key):
         matches = live["rows"].get(key)
@@ -502,7 +517,17 @@ def build_manifest(batch, live):
             patch.update(q["diagnosis"])
             if old and old["properties"].get("核心诊断") != q["diagnosis"]["核心诊断"]:
                 entry += "\n- 历史原诊断（保留）：" + str(old["properties"].get("核心诊断", "无"))
-        if q.get("deep_dive"):
+        removed_dd = None
+        if q["event"] == "correction":
+            existing_dd = _extract_deep_dive(old_entry)
+            if q.get("remove_deep_dive") is True:
+                need(existing_dd is not None, "remove_deep_dive requires existing deep_dive in old_entry")
+                removed_dd = existing_dd
+            elif q.get("deep_dive"):
+                entry += "\n**深讲**\n" + q["deep_dive"]
+            elif existing_dd is not None:
+                entry += "\n**深讲**\n" + existing_dd
+        elif q.get("deep_dive"):
             entry += "\n**深讲**\n" + q["deep_dive"]
         if q.get("recurrence"):
             patch["重复状态"] = q["recurrence"]
@@ -523,7 +548,7 @@ def build_manifest(batch, live):
         body = replace_entry(old["body"] if old else "", entry, old_entry, key)
         expected = {**old, "properties": props, "body": body} if old else {
             "page_id": None, "url": None, "title": q["title"], "parent_id": live["database_page_id"], "properties": props, "body": body}
-        add(key, "row", old, expected, entry, patch, key)
+        add(key, "row", old, expected, entry, patch, key, removed_deep_dive=removed_dd)
         rows_changed.add(key)
 
     by_key = {q["key"]: q for q in batch["questions"]}
@@ -606,6 +631,11 @@ def preview(manifest):
                         return "是" if v else "否"
                     return str(v)
                 lines.append(f"  - {name}：{display(previous)} → {display(value)}")
+        if op.get("removed_deep_dive"):
+            removed_txt = str(op["removed_deep_dive"])
+            preview_lines = removed_txt.splitlines()[:3]
+            summary_tail = " / ".join(ln.strip() for ln in preview_lines if ln.strip())
+            lines.append(f"  - 深讲：【将删除既有深讲段，请确认】（原长 {len(removed_txt)} 字：{summary_tail}）")
         lines.extend(["", op["entry"], ""])
     return "\n".join(lines)
 

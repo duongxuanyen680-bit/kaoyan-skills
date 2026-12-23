@@ -12,6 +12,10 @@ ALL_SUBJECTS = ("math", "vocab", "reading", "writing", "politics", "major")
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
 EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
 INTEGRATION_NAMES = ("notion", "obsidian", "anki")
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
 
 ENV_OVERRIDES: dict[str, tuple[str, ...]] = {
     "math": ("KAOYAN_MATH_DATA_DIR",),
@@ -40,14 +44,34 @@ def clean(val: Any) -> str:
     return "" if val is None else str(val).strip()
 
 
+def _validate_profile_obj(data: Any, p: Path, *, explicit: bool, strict_label: str) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        if explicit:
+            raise ConfigError(f"错误：{strict_label}内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(data) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in data and not is_profile:
+        if explicit:
+            raise ConfigError(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 --config / KAOYAN_PROFILE 指向 {data['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise ConfigError(f"错误：{strict_label}不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return data
+
+
 def _parse_json_object(p: Path, *, strict_label: str) -> dict[str, Any]:
     try:
         data = json.loads(p.read_text(encoding="utf-8-sig"))
     except (OSError, json.JSONDecodeError) as exc:
         raise ConfigError(f"错误：{strict_label}无法解析：{p}（{exc}）") from exc
-    if not isinstance(data, dict):
-        raise ConfigError(f"错误：{strict_label}内容必须是 JSON 对象：{p}")
-    return data
+    valid = _validate_profile_obj(data, p, explicit=True, strict_label=strict_label)
+    assert valid is not None
+    return valid
 
 
 def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
@@ -87,11 +111,12 @@ def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
             continue
         seen_paths.add(rp)
         try:
-            cfg = json.loads(rp.read_text(encoding="utf-8-sig"))
+            raw_cfg = json.loads(rp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        if isinstance(cfg, dict):
-            found.append((cfg, rp, origin))
+        valid_cfg = _validate_profile_obj(raw_cfg, rp, explicit=False, strict_label="profile.json")
+        if valid_cfg is not None:
+            found.append((valid_cfg, rp, origin))
 
     if not found:
         raise ConfigError(
@@ -319,7 +344,10 @@ def resolve_config(
                 "filter_current_exam": bool(weekly_cfg.get("filter_current_exam", False)),
             },
             "dashboard": {
+                "title": clean(dash_raw.get("title")),
+                "workspace_name": clean(dash_raw.get("title")) or base_dir.name or "我的考研学习库",
                 "mode": clean(dash_raw.get("mode")) or "static",
+                "refresh": clean(dash_raw.get("refresh")) or "manual",
                 "resources": dash_raw.get("resources") or [],
                 "views": safe_views,
             },

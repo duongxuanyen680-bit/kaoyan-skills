@@ -85,6 +85,11 @@ SPOILER_BOLD_RE = re.compile(
 STRICT_STEM_HEADING_RE = re.compile(r"^#{2,3}\s*原题\s*$")
 ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
 ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
+FORMAL_MANIFEST_RE = re.compile(r"^manifest-\d{4}-\d{2}-\d{2}(?:-[\w-]+)?\.json$")
+PROFILE_STRUCTURE_KEYS = {
+    "schema", "paths", "enabled_subjects", "exam_profile", "presets",
+    "defaults", "weekly_review", "dashboard", "integrations",
+}
 
 
 def find_spoilers(text: str) -> list[str]:
@@ -132,6 +137,26 @@ def normalize_math_module(raw: str) -> str:
     return val
 
 
+def _validate_profile_obj(cfg: object, p: Path, *, explicit: bool) -> dict[str, Any] | None:
+    if not isinstance(cfg, dict):
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
+        return None
+    is_profile = bool(set(cfg) & PROFILE_STRUCTURE_KEYS)
+    if "profile_path" in cfg and not is_profile:
+        if explicit:
+            raise SystemExit(
+                f"错误：{p} 是活动配置指针文件（仅含 profile_path），不是 profile.json。"
+                f"请将 --config / KAOYAN_PROFILE 指向 {cfg['profile_path']}，或改用 KAOYAN_PROFILE_POINTER。"
+            )
+        return None
+    if not is_profile:
+        if explicit:
+            raise SystemExit(f"错误：显式指定的配置文件不是有效的 kaoyan-skills profile.json（缺少配置字段）：{p}")
+        return None
+    return cfg
+
+
 def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | None:
     target_raw = (explicit or "").strip() if explicit is not None else ""
     if not target_raw:
@@ -144,9 +169,7 @@ def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | No
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
             raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        if not isinstance(cfg, dict):
-            raise SystemExit(f"错误：显式指定的配置文件内容必须是 JSON 对象：{p}")
-        return cfg, p.resolve()
+        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
     candidates: list[Path] = [Path.cwd() / "profile.json"]
     pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
     pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
@@ -161,11 +184,12 @@ def _load_profile_file(explicit: str | None) -> tuple[dict[str, Any], Path] | No
         if not p.is_file():
             continue
         try:
-            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
-            if isinstance(cfg, dict):
-                return cfg, p.resolve()
+            raw = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
+        valid = _validate_profile_obj(raw, p, explicit=False)
+        if valid is not None:
+            return valid, p.resolve()
     return None
 
 
@@ -302,14 +326,25 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
     paths_cfg = cfg.get("paths") or {}
     weekly_cfg = cfg.get("weekly_review") or {}
 
+    has_top_subjects = "enabled_subjects" in cfg and isinstance(cfg["enabled_subjects"], list)
+    top_subjects = {str(s).strip() for s in cfg["enabled_subjects"]} if has_top_subjects else None
     if "enabled_modules" in weekly_cfg and isinstance(weekly_cfg["enabled_modules"], list):
-        enabled_raw = weekly_cfg["enabled_modules"]
-        enabled = set(enabled_raw)
+        requested = {str(s).strip() for s in weekly_cfg["enabled_modules"]}
+        if top_subjects is not None:
+            out_of_scope = sorted((requested - {"writing"}) - top_subjects)
+            if out_of_scope:
+                print(
+                    f"[WARN] weekly_review.enabled_modules 包含未启用科目（{','.join(out_of_scope)}），已按 enabled_subjects 限制范围。",
+                    file=sys.stderr,
+                )
+            enabled = requested & top_subjects
+        else:
+            enabled = requested
     else:
-        enabled_raw = cfg.get("enabled_subjects")
-        enabled = set(enabled_raw) if isinstance(enabled_raw, list) and enabled_raw else set(DEFAULT_ENABLED)
+        enabled = set(top_subjects) if top_subjects is not None else set(DEFAULT_ENABLED)
     # writing is tracked as informational in inspect-local unless explicitly pulled
     enabled_for_quiz = enabled - {"writing"}
+    writing_enabled = ("writing" in top_subjects) if top_subjects is not None else False
 
     quotas = _parse_quotas(weekly_cfg.get("quotas") or {}, DEFAULT_QUOTAS)
     if getattr(args, "quotas", None):
@@ -325,9 +360,15 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
                 return Path(os.environ[ek]).expanduser().resolve()
         return resolve_path(paths_cfg.get(cfg_key))
 
-    major_store = pick(getattr(args, "major_store", None), ("KAOYAN_MAJOR_DATA_DIR",), "major_store")
+    major_store = pick(getattr(args, "major_store", None), ("KAOYAN_MAJOR_DATA_DIR",), "major_store") if "major" in enabled_for_quiz else None
     if major_store and major_store.is_dir():
         major_store = major_store / "recite-store.json"
+
+    writing_store = (
+        pick(getattr(args, "writing_dir", None), ("KAOYAN_WRITING_DATA_DIR", "WRITING_DATA_DIR"), "writing_dir")
+        if (writing_enabled or (top_subjects is None and (getattr(args, "writing_dir", None) or os.environ.get("KAOYAN_WRITING_DATA_DIR") or os.environ.get("WRITING_DATA_DIR") or paths_cfg.get("writing_dir"))))
+        else None
+    )
 
     output_dir = getattr(args, "output_dir", None)
     out_resolved = Path(output_dir).expanduser().resolve() if output_dir else (resolve_path(paths_cfg.get("weekly_output_dir")) or (Path.cwd() / "weekly-reviews"))
@@ -342,7 +383,7 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
 
     return {
         "enabled": enabled_for_quiz,
-        "writing_enabled": "writing" in set(cfg.get("enabled_subjects") or []),
+        "writing_enabled": writing_enabled,
         "exam_profile": {
             "math": math_exam or None,
             "english": en_exam or None,
@@ -356,11 +397,11 @@ def resolve_config(args: argparse.Namespace) -> dict[str, Any]:
         "cooldown_days": max(0, cooldown_days),
         "output_dir": out_resolved,
         "stores": {
-            "math": pick(getattr(args, "math_dir", None), ("KAOYAN_MATH_DATA_DIR",), "math_dir"),
-            "vocab": pick(getattr(args, "vocab_dir", None), ("KAOYAN_VOCAB_DATA_DIR",), "vocab_dir"),
-            "reading": pick(getattr(args, "reading_dir", None), ("KAOYAN_READING_DATA_DIR",), "reading_dir"),
-            "writing": pick(getattr(args, "writing_dir", None), ("KAOYAN_WRITING_DATA_DIR", "WRITING_DATA_DIR"), "writing_dir"),
-            "politics": pick(getattr(args, "politics_dir", None), ("KAOYAN_POLITICS_DATA_DIR",), "politics_dir"),
+            "math": pick(getattr(args, "math_dir", None), ("KAOYAN_MATH_DATA_DIR",), "math_dir") if "math" in enabled_for_quiz else None,
+            "vocab": pick(getattr(args, "vocab_dir", None), ("KAOYAN_VOCAB_DATA_DIR",), "vocab_dir") if "vocab" in enabled_for_quiz else None,
+            "reading": pick(getattr(args, "reading_dir", None), ("KAOYAN_READING_DATA_DIR",), "reading_dir") if "reading" in enabled_for_quiz else None,
+            "writing": writing_store,
+            "politics": pick(getattr(args, "politics_dir", None), ("KAOYAN_POLITICS_DATA_DIR",), "politics_dir") if "politics" in enabled_for_quiz else None,
             "major": major_store,
         },
     }
@@ -372,8 +413,12 @@ def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> s
         return ids
     cutoff = ref_date - timedelta(days=cooldown_days)
     for mp in sorted(output_dir.glob("manifest-*.json")):
+        if not FORMAL_MANIFEST_RE.match(mp.name):
+            continue
         try:
             data = json.loads(mp.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict) or data.get("artifact_kind") == "plan":
+                continue
             gen_date = date.fromisoformat(str(data.get("generated_date", ""))[:10])
         except (OSError, json.JSONDecodeError, ValueError):
             continue
@@ -655,6 +700,7 @@ def make_plan(cfg: dict[str, Any], ref_date: date) -> dict[str, Any]:
 
     return {
         "schema": "kaoyan-weekly-review-v3",
+        "artifact_kind": "plan",
         "generated_date": ref_date.isoformat(),
         "exam_profile": ep,
         "filter_current_exam": bool(cfg.get("filter_current_exam", False)),
@@ -734,9 +780,9 @@ def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
     for idx, m in enumerate(anchors):
         uid = m.group(1).replace("--&gt;", "-->")
         start = m.end()
-        end = len(question_part)
-        tail = question_part[start:]
-        boundary = re.search(r"^(?:##\s|###\s|---\s*$)", tail, re.M)
+        end = anchors[idx + 1].start() if idx + 1 < len(anchors) else len(question_part)
+        tail = question_part[start:end]
+        boundary = re.search(r"^(?:##\s+\d+\.\s|###\s+\d+\.\s)", tail, re.M)
         if boundary:
             end = start + boundary.start()
         body = _norm_block(question_part[start:end])
@@ -746,10 +792,12 @@ def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
 
 def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
     errs: list[str] = []
-    if ANSWER_DIVIDER not in page_text:
+    norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
+    if ANSWER_DIVIDER not in norm_page:
         errs.append(f"缺少答案分隔标题：{ANSWER_DIVIDER}")
         return errs
-    question_part, _, _ = page_text.partition(ANSWER_DIVIDER)
+    question_part_raw, _, _ = norm_page.partition(ANSWER_DIVIDER)
+    question_part = re.sub(r"\n---\s*\Z", "", question_part_raw.rstrip())
     for hit in find_spoilers(question_part):
         errs.append(f"题面区泄露答案/诊断字段：{hit}")
 
@@ -847,8 +895,10 @@ def write_build_pair(
                 page_path.unlink(missing_ok=True)
                 continue
             with page_fh, manifest_fh:
+                built_manifest = dict(plan)
+                built_manifest["artifact_kind"] = "build"
                 page_fh.write(page_text)
-                manifest_fh.write(json.dumps(plan, ensure_ascii=False, indent=2) + "\n")
+                manifest_fh.write(json.dumps(built_manifest, ensure_ascii=False, indent=2) + "\n")
             return page_path, manifest_path
         except BaseException:
             for p in created:
@@ -996,7 +1046,7 @@ def run_self_test() -> int:
         bad_errs = validate_pair(plan1, bad_page)
         assert bad_errs, "validate_pair failed to catch leaked #### 完整推导!"
 
-        write_json(out_dir / "manifest-2026-10-05.json", plan1)
+        write_json(out_dir / "manifest-2026-10-05.json", {**plan1, "artifact_kind": "build"})
         (out_dir / "weekly-review-2026-10-05.md").write_text(page1, encoding="utf-8", newline="")
 
         # Cooldown check: 3 days later all 10 should be skipped
@@ -1140,7 +1190,60 @@ def run_self_test() -> int:
         assert flt_plan["sections"].get("math:概率论与数理统计", []) == []  # was 数学三
         assert len(flt_plan["sections"]["reading_passages"]) == 1 and flt_plan["sections"]["reading_passages"][0]["exam"] == "en2"
 
-    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, exclusive filenames, cooldown)")
+        # Issue #8.3 regression: enabled_subjects caps weekly_review.enabled_modules, [] returns empty, disabled corrupt dirs never read
+        trap_math = root / "trap-math"
+        trap_math.mkdir()
+        (trap_math / "记录快照.json").write_text("{corrupt", encoding="utf-8")
+        cap_cfg = root / "cap-profile.json"
+        write_json(cap_cfg, {
+            "enabled_subjects": ["vocab"],
+            "paths": {"math_dir": str(trap_math), "vocab_dir": str(vocab_dir), "weekly_output_dir": str(root / "cap-out")},
+            "weekly_review": {"enabled_modules": ["math", "vocab"], "cooldown_days": 14, "quotas": {"vocab": 5}},
+        })
+        cap_plan = make_plan(resolve_config(argparse.Namespace(config=str(cap_cfg), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "cap-out"), quotas=None, cooldown_days=14, filter_current_exam=None)), date(2026, 10, 5))
+        assert cap_plan["status_by_module"]["math"]["status"] == "disabled"
+        assert set(cap_plan["selected_ids"]) == {"vocab:obscure", "vocab:yield"}
+        zero_cfg = root / "zero-profile.json"
+        write_json(zero_cfg, {"enabled_subjects": [], "paths": {"math_dir": str(trap_math), "vocab_dir": str(vocab_dir)}})
+        zero_plan = make_plan(resolve_config(argparse.Namespace(config=str(zero_cfg), math_dir=None, vocab_dir=None, reading_dir=None, writing_dir=None, politics_dir=None, major_store=None, output_dir=str(root / "zero-out"), quotas=None, cooldown_days=14, filter_current_exam=None)), date(2026, 10, 5))
+        assert zero_plan["total_selected"] == 0 and all(v["status"] == "disabled" for v in zero_plan["status_by_module"].values())
+
+        # Issue #9 regression: preview does not trigger cooldown; manifest-preview.json rejected; --plan + --filter-current-exam rejects mismatch; in-stem --- allowed
+        pv_out = root / "pv-out"
+        pv_cfg = root / "pv-profile.json"
+        write_json(pv_cfg, {
+            "enabled_subjects": ["vocab"],
+            "paths": {"vocab_dir": str(vocab_dir), "weekly_output_dir": str(pv_out)},
+            "weekly_review": {"cooldown_days": 14, "quotas": {"vocab": 5}},
+        })
+        r_pv1 = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(pv_cfg), "--now", "2026-10-06", "--output", str(pv_out / "preview.json")], capture_output=True, text=True, encoding="utf-8")
+        assert r_pv1.returncode == 0, r_pv1.stdout + r_pv1.stderr
+        r_pv_bad = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(pv_cfg), "--now", "2026-10-06", "--output", str(pv_out / "manifest-preview.json")], capture_output=True, text=True, encoding="utf-8")
+        assert r_pv_bad.returncode == 1 and not (pv_out / "manifest-preview.json").exists(), r_pv_bad.stdout + r_pv_bad.stderr
+        r_pv2 = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(pv_cfg), "--now", "2026-10-06"], capture_output=True, text=True, encoding="utf-8")
+        assert r_pv2.returncode == 0 and json.loads(r_pv2.stdout)["total_selected"] == 2, r_pv2.stdout
+
+        # Reuse cross-exam plan with --filter-current-exam must fail
+        cross_math_cfg = root / "cross-math.json"
+        write_json(cross_math_cfg, {
+            "enabled_subjects": ["math"],
+            "exam_profile": {"math": "数学二"},
+            "paths": {"math_dir": str(math_dir), "weekly_output_dir": str(root / "cross-out")},
+            "weekly_review": {"cooldown_days": 14, "quotas": {"math_modules": {"高等数学": 5, "线性代数": 5, "概率论与数理统计": 5}}},
+        })
+        cross_plan_file = root / "cross-plan.json"
+        r_cp = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "plan", "--config", str(cross_math_cfg), "--now", "2026-10-06", "--output", str(cross_plan_file)], capture_output=True, text=True, encoding="utf-8")
+        assert r_cp.returncode == 0
+        r_cb_bad = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "build", "--config", str(cross_math_cfg), "--plan", str(cross_plan_file), "--filter-current-exam"], capture_output=True, text=True, encoding="utf-8")
+        assert r_cb_bad.returncode == 1 and "冲突" in r_cb_bad.stderr, r_cb_bad.stdout + r_cb_bad.stderr
+
+        # In-stem horizontal rule --- must validate cleanly, while deleting part 2 fails
+        hr_plan = _single_plan("major:hr1", "两问主观题", "第一小问\n\n---\n\n第二小问", "答案参考")
+        hr_page = render_page(hr_plan)
+        assert validate_pair(hr_plan, hr_page) == [], validate_pair(hr_plan, hr_page)
+        assert validate_pair(hr_plan, hr_page.replace("第二小问", "", 1)), "dropping second subquestion after --- must fail"
+
+    print("PASS: kaoyan-weekly-review self-test (allowlist stem, refined spoiler rules, strict ID/anchor/prompt checks, hashed math filenames, major version, exam filter, scope cap, preview isolation, in-stem hr, exclusive filenames, cooldown)")
     return 0
 
 
@@ -1221,11 +1324,43 @@ def main() -> int:
             f"{bucket}: {len(plan['sections'].get(bucket, []))} 项" for bucket, _ in _ordered_buckets(plan)
         )
         if args.output:
-            Path(args.output).write_text(text + "\n", encoding="utf-8", newline="")
+            out_p = Path(args.output).expanduser().resolve()
+            out_root = cfg["output_dir"].resolve()
+            if out_p.name.startswith("manifest-") and out_p.name.endswith(".json") and (out_p.parent == out_root or out_p.is_relative_to(out_root)):
+                print(
+                    f"ERROR: 预览计划禁止使用保留文件名 {out_p.name} 保存在周练输出目录中，以免误触发冷却；"
+                    "请改名（例如 preview.json）或保存到其他目录。",
+                    file=sys.stderr,
+                )
+                return 1
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text + "\n", encoding="utf-8", newline="")
         print(text)
         return 0
     if args.cmd == "build":
         plan = json.loads(Path(args.plan).read_text(encoding="utf-8-sig")) if args.plan else make_plan(cfg, ref_date)
+        if args.plan and cfg.get("filter_current_exam"):
+            ep = cfg.get("exam_profile") or {}
+            conflicts: list[str] = []
+            for b_items in (plan.get("sections") or {}).values():
+                for it in b_items or []:
+                    subj_k = clean(it.get("subject"))
+                    if subj_k.startswith("math:") and ep.get("math"):
+                        it_ex = MATH_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam")))
+                        if it_ex and it_ex != ep["math"]:
+                            conflicts.append(f"{clean(it.get('uid'))}（{it_ex} != {ep['math']}）")
+                    elif subj_k == "reading_passages" and ep.get("english"):
+                        it_ex = EN_EXAM_ALIASES.get(clean(it.get("exam")), clean(it.get("exam")))
+                        if it_ex and it_ex != ep["english"]:
+                            conflicts.append(f"{clean(it.get('uid'))}（{it_ex} != {ep['english']}）")
+            if conflicts:
+                print(
+                    "ERROR: 计划文件包含与当前卷种过滤条件冲突的条目："
+                    + "、".join(conflicts)
+                    + "；请重新执行 plan --filter-current-exam 生成新计划。",
+                    file=sys.stderr,
+                )
+                return 1
         page_text = render_page(plan)
         errs = validate_pair(plan, page_text)
         if errs:

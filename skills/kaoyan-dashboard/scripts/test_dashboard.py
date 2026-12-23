@@ -260,7 +260,7 @@ def main() -> int:
         assert snapshot_tree(ws / "weekly-reviews") == before_wk, "dashboard modified weekly-reviews!"
 
         out_html = ws / "views" / "dashboard.html"
-        assert out_html.is_file() and (ws / "views" / "stamp.js").is_file()
+        assert out_html.is_file() and not (ws / "views" / "stamp.js").exists()
         html = out_html.read_text(encoding="utf-8")
         assert not out_html.read_bytes().startswith(b"\xef\xbb\xbf")
         assert "data:font/woff2;base64," in html, "KaTeX WOFF2 fonts not inlined!"
@@ -304,6 +304,141 @@ def main() -> int:
         foreign.write_text("<html><body>user file</body></html>", encoding="utf-8")
         r_for = run_dash(["build", "--config", str(ws / "profile.json"), "--output", str(foreign), "--now", "2026-10-06"], no_ptr)
         assert r_for.returncode == 2 and "user file" in foreign.read_text(encoding="utf-8")
+
+        # 4b. Issue #10: pre-existing stamp.js must remain untouched and dashboard must not create stamp.js
+        stamp_dir = base / "with-user-stamp"
+        stamp_dir.mkdir()
+        user_stamp = stamp_dir / "stamp.js"
+        user_stamp.write_text("const sample = 'original';", encoding="utf-8")
+        r_st = run_dash(["build", "--config", str(ws / "profile.json"), "--output", str(stamp_dir / "dashboard.html"), "--now", "2026-10-06"], no_ptr)
+        assert r_st.returncode == 0 and (stamp_dir / "dashboard.html").is_file()
+        assert user_stamp.read_text(encoding="utf-8") == "const sample = 'original';", "dashboard overwrote user stamp.js!"
+
+        # 4c. Issue #10: --if-stale rebuilds on dashboard.title change AND .grade-pending removal/reappearance
+        prof_path = ws / "profile.json"
+        orig_prof = json.loads(prof_path.read_text(encoding="utf-8"))
+        # First baseline build at 2026-10-06
+        assert run_dash(["build", "--config", str(prof_path), "--now", "2026-10-06"], no_ptr).returncode == 0
+        assert run_dash(["build", "--config", str(prof_path), "--if-stale", "--now", "2026-10-06"], no_ptr).stdout.startswith("UP_TO_DATE:")
+        orig_prof.setdefault("dashboard", {})["title"] = "改名后的学习库"
+        prof_path.write_text(json.dumps(orig_prof, ensure_ascii=False), encoding="utf-8")
+        r_title = run_dash(["build", "--config", str(prof_path), "--if-stale", "--now", "2026-10-06"], no_ptr)
+        assert r_title.returncode == 0 and r_title.stdout.startswith("BUILT:"), r_title.stdout + r_title.stderr
+        assert extract_data(out_html.read_text(encoding="utf-8"))["workspace_name"] == "改名后的学习库"
+        gp_dir = ws / "data/vocab/.grade-pending"
+        shutil.rmtree(gp_dir)
+        r_gp_rm = run_dash(["build", "--config", str(prof_path), "--if-stale", "--now", "2026-10-06"], no_ptr)
+        assert r_gp_rm.returncode == 0 and r_gp_rm.stdout.startswith("BUILT:"), r_gp_rm.stdout + r_gp_rm.stderr
+        assert not any(".grade-pending" in w for w in extract_data(out_html.read_text(encoding="utf-8"))["quality_warnings"])
+        gp_dir.mkdir()
+        r_gp_add = run_dash(["build", "--config", str(prof_path), "--if-stale", "--now", "2026-10-06"], no_ptr)
+        assert r_gp_add.returncode == 0 and r_gp_add.stdout.startswith("BUILT:"), r_gp_add.stdout + r_gp_add.stderr
+        assert any(".grade-pending" in w for w in extract_data(out_html.read_text(encoding="utf-8"))["quality_warnings"])
+
+        # 4d. Issue #10: reading all-resolved shows 0明细 / 0事件 and empty members=[] while total_count > 0
+        z_ws = base / "zero-cards"
+        seed_full_workspace(z_ws)
+        err_csv = z_ws / "data/reading/errors.csv"
+        err_csv.write_text(err_csv.read_text(encoding="utf-8").replace("未重做", "重做已对").replace("重做仍错", "重做已对"), encoding="utf-8")
+        v_csv = z_ws / "data/vocab/vocab.csv"
+        v_csv.write_text(
+            "word,meaning,pos,level,error_types,source,mnemonic,example,next_review,review_count,added_date,updated_date\n"
+            "obscure,晦涩的,adj.,新词,熟词僻义,2024-T1,,,2026-12-01,0,2026-10-01,2026-10-05\n"
+            "yield,让步；产生,v.,模糊,一词多义,2024-T2,,,2026-12-01,1,2026-10-02,2026-10-04\n"
+            "resilient,有韧性的,adj.,已熟练,无,2024-T3,,,2026-12-01,3,2026-10-01,2026-10-03\n",
+            encoding="utf-8",
+        )
+        p_csv = z_ws / "data/politics/data/questions.csv"
+        p_csv.write_text(p_csv.read_text(encoding="utf-8").replace("未重做", "重做已对").replace("重做仍错", "重做已对"), encoding="utf-8")
+        mj_p = z_ws / "data/major/recite-store.json"
+        mj_obj = json.loads(mj_p.read_text(encoding="utf-8"))
+        mj_obj["events"].append({"id": "z-ok", "qid": "Q1", "version": 1, "date": "2026-10-05", "rating": "熟练", "complete": True})
+        mj_p.write_text(json.dumps(mj_obj, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(z_ws / "profile.json"), "--now", "2026-10-06"], no_ptr).returncode == 0
+        zm = extract_data((z_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        z_cards = {c["subject"]: c for c in zm["cards"]}
+        assert z_cards["reading"]["headline"] == 0 and "0 条明细 / 0 个事件" in z_cards["reading"]["lines"][0]["v"]
+        for s_k in ("reading", "vocab", "politics", "major"):
+            assert z_cards[s_k]["headline"] == 0 and z_cards[s_k]["members"] == [] and z_cards[s_k]["total_count"] > 0, (s_k, z_cards[s_k])
+
+        # 4e. Issue #7: half-question NOT done, v1 done NOT v2 done, latest saved plan wins (a3 after z2)
+        m7_ws = base / "major7"
+        seed_full_workspace(m7_ws)
+        m7_p = m7_ws / "data/major/recite-store.json"
+        m7_obj = {
+            "schema": 1,
+            "intervals": [1, 3, 7, 14, 30],
+            "questions": {
+                "A": {"title": "题A", "chapter": "c", "kind": "简答/论述", "question": "qA", "answer": "aA", "version": 1, "state": "待复习", "changed_on": "2026-10-01"},
+                "B": {"title": "题B", "chapter": "c", "kind": "简答/论述", "question": "qB", "answer": "aB", "version": 1, "state": "待复习", "changed_on": "2026-10-01"},
+            },
+            "events": [
+                {"id": "b1:0", "qid": "A", "version": 1, "date": "2026-10-01", "rating": "熟练", "complete": False, "plan_id": "z1"},
+            ],
+            "plans": {
+                "z1": {"plan_id": "z1", "date": "2026-10-01", "minutes": 10, "tasks": [
+                    {"id": "A", "title": "题A", "minutes": 5, "whole": True, "version": 1},
+                    {"id": "B", "title": "题B", "minutes": 5, "whole": True, "version": 1},
+                ]},
+            },
+        }
+        m7_p.write_text(json.dumps(m7_obj, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(m7_ws / "profile.json"), "--now", "2026-10-01"], no_ptr).returncode == 0
+        m7_plan = {t["label"]: t for t in extract_data((m7_ws / "views/dashboard.html").read_text(encoding="utf-8"))["today"]["plan"]}
+        assert m7_plan["题A"]["done"] is False and m7_plan["题A"]["has_partial"] is True
+        # Upgrade A to v2, mark v1 complete, add z2 then a3 -> dashboard picks a3, v2 is NOT done
+        m7_obj["questions"]["A"]["version"] = 2
+        m7_obj["events"].append({"id": "b2:0", "qid": "A", "version": 1, "date": "2026-10-01", "rating": "熟练", "complete": True, "plan_id": "z1"})
+        m7_obj["plans"]["z2"] = {"plan_id": "z2", "date": "2026-10-01", "minutes": 5, "tasks": [{"id": "A", "title": "题A", "minutes": 5, "whole": True, "version": 2}]}
+        m7_obj["plans"]["a3"] = {"plan_id": "a3", "date": "2026-10-01", "minutes": 3, "tasks": [{"id": "A", "title": "题A", "minutes": 3, "whole": False, "version": 2}]}
+        m7_p.write_text(json.dumps(m7_obj, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(m7_ws / "profile.json"), "--now", "2026-10-01"], no_ptr).returncode == 0
+        m7_plan2 = extract_data((m7_ws / "views/dashboard.html").read_text(encoding="utf-8"))["today"]["plan"]
+        assert len(m7_plan2) == 1 and "a3" in m7_plan2[0]["id"] and m7_plan2[0]["done"] is False
+
+        # 4f. Issue #9: tampered weekly manifest flagged warning and excluded from cooldown; multi-section items use 1-based section numbering
+        w9_ws = base / "weekly9"
+        seed_full_workspace(w9_ws)
+        wk_dir = w9_ws / "weekly-reviews"
+        bad_m_path = wk_dir / "manifest-2026-10-01-090000.json"
+        bad_m = json.loads(bad_m_path.read_text(encoding="utf-8"))
+        bad_m["total_selected"] = 1
+        bad_m["selected_ids"] = ["vocab:other"]
+        bad_m_path.write_text(json.dumps(bad_m, ensure_ascii=False), encoding="utf-8")
+        assert run_dash(["build", "--config", str(w9_ws / "profile.json"), "--now", "2026-10-06"], no_ptr).returncode == 0
+        w9m = extract_data((w9_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        assert w9m["weekly"]["sheets"][0]["status"] == "warning"
+        assert w9m["weekly"]["sheets"][0]["practice_items"] == []
+        assert all(c["uid"] != "vocab:other" for c in w9m["weekly"]["cooldown"])
+
+        # Restore valid 2-section manifest + page to verify section-local item index
+        sec_m = {
+            "schema": "kaoyan-weekly-review-v3",
+            "artifact_kind": "build",
+            "generated_date": "2026-10-02",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"vocab": "英语难词", "major": "专业课"},
+            "sections": {
+                "vocab": [{"uid": "vocab:obscure", "title": "obscure", "prompt": "`obscure`", "answer_note": "晦涩"}],
+                "major": [{"uid": "major:Q1", "title": "菲克第一定律", "prompt": "第一小问\n\n---\n\n第二小问", "answer_note": "答"}],
+            },
+            "selected_ids": ["vocab:obscure", "major:Q1"],
+            "total_selected": 2,
+        }
+        sec_md = (
+            "# 考研周复盘练习（2026-10-02）\n\n"
+            "## 1. 英语难词（1 项）\n\n### 1. obscure\n<!-- kaoyan-item: vocab:obscure -->\n\n`obscure`\n\n"
+            "## 2. 专业课（1 项）\n\n### 1. 菲克第一定律\n<!-- kaoyan-item: major:Q1 -->\n\n第一小问\n\n---\n\n第二小问\n\n"
+            "---\n\n## 参考答案与历史诊断（作答后再核对）\n\n"
+        )
+        (wk_dir / "manifest-2026-10-02.json").write_text(json.dumps(sec_m, ensure_ascii=False), encoding="utf-8")
+        (wk_dir / "weekly-review-2026-10-02.md").write_text(sec_md, encoding="utf-8")
+        assert run_dash(["build", "--config", str(w9_ws / "profile.json"), "--now", "2026-10-06"], no_ptr).returncode == 0
+        w9m2 = extract_data((w9_ws / "views/dashboard.html").read_text(encoding="utf-8"))
+        sh2 = next(s for s in w9m2["weekly"]["sheets"] if s["suffix"] == "2026-10-02")
+        assert sh2["status"] == "valid", sh2
+        assert [it["section_item_index"] for it in sh2["practice_items"]] == [1, 1]
 
         # 5. All 64 enabled_subjects subsets: disabled subject dirs with trap corrupt files NEVER read
         sub_ws = base / "sub64"
