@@ -1,6 +1,6 @@
 ---
 name: kaoyan-reading
-description: 考研英语（英语一 / 英语二）阅读、完形（完型）、新题型和翻译的个人作答复盘、错因确认、重做统计与本地 CSV 存储。零外部软件依赖，支持自备真题/译文讲义扩展。单纯命题分析交 english-examiner，作文批改交 kaoyan-writing。
+description: 考研英语（英语一 / 英语二）阅读、完形（完型）、新题型和翻译的个人作答复盘、错因确认、重做统计与本地 CSV 存储。零外部软件依赖，支持自备真题/译文讲义扩展。单纯命题分析交 english-examiner，作文批改交 kaoyan-writing，难词制卡与辨认复习交 kaoyan-vocab。
 ---
 
 # 考研英语阅读与翻译复盘
@@ -30,3 +30,9 @@ description: 考研英语（英语一 / 英语二）阅读、完形（完型）�
 - 统计查询：`compare --count N`、`stats [--week]`、`worst --top N`、`trend`（均可加 `--module 模块` 与 `--exam en1|en2|待确认`）。报告样本数与分母，区分尝试、明细和问题事件。
 - 首次设置时运行 `init`；从旧表升级运行 `migrate`（自动备份并补齐 `exam=待确认`）。测试请将 `KAOYAN_READING_DATA_DIR` 指向隔离临时目录。
 - 用户可自带任意真题文本或翻译讲义目录供复盘参考，无需依赖任何固定讲义文件。
+
+## 无终端纯对话模式
+
+- 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/stats.py`，直接依据用户提供的原文、题干与作答完成错因复盘与长难句精译。
+- **绝不宣称已写入 `attempts.csv`、`errors.csv` 或已更新重做状态**。
+- 确认诊断后，在回复末尾输出可复制的待导入 CSV / JSONL 行与 Markdown 复盘摘要，供用户后续手动导入本地目录。

@@ -37,7 +37,7 @@ description: 辅导与拆解考研政治第 34–38 题主观材料分析题（�
 4. 写答案前必须用脚本提取手册原文，不凭记忆改写模板主干：
 
 ```bash
-python -X utf8 scripts/lookup_template.py --codes 34-4 34-5
+python -B -X utf8 scripts/lookup_template.py --codes 34-4 34-5
 ```
 
 映射不确定时加 `--list` 查看全部可用编号。使用自定义手册时附加 `--handbook <路径>` 或设置 `KAOYAN_POLITICS_ESSAY_HANDBOOK`。

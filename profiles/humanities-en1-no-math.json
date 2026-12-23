@@ -16,7 +16,6 @@
     "major"
   ],
   "paths": {
-    "math_dir": "./data/math",
     "vocab_dir": "./data/vocab",
     "reading_dir": "./data/reading",
     "writing_dir": "./data/writing",

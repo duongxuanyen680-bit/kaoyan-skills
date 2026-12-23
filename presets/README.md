@@ -15,7 +15,7 @@
 | `presets/english/english2-notes/` | 英语二（204） | 英语一与英语二卷面及分析侧重差异表 | `english-examiner` |
 | `presets/english/writing-en1/` | 英语一写作 | 主题统计、六套自编通用模板与素材库 | `kaoyan-writing` |
 | `presets/politics/essay-2027/` | 政治分析题（34–38 题） | 34 套自编模板基线手册（2027 考纲口径） | `kaoyan-politics-essay` |
-| `presets/major/sjtu-827-mse-2015-2025/` | 上海交大 827 材料科学基础（2015–2025） | 主线地图、353 题回忆稿索引 CSV、已核机制 | `major-examiner` |
+| `presets/major/sjtu-827-mse-2015-2025/` | 上海交大 827 材料科学基础（2015–2025） | 主线地图、354 行回忆稿索引 CSV（含 353 道有内容题目与 1 条缺失占位）、已核机制 | `major-examiner` |
 
 ## 加载与降级顺序
 

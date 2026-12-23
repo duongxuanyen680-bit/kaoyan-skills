@@ -133,7 +133,7 @@ python -B kaoyan-skills/scripts/init_workspace.py --dir ./my-kaoyan-data \
 | `KAOYAN_WRITING_DATA_DIR` / `KAOYAN_POLITICS_DATA_DIR` / `KAOYAN_MAJOR_DATA_DIR` | 覆盖写作（兼容 `WRITING_DATA_DIR`）、政治、专业课目录 |
 | `KAOYAN_MATH_INDEX_CSV` | 覆盖 `math-examiner/scripts/summarize_csv.py` 的默认索引 CSV |
 | `KAOYAN_POLITICS_ESSAY_HANDBOOK` | 覆盖 `kaoyan-politics-essay` 的模板手册路径 |
-| `CHROME_PATH` | 指定 Chrome、Edge 或 Chromium 路径，供 `md_to_pdf.py` 导出 PDF |
+| `CHROME_PATH` / `BROWSER_PATH` | 指定 Chrome、Edge 或 Chromium 路径，供 `md_to_pdf.py` 导出 PDF |
 
 ### 4. 运行自检
 
@@ -183,7 +183,7 @@ python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if
 | [kaoyan-math-review](skills/kaoyan-math-review/SKILL.md) | 数学一 / 二 / 三 | CSV + JSON + `正文/错题`、`题干`、`报告` | 是（按模块分桶，含概率） | 独立验算、跨日二刷；`.store.lock` 并发冲突拦截、哈希防撞命名、`--export-live` 与 `(年份, 卷种)` 双卷估分 |
 | [kaoyan-reading](skills/kaoyan-reading/SKILL.md) | 英语一 / 二阅读、完形、新题型、翻译 | `attempts.csv` + `errors.csv` | 是（按 `exam` 隔离冷却） | 唯一键含 `exam`，同键重放保留既有重做状态，强制五字段关联校验与旧表自动备份迁移 |
 | [kaoyan-vocab](skills/kaoyan-vocab/SKILL.md) | 英语难词辨认 | `vocab.csv` + `review_log.csv` | 是 | 首轮加回炉状态机、`--count 0` 全量到期选词、`--dry-run` 零落盘、双表原子写入与崩溃恢复 |
-| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `records.csv` + 可选英一 6 套模板 | 仅状态展示 | 区分 `--exam en1/en2` 字数范围，落盘前校验分数（支持 `X/Y` 规范化），统计跳过异常行并打印行号警告 |
+| [kaoyan-writing](skills/kaoyan-writing/SKILL.md) | 英语一 / 二大小作文 | `records.csv` + 可选英一 6 套模板 | 仅状态展示 | `essay_check.py` 与 `records.py` 均支持可选 `--exam en1\|en2` 区分英一/英二字数与估分口径，落盘前校验分数（支持 `X/Y` 规范化），统计跳过异常行并打印行号警告 |
 | [kaoyan-politics](skills/kaoyan-politics/SKILL.md) | 政治第 1–33 题单选/多选 | `questions.csv` + `attempts.csv` + `summary.md` | 是 | 支持任意自定义习题集书名与模拟卷归档，导出教训汇总并提示待补证据的重做记录 |
 | [kaoyan-politics-essay](skills/kaoyan-politics-essay/SKILL.md) | 政治第 34–38 题分析题 | 可选 34 套模板手册 | 否 | 检索模板原文，拆解设问四要素、材料脱抄与四层示范答案，支持草稿六项诊断 |
 
@@ -236,7 +236,10 @@ python -B scripts/dashboard.py build --config ./my-kaoyan-data/profile.json --if
 
 ```text
 kaoyan-skills/
-├── .github/workflows/verify.yml       # Ubuntu + Windows（Python 3.11，Node.js 24）CI
+├── .github/
+│   ├── ISSUE_TEMPLATE/                # Bug 报告与改进建议模板
+│   ├── PULL_REQUEST_TEMPLATE.md       # PR 检查清单模板
+│   └── workflows/verify.yml           # Ubuntu + Windows（Python 3.10/3.11/3.13）+ macOS（3.11）+ Node JS 语法校验
 ├── assets/
 │   └── architecture.svg               # 架构示意图
 ├── profiles/                          # profile.json 配置模板
@@ -255,12 +258,18 @@ kaoyan-skills/
 ├── scripts/
 │   ├── dashboard.py                   # kaoyan-dashboard 根目录转发入口
 │   ├── init_workspace.py              # 初始化/安全合并 profile.json（含 --with-dashboard、--set-default）
-│   ├── verify_repo.py                 # 动态发现 + 隐私/格式/链接门禁 + 全量测试
+│   ├── shared_plumbing.py             # 跨技能共享的 profile 校验与时区解析权威源码
+│   ├── sync_shared.py                 # 同步与防漂移校验共享代码块（--check / --write）
+│   ├── verify_repo.py                 # 动态发现 + 隐私/格式/链接/同步/JS 语法门禁 + 全量测试
+│   ├── test_repo_tools.py             # 仓库工具、共享模块与门禁单元测试
 │   └── test_e2e_scenarios.py          # 6 场景空目录端到端回归测试
 ├── skills/                            # 15 个独立通用技能
+├── .gitattributes                     # 跨平台 LF 换行约定
+├── CODE_OF_CONDUCT.md                 # 社区行为准则
 ├── CONTRIBUTING.md
 ├── CHANGELOG.md
 ├── LICENSE
+├── SECURITY.md                        # 安全响应与隐私边界说明
 └── README.md
 ```
 
@@ -274,7 +283,7 @@ kaoyan-skills/
 | `kaoyan-dashboard` 离线学习库网页 | Python 3.10+ 标准库 + 随技能内置 KaTeX 0.19.0 | 生成单文件离线 HTML（字体 base64 内联），零 CDN、零 Node 依赖 |
 | `md_to_pdf.py --html-only --offline` | Python 标准库 | 零 CDN 外部请求，公式保留 LaTeX 原文 |
 | `md_to_pdf.py --html-only`（默认） | 联网访问 jsDelivr CDN | 在浏览器打开时渲染 KaTeX 公式与 marked 排版 |
-| `md_to_pdf.py`（PDF 导出） | 本地 Edge / Chrome / Chromium | 支持 `CHROME_PATH` 或 `--browser` 指定 |
+| `md_to_pdf.py`（PDF 导出） | 本地 Edge / Chrome / Chromium | 支持 `CHROME_PATH`、`BROWSER_PATH` 或 `--browser` 指定 |
 | `md_to_pdf.py --check` | 可选 `pymupdf`（`fitz`） | 未安装时跳过自动检查并以退出码 `3` 提示人工目视检查 |
 
 ---
@@ -300,7 +309,7 @@ kaoyan-skills/
 
 ## 贡献与许可
 
-- 贡献流程、版权边界与本地校验见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [presets/README.md](presets/README.md)。
+- 贡献流程、版权边界与本地校验见 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [presets/README.md](presets/README.md)；安全边界与行为准则见 [SECURITY.md](SECURITY.md) 与 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)。
 - 近期修复与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 - 本仓库采用 [MIT License](LICENSE)。
 - [skills/kaoyan-hv-analysis](skills/kaoyan-hv-analysis/SKILL.md) 改编自数字生命卡兹克（Khazix）的 [hv-analysis](https://github.com/KKKKhazix/khazix-skills/tree/main/hv-analysis)，原始 MIT 许可保留在 [skills/kaoyan-hv-analysis/LICENSE](skills/kaoyan-hv-analysis/LICENSE)。

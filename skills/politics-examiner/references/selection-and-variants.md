@@ -16,7 +16,7 @@
 
 ### 去重统计工具
 
-运行 `python -X utf8 scripts/summarize_questions.py <临时JSON绝对路径>`，使用本 skill 的 [统计脚本](../scripts/summarize_questions.py)；传 `-` 可从标准输入读JSON。工具只读输入并向终端输出统计，不改学习记录。临时索引属于工作文件，不自动保存为用户资料。
+运行 `python -B -X utf8 scripts/summarize_questions.py <临时JSON绝对路径>`，使用本 skill 的 [统计脚本](../scripts/summarize_questions.py)；传 `-` 可从标准输入读JSON。工具只读输入并向终端输出统计，不改学习记录。临时索引属于工作文件，不自动保存为用户资料。
 
 输入为对象列表，或 `{"questions": [...]}`。逐题按真实题面标注下面字段；A、A2之类的行标签不是题号。
 

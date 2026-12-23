@@ -11,10 +11,10 @@ description: 复盘考研政治选择题（单选、多选），支持任意习�
 
 ## 本地目录与扩展参考
 
-- 存储根目录发现顺序：`KAOYAN_POLITICS_DATA_DIR` → 活动 `profile.json` 的 `paths.politics_dir` → `<skill>/data`（含 `questions.csv`、`attempts.csv`、`summary.md` 及可选 `chapter-map.csv`）。
+- 存储根目录发现顺序：`KAOYAN_POLITICS_DATA_DIR` → 活动 `profile.json` 的 `paths.politics_dir` → `<skill>/data`；CSV 与派生总结位于根目录下的 `data/` 子目录（即 `<politics_dir>/data/{questions.csv, attempts.csv, summary.md, chapter-map.csv}`，单技能独立兜底时为 `<skill>/data/data/`）。
 - 单技能独立安装时同样完整支持选择题入库、重做与统计；若需主观分析题模板辅导可按需安装 `kaoyan-politics-essay`。
-- 所有命令在本技能目录运行：`python -X utf8 scripts/politics.py <命令>`。
-- **可选章节映射**：若用户有自用习题集与讲义的对应表，可参照 [chapter-source.example.csv](references/chapter-source.example.csv) 填写 `chapter-source.csv` 与 `config.json` 后运行 `build-map` 和 `lookup`；**不配置映射表也可正常入库、统计、重练与导出总结**。
+- 所有命令在本技能目录运行：`python -B -X utf8 scripts/politics.py <命令>`。
+- **可选章节映射**：若用户有自用习题集与讲义的对应表，可参照 [chapter-source.example.csv](references/chapter-source.example.csv) 填写 `chapter-source.csv` 与 `config.json` 后运行 `build-map [--source <chapter-source.csv>]` 和 `lookup --subject <科目> --chapter <章节> --qtype 单选|多选 --number <题号> [--format table|json]`；**不配置映射表也可正常入库、统计、重练与导出总结**。
 - **参考讲义**：复盘时可直接附上用户自己的背诵手册/讲义摘录，未涵盖的政策讲话与时政表述须注明需核对当年权威官方原文（如 `gov.cn`、`news.cn`、`qstheory.cn`、`12371.cn`）。
 
 ## 收题与证据
@@ -36,11 +36,18 @@ description: 复盘考研政治选择题（单选、多选），支持任意习�
 ## 保存、总结与归档
 
 1. 生成已确认 JSONL，运行 `upsert --input <文件>` 与 `validate --scope data` 并回读。同批次、题目及作答类型重试幂等跳过。
-2. 运行 `export-summary`（默认写入 `data/summary.md`），自动按科目汇集「模拟题首次及重做出错」与「习题集重做仍错」的一句话教训（做对题含蒙对/犹豫后对不收录）。
+2. 运行 `export-summary [--output <Markdown路径>]`（默认写入 `<politics_dir>/data/summary.md`），自动按科目汇集「模拟题首次及重做出错」与「习题集重做仍错」的一句话教训（做对题含蒙对/犹豫后对不收录）。
 3. 整批全部解决并本地保存后，才按授权归档冻结照片（模拟卷用 `archive-mock --input <清单>`）。
 
 ## 查询与维护
 
 - `stats [--week]`、`weak --by concept|mapped-unit|root-cause|performance --top N`、`confusions`、`redo-list --top N`。
-- 首次使用运行 `init`；日常检查用 `validate --scope data`。
+- 更新已确认重做状态：`update-redo --question-id <ID> --status 重做已对|重做仍错 [--date YYYY-MM-DD]`。
+- 首次使用运行 `init`；从旧表升级模拟卷字段运行 `migrate-mock`（自动备份并兼容扩展旧表头）；日常检查用 `validate --scope data`。
 - 测试请把 `KAOYAN_POLITICS_DATA_DIR` 指向隔离临时目录。
+
+## 无终端纯对话模式
+
+- 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/politics.py` 命令与照片归档，直接按上述流程完成选项辨析、依据定位与错因确认。
+- **绝不宣称已写入本地 CSV、更新重做状态或归档照片**。
+- 确认完成后，在回复末尾输出可复制的待导入记录（标准 JSONL 行或 Markdown 错题教训条），供用户后续手动导入本地台账。

@@ -13,7 +13,7 @@ Base diagnosis on first-pass durable recall, not same-session repair success.
 
 ## Steps
 
-1. Run `python scripts/review.py stats`.
+1. Run `python -B scripts/review.py stats`.
 2. Use recent `first` results marked `uncertain` or `missed`; exclude `repair` results from mastery diagnosis.
 3. Prioritize one or two dominant blind spots for a routine review. For a requested breakdown, report each supported category and its sample size. Preserve the distinction between error tags and observed errors.
 4. Give one concrete weekly drill with word count and one of the four canonical quiz types.

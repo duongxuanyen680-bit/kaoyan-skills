@@ -17,7 +17,7 @@ Requirements:
 - Use a stable cross-chapter mechanism family, not a chapter name, taxonomy label, slogan, or personality judgment.
 - State a concrete formula, theorem condition, sign relation, rank relation, or invariant.
 - Make the missed action observable on scratch paper.
-- Store the fingerprint as plain readable Math II text in `RICH_TEXT`; do not use LaTeX commands or formula delimiters.
+- Store the fingerprint as plain readable text in 本地正文摘录 / 记录文本; do not use LaTeX commands or formula delimiters.
 - Apply `linear-algebra-boundary.md` to every linear-algebra fingerprint.
 
 

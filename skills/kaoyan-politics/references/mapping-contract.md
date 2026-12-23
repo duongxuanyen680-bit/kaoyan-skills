@@ -11,8 +11,8 @@
 3. 运行：
 
 ```bash
-python -X utf8 scripts/politics.py build-map
-python -X utf8 scripts/politics.py lookup --subject 马原 --chapter 导论 --qtype 单选 --number 3
+python -B -X utf8 scripts/politics.py build-map [--source <chapter-source.csv>]
+python -B -X utf8 scripts/politics.py lookup --subject 马原 --chapter 导论 --qtype 单选 --number 3 [--format table|json]
 ```
 
 ## 约束与边界

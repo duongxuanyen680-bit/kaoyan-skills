@@ -1,6 +1,6 @@
 ---
 name: kaoyan-writing
-description: 批改并规范考研英语写作（英语一 / 英语二，Part A 应用文与 Part B 图画、图表、表格作文）习作：核对任务覆盖、事实与格式、填空语法、模板残留、句式重复、字数分段，给出估分、逐句修改建议、修改稿、带亮点说明的高分范文和下次练习重点，并纯本地 CSV 记录薄弱点。内置六套英语一高分模板与素材库，同时支持自定义模板和无模板通用批改。不处理阅读、翻译、单词（交给 kaoyan-reading / kaoyan-vocab）。
+description: 批改并规范考研英语写作（英语一 / 英语二，Part A 应用文与 Part B 图画、图表、表格作文）习作：核对任务覆盖、事实与格式、填空语法、模板残留、句式重复、字数分段，给出估分、逐句修改建议、修改稿、带亮点说明的高分范文和下次练习重点，并纯本地 CSV 记录薄弱点。内置六套英语一高分模板与素材库，同时支持自定义模板和无模板通用批改。不处理阅读、翻译、单词（交给 kaoyan-reading / kaoyan-vocab）；真题命题趋势与审题规律研究交 english-examiner。
 ---
 
 # 考研英语写作批改
@@ -36,14 +36,14 @@ description: 批改并规范考研英语写作（英语一 / 英语二，Part A 
 把习作存为 UTF-8 临时文本，在本技能目录运行：
 
 ```bash
-python -X utf8 scripts/essay_check.py <文件> --part A|B [--exam en1|en2]
+python -B -X utf8 scripts/essay_check.py <文件> --part A|B [--exam en1|en2]
 ```
 
 默认 `--exam en1`；英语二大作文传 `--exam en2`。脚本输出正文词数、各段词数、残留标签、一篇内重复的高阶结构，结果须结合原文人工复核。
 
 ## 输出与本地保存
 
-批改前可运行 `python -X utf8 scripts/records.py stats --last 5`（无记录则跳过），本篇若再犯近期高频问题，在总体评价里点明。
+批改前可运行 `python -B -X utf8 scripts/records.py stats [--exam en1|en2] --last 5`（无记录则跳过），本篇若再犯近期高频问题，在总体评价里点明。
 
 交付方式（按 [page-annotation.md](references/page-annotation.md) 版式）：
 
@@ -58,9 +58,9 @@ python -X utf8 scripts/essay_check.py <文件> --part A|B [--exam en1|en2]
 2. 确认后运行（`--score` 接受数字或 `X/Y` 形式并自动规范化）：
 
 ```bash
-python -X utf8 scripts/records.py add --year 2024 --part B --template 5 --words 176 --score 13 --issues "数据事实;句式重复" --focus "先算倍数再选句" --source "essays/2024-partB.md"
+python -B -X utf8 scripts/records.py add [--exam en1|en2] --year 2024 --part B --template 5 --words 176 --score 13 --issues "数据事实;句式重复" --focus "先算倍数再选句" --source "essays/2024-partB.md"
 ```
 
-   自拟题 `--year` 写“自拟”；无模板练习 `--template` 可写 `none`；脚本拒绝未知问题类型码和非法分数并提示重复问题。写入后回读并说明成功、跳过、失败各几项；无终端环境时仅输出可复制待导入行，不宣称已保存。
-3. 查询历史与薄弱点：`python -X utf8 scripts/records.py stats [--part A|B] [--last N]`。
+   自拟题 `--year` 写“自拟”；无模板练习 `--template` 可写 `none`；可选 `--exam en1|en2` 用于区分英语一（20 分）与英语二（15 分）Part B 记录与统计口径；脚本拒绝未知问题类型码和非法分数并提示重复问题。写入后回读并说明成功、跳过、失败各几项；无终端环境时仅输出可复制待导入行，不宣称已保存。
+3. 查询历史与薄弱点：`python -B -X utf8 scripts/records.py stats [--exam en1|en2] [--part A|B] [--last N]`。
 4. 测试脚本时请将 `KAOYAN_WRITING_DATA_DIR` 指向临时目录，不要写入真实记录。

@@ -1,6 +1,6 @@
 ---
 name: politics-examiner
-description: 分析考研政治 101 真题的概念边界、选项设计与材料设问。用于高频考点、代表错题筛选、主观题逐问论证、时政与真题对照、命题变式或年度预测。个人诊断与写入走 kaoyan-politics。
+description: 分析考研政治 101 真题的概念边界、选项设计与材料设问。用于高频考点、代表错题筛选、主观题逐问论证、时政与真题对照、命题变式或年度预测。个人诊断与选择题写入走 kaoyan-politics；主观题 34–38 模板调取与作答批改交 kaoyan-politics-essay；跨年整卷双轴研究交 kaoyan-hv-analysis。
 ---
 
 # 政治命题人思想
@@ -13,7 +13,7 @@ description: 分析考研政治 101 真题的概念边界、选项设计与材�
 - 用户给出的题面、路径和连续任务优先。用户可自带任意年份的政治真题文本、PDF 或图片直接分析，无需依赖固定目录。历次归纳的种子机制、来源及限制见 [patterns-and-sources.md](references/patterns-and-sources.md)。不要把派生总结当原题或官方答案。
 - 本 skill 的默认结果在对话中交付。用户要求生成、保存、更新时再写文件；不自动改原卷、建个人数据库或改日程。
 - 用户仅要客观考点时不读个人记录；要求“从我的错题筛选”时才读指定题集或已确认政治错题记录。缺少作答证据不妨碍分析题目价值，但不认定个人错因。
-- 高频梳理、变式、预测或高价值题筛选，读取 [selection-and-variants.md](references/selection-and-variants.md) 的相应小节；主观题读取 [subjective-answers.md](references/subjective-answers.md)。使用历年种子案例或比较历史时，再读来源地图对应条目。不因一个模式加载和执行全部模式。
+- 高频梳理、变式、预测或高价值题筛选，读取 [selection-and-variants.md](references/selection-and-variants.md) 的相应小节；高频统计前先构建临时 JSON 并运行 `python -B scripts/summarize_questions.py <临时JSON路径或->` 做去重计数与分母校验；主观题读取 [subjective-answers.md](references/subjective-answers.md)。使用历年种子案例或比较历史时，再读来源地图对应条目。不因一个模式加载和执行全部模式。
 
 ## 必须落实的分析顺序
 

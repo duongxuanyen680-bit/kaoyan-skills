@@ -1,6 +1,6 @@
 ---
 name: kaoyan-major-recite
-description: 通用的考研专业课主观题背诵与自评复习教练（适用于材料、408、机械、经管、法硕、医学、文史等任意专业课）。围绕用户自带的本地 Markdown/JSON/文本/照片原题和参考答案，安排每日定时背诵、拆解记忆难点、登记自评反馈、用间隔重复排程并追踪薄弱点。纯本地 JSON 存储，零外部软件依赖。
+description: 通用的考研专业课主观题与辨析选择题背诵及自评复习教练（适用于材料、408、机械、经管、法硕、医学、文史等任意专业课）。围绕用户自带的本地 Markdown/JSON/文本/照片原题和参考答案，安排每日定时背诵、拆解记忆难点、登记自评反馈、用间隔重复排程并追踪薄弱点。纯本地 JSON 存储，零外部软件依赖；真题命题机制与跨年趋势研究交 major-examiner。
 ---
 
 # 考研专业课背诵与复习教练
@@ -32,7 +32,13 @@ description: 通用的考研专业课主观题背诵与自评复习教练（适�
 在本技能目录下运行：
 
 ```bash
-python -X utf8 scripts/review.py --store <台账路径> --input <请求JSON或->
+python -B -X utf8 scripts/review.py [--store <台账路径>] --input <请求JSON或->
 ```
 
-默认台账路径为 `<KAOYAN_MAJOR_DATA_DIR>/recite-store.json`（未设置时默认本技能下 `data/recite-store.json`）。`inspect`、`diff` 和 `export-md` 为只读操作；正式录入与测试请用各自独立目录，测试勿触碰真实记录。
+台账路径发现顺序（与 [data-contract.md](references/data-contract.md) 一致）：`--store <路径>` → `<KAOYAN_MAJOR_DATA_DIR>/recite-store.json` → 活动 `profile.json` 的 `paths.major_store` → 本技能下 `data/recite-store.json`（显式指定 `KAOYAN_PROFILE` 无效或缺少 `paths.major_store` 时直接报错停止，绝不回退默认库）。`inspect`、`diff` 和 `export-md` 为只读操作；正式录入与测试请用各自独立目录，测试勿触碰真实记录。
+
+## 无终端纯对话模式
+
+- 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/review.py`，直接依据用户提供的原题、参考答案与历史记录完成记忆拆解、无剧透背诵提问与自评整理。
+- **绝不宣称已写入 `recite-store.json` 或更新排程状态**。
+- 回合末尾输出可复制的待导入请求 JSON（`upsert` / `feedback` 片段）或 Markdown 复习清单，并保证提问区不提前泄露参考答案，供用户后续手动导入。

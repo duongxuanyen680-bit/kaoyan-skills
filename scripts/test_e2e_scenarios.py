@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""4-scenario empty-directory E2E regression tests for kaoyan-skills.
+"""6-scenario empty-directory E2E regression tests for kaoyan-skills.
 
 Scenarios:
   1. 数一 + 英一 + 408 (active profile pointer, zero per-subject env vars)
   2. 数三 + 英二 + 经济学 (Math III prob, dual-exam scores, en2 多项对应 + writing, re-init preserves custom quotas)
   3. 不考数学的文科组合 (math disabled, vocab + politics + major weekly review)
   4. 仅安装写作和词汇 (copied standalone without other skills or presets/)
+  5. 跨卷索引隔离与增量启用科目回归 (math index exam isolation, exam switch preset refresh, incremental weekly_review sync)
+  6. Issue #3/#4/#8 完整性与看板集成回归 (math replay/collision/atomic conflict, vocab dry-run/count, strict KAOYAN_PROFILE errors, writing score validation, quota switch, dashboard wrapper)
 """
 
 from __future__ import annotations

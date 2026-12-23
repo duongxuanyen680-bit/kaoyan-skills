@@ -7,7 +7,7 @@
 将同卷照片放在 `<KAOYAN_POLITICS_DATA_DIR>/inbox/模拟题错题/<年份> <题源>/<卷次>/` 下，运行：
 
 ```bash
-python -X utf8 scripts/politics.py freeze-mock --folder "<目录>" --source-version 2027 --source 肖八 --paper-no 第1套 --date 2026-11-17
+python -B -X utf8 scripts/politics.py freeze-mock --folder "<目录>" --source-version 2027 --source 肖八 --paper-no 第1套 --date 2026-11-17
 ```
 
 脚本生成包含原始文件名、SHA-256 与唯一 `batch_id` 的冻结清单。跨卷跨年严格通过 `模拟题|年份|题源|卷次|题型|题号` 隔离，同题重拍补图与二次重做严格区分。
@@ -31,7 +31,7 @@ python -X utf8 scripts/politics.py freeze-mock --folder "<目录>" --source-vers
 全部冻结照片中的题目均已本地保存或经用户明确排除后，才运行：
 
 ```bash
-python -X utf8 scripts/politics.py archive-mock --input "<已完成清单.json>"
+python -B -X utf8 scripts/politics.py archive-mock --input "<已完成清单.json>"
 ```
 
 若原文件被改动、清单仍有 `pending` 或本地保存失败，归档会原子拒绝并回滚，绝不丢失原始照片。后来新放进同一文件夹的照片不会被误归档。

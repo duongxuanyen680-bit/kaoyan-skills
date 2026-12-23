@@ -1,6 +1,6 @@
 ---
 name: kaoyan-weekly-review
-description: 从本地各科复盘库（数学一/二/三含概率统计、英语一/二难词与阅读/完形/新题型/翻译、政治、专业课）自动按优先级与冷却规则抽题，生成独立的纯本地 Markdown 周复盘练习页与答案隔离清单，并支持批改后回写指导。科目可插拔、配额可配置，零外部软件依赖。
+description: 从本地各科复盘库（数学一/二/三含概率统计、英语一/二难词与阅读/完形/新题型/翻译、政治、专业课）自动按优先级与冷却规则抽题，生成独立的纯本地 Markdown 周复盘练习页与答案隔离清单，并支持批改后回写指导。科目可插拔、配额可配置，零外部软件依赖；离线多表浏览、筛选与检索交 kaoyan-dashboard。
 ---
 
 # 考研跨科周复盘生成器
@@ -13,13 +13,13 @@ description: 从本地各科复盘库（数学一/二/三含概率统计、英�
 
 ```bash
 # 1. 只读检查各科可用候选数（写作记录仅作状态展示，不抽入周练卷）
-python -B scripts/weekly_review.py inspect-local [--config <profile.json>]
+python -B scripts/weekly_review.py inspect-local [--config <profile.json>] [--format text|json]
 
-# 2. 预览抽题计划（不落盘练习页）
-python -B scripts/weekly_review.py plan [--config <profile.json>]
+# 2. 预览抽题计划（不落盘练习页，可导出计划 JSON）
+python -B scripts/weekly_review.py plan [--config <profile.json>] [--format json|text] [--output <plan.json>]
 
-# 3. 生成周练 Markdown + manifest JSON
-python -B scripts/weekly_review.py build [--config <profile.json>] --output-dir <输出目录>
+# 3. 生成周练 Markdown + manifest JSON（可用 --plan 复用已生成计划）
+python -B scripts/weekly_review.py build [--config <profile.json>] [--plan <plan.json>] --output-dir <输出目录>
 
 # 4. 校验答案隔离与数量一致
 python -B scripts/weekly_review.py validate --manifest <manifest.json> --page <weekly-review.md>
@@ -28,7 +28,9 @@ python -B scripts/weekly_review.py validate --manifest <manifest.json> --page <w
 python -B scripts/weekly_review.py self-test
 ```
 
-配置发现顺序：`--config <path>` → 环境变量 `KAOYAN_PROFILE` → 当前目录 `./profile.json` → 活动配置指针（`KAOYAN_PROFILE_POINTER` 或 `~/.config/kaoyan-skills/active-profile.json`）；显式指定 `--config` 或 `KAOYAN_PROFILE` 无效时直接报错停止，绝不回退默认库。单科路径可由 CLI 参数或 `KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR` 覆盖。
+常用 CLI 覆盖参数（适用于 `inspect-local` / `plan` / `build`）：`--math-dir`、`--vocab-dir`、`--reading-dir`、`--writing-dir`、`--politics-dir`、`--major-store`、`--output-dir`、`--quotas '<JSON>'`、`--cooldown-days <N>`、`--filter-current-exam`、`--now YYYY-MM-DD`。
+
+配置发现顺序：`--config <path>` → 环境变量 `KAOYAN_PROFILE` → 当前目录 `./profile.json` → 活动配置指针（`KAOYAN_PROFILE_POINTER` 或 `~/.config/kaoyan-skills/active-profile.json`）；显式指定 `--config` 或 `KAOYAN_PROFILE` 无效时直接报错停止，绝不回退默认库。单科路径可由上述 CLI 参数或 `KAOYAN_MATH_DATA_DIR`、`KAOYAN_VOCAB_DATA_DIR`、`KAOYAN_READING_DATA_DIR`、`KAOYAN_WRITING_DATA_DIR`、`KAOYAN_POLITICS_DATA_DIR`、`KAOYAN_MAJOR_DATA_DIR` 覆盖。
 
 ## 选题与答案隔离规则
 
@@ -43,3 +45,9 @@ python -B scripts/weekly_review.py self-test
 
 - 批改阶段只批用户实际提交的作答，不改动原周练文件。
 - 需要把周练结果写回各科库时，按 [分科写回契约](references/writeback-contract.md) 展示精确变更预览，**取得用户明确确认后**再调用各姊妹技能自己的本地脚本执行；缺少某姊妹技能时，仅交付可独立完成的批改反馈并说明未写回的科目，绝不直接手改原始 CSV/JSON。
+
+## 无终端纯对话模式
+
+- 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/weekly_review.py`，请用户直接粘贴各科待复习错题/词表或导出清单。
+- **绝不宣称已生成本地周练文件、写冷却记录或回写各科台账**。
+- 直接在对话中按同样防剧透规则输出纯题干版周练试卷（绝不夹带答案与推导），并在批改后于回复末尾输出各科可复制的待导入 Markdown / CSV / JSONL 记录。

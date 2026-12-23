@@ -31,18 +31,18 @@ validate 是 gate 的别名。`local_store.py --manifest` 会加 `.store.lock` �
 ## batch.json
 顶层：
 ```json
-{"protocol":"kaoyan-math-review-bundle-v3","batch_id":"本批内部标识","questions":[],"summaries":[],"transfers":[]}
+{"protocol":"kaoyan-math-review-bundle-v3","batch_id":"本批内部标识","exam":"数学二","questions":[],"summaries":[],"transfers":[]}
 ```
-可仅含 questions、仅 summaries、或 questions + transfers；普通正确新题 write=false 仍可作迁移证据。
+可仅含 questions、仅 summaries、或 questions + transfers；顶层 `exam` 可选（`数学一`／`数学二`／`数学三`／`数学`，作为批内各题省略 `exam` 时的默认值）；普通正确新题 write=false 仍可作迁移证据。
 
 每个 question：
-- key、title、module（高等数学／线性代数／概率论与数理统计）、chapter、stem、feedback、old_cause_change、next_action。
+- key、title、exam（可选，合法值 `数学一`／`数学二`／`数学三`／`数学`，省略时继承 `batch.exam`，新建未提供时默认 `数学`；既有行已有显式卷种时，不同卷种或回退为 `数学` 会被拦截）、module（高等数学／线性代数／概率论与数理统计）、chapter、stem、feedback、old_cause_change、next_action。
 - write：是否拟保存该题；source：page_id、page_title、question_label、url（支持本地相对/绝对路径或 HTTP(S) URL，禁止空白以及 `javascript:` / `data:`）。未映射时 write=false，可先反馈。保存前主智能体必须实读来源，确认唯一题目；程序按相同规范计算稳定标识。
-- observation：attempt_at（北京日期 YYYY-MM-DD，不记具体时刻）、outcome（独立做对／提示后做对／蒙对／做错／卡住／证据不足／未提交）、no_hints、key_steps_complete、verified（三者布尔）、evidence（具体作答依据）。日期未知时采用首次确认本次作答的日期，不冒称真实做题日期；重试和同次补充必须保留该值。
+- observation：attempt_at（本地日期 YYYY-MM-DD，按 `profile.json` 时区，不记具体时刻）、outcome（独立做对／提示后做对／蒙对／做错／卡住／证据不足／未提交）、no_hints、key_steps_complete、verified（三者布尔）、evidence（具体作答依据）。日期未知时采用首次确认本次作答的日期，不冒称真实做题日期；重试和同次补充必须保留该值。
 - prior_attempts：从实时原题历史提取的 observation 列表，每次逻辑作答只出现一次。旧记录不能证明无提示和完整过程时不计为独立过关。history_complete 表示全部相关历史已读，不能因缺字段省略一次失败。历史传输验证不作为原题重做插入列表。
 - event：new 或 correction。correction 必须保留原 attempt_at，prior_attempts 包含被更正原观察，old_entry 是该次完整、确认归本 skill 管理的原正文段。new 必须是新作答；不确定是补充还是重做时先问一句，不用文件名变化猜测。
 - unresolved_causes：当前所有未解决机制清单，不能只核对 F1 忽略其他历史机制。mastery：主智能体评估的 B／C／D 值，本次卡住只能 C／D；程序只在完整历史、不同日期最近两次独立过关且无剩余机制时自动升 A。
-- deep_dive：错题深讲正文（report-template.md），新建错题行必填；二刷仍错／卡住而旧行无深讲时也传。只能用 #### 或加粗作小标题，经可见内容与公式校验后追加在作答记录的“深讲”下。
+- deep_dive / remove_deep_dive：`deep_dive` 为错题深讲正文（report-template.md），新建错题行必填；二刷仍错／卡住而旧行无深讲时也传；只能用 #### 或加粗作小标题，经可见内容与公式校验后追加在作答记录的“深讲”下。`remove_deep_dive`（可选布尔值）仅允许在 `event="correction"` 且 `old_entry` 已有深讲时设为 `true` 以移除该深讲，不可与 `deep_dive` 同时传入。
 - diagnosis：可选，恰含 错误类型、深层错因、核心诊断、错因机制指纹；沿用合法枚举与 F1／可选 F2 语法，diagnosis_confirmed=true。正确二刷不传 diagnosis，保留旧分类；新错因才更新。新入库题必须有确认诊断。
 - recurrence：可省略／null。指定时 history 包含 coverage_complete=true、reason、references（已确认旧题链接列表）；首次出现另要求 potential_matches_resolved=true。原题重做不传“已通过新题验证”，该值只能走 transfers。检索不足时省略，保留旧状态；若旧状态为已通过新题验证但本次失败，必须先完成其复发判定才能保存该题。
 - summary_page_id：可选，必须是本批指定更新的归纳页；若提供，在归纳页成功回读后才能执行关联记录更新，否则保留旧最近报告。
@@ -56,7 +56,7 @@ old_evidence、relation_action、new_evidence、feedback 是具体证据和自�
 验证更正用 old_entry 锁定完整受管验证段；若否定既往已通过结论，不能用部分验证分支保留旧 A，必须先作为显式纠正重新评估该旧题，不能静默降级或保留错误结论。
 
 ## summaries
-每项 page_id、kind（paper／cross_year）、user_designated=true、body（归纳正文，无 H1/H2；可用 H3）、coverage_note（可见覆盖说明）、source_refs（链接列表）。
+每项 page_id、kind（paper／cross_year）、exam（可选，`数学一`／`数学二`／`数学三`／`数学`，决定受管标题 `## {卷种}真题归纳` 或 `## {卷种}跨年归纳`；省略时由覆盖说明推断，缺省为 `数学`）、user_designated=true、body（归纳正文，无 H1/H2；可用 H3）、coverage_note（可见覆盖说明）、source_refs（链接列表）。
 covered_questions、submitted_questions、personal_questions 是年份卷别+题号的唯一列表，个人诊断 ⊆ 已提交 ⊆ 覆盖。
 complete_paper 默认 false；为 true 时需 inventory_verified=true 且 expected_questions 与 covered_questions 精确相同。exact_score 可省略；指定时须 scoring_basis。
 old_entry 是完整已确认 skill 受管区，首次追加用空字符串。后续提交应是合并后的完整归纳，不是仅新增题的片段；保留未更新题和用户内容。来源和覆盖对应正文仍需主智能体核对，校验器不能从任意自然语言证明语义正确。

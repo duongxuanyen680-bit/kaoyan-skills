@@ -4,8 +4,8 @@ Use this state machine for daily due-word review and exact date-batch review. Th
 
 ## Resolve and select
 
-- Daily review: run `python scripts/review.py select --daily --count 0 --due-only --format tsv` (explicit `--count 0` returns every matching due word; omitting `--count` uses `defaults.vocab_batch_size` from `profile.json`).
-- Date batch: resolve the local date and run `python scripts/review.py select --count 0 --added-date YYYY-MM-DD --format tsv`.
+- Daily review: run `python -B scripts/review.py select --daily --count 0 --due-only --format tsv` (explicit `--count 0` returns every matching due word; omitting `--count` uses `defaults.vocab_batch_size` from `profile.json`).
+- Date batch: resolve the local date and run `python -B scripts/review.py select --count 0 --added-date YYYY-MM-DD --format tsv`.
 - The TSV fields `word, meaning, level, error_types` usually suffice for routing. Use a focused CSV lookup or `--format json` when an example, source, collocation or exact review state changes the assessment. Keep selection fields hidden during the quiz.
 - Keep exact date batches separate from due, updated, or unprocessed words. Report an empty selection instead of substituting another batch.
 - For daily review, include every due word. Risk ranking controls the order only. Split any total into consecutive 10-word first-pass batches, so 35 words become `10 + 10 + 10 + 5`.
@@ -28,7 +28,7 @@ Fix the selected list and session ID. Track target count, first-pass position, t
 
 ## Grade commands and interrupted writes
 
-Use `python -X utf8 scripts/review.py grade-batch --input <batch.jsonl>` after each answered batch, before continuing. One UTF-8 JSON object per word:
+Use `python -B -X utf8 scripts/review.py grade-batch --input <batch.jsonl>` after each answered batch, before continuing. One UTF-8 JSON object per word:
 
 ```json
 {"word":"example","result":"uncertain","session_id":"vocab-YYYYMMDD-01","phase":"first","quiz_type":"meaning","answer":"例子？","expected":"例子；实例","error_type":"一词多义"}
