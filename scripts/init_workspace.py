@@ -10,24 +10,208 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import json
 import os
+import re
 import subprocess
 import sys
+import tempfile
+import time
+from datetime import date, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
 ALL_SUBJECTS = ["math", "vocab", "reading", "writing", "politics", "major"]
 
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+VALID_MATH_EXAMS = {"数学一", "数学二", "数学三"}
 EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+# >>> SHARED: resolve_tz >>>
+_FIXED_TZ_OFFSETS: dict[str, int] = {
+    "UTC": 0,
+    "GMT": 0,
+    "Etc/UTC": 0,
+    "Etc/GMT": 0,
+    "Asia/Shanghai": 8,
+    "Asia/Chongqing": 8,
+    "Asia/Hong_Kong": 8,
+    "Asia/Taipei": 8,
+    "Asia/Singapore": 8,
+    "Asia/Macau": 8,
+    "Asia/Tokyo": 9,
+    "Asia/Seoul": 9,
+    "CST": 8,
+    "Pacific/Kiritimati": 14,
+}
+
+
+def _resolve_tz(tz_name: str):
+    tz_clean = (tz_name or "").strip()
+    if not tz_clean:
+        return None
+    try:
+        return ZoneInfo(tz_clean)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        pass
+    if tz_clean in _FIXED_TZ_OFFSETS:
+        return timezone(timedelta(hours=_FIXED_TZ_OFFSETS[tz_clean]))
+    m = re.fullmatch(r"Etc/GMT([+-])(\d{1,2})", tz_clean)
+    if m:
+        sign = -1 if m.group(1) == "+" else 1
+        hours = int(m.group(2))
+        if hours < 24:
+            return timezone(timedelta(hours=sign * hours))
+        return None
+    m = re.fullmatch(r"(?:UTC|GMT)?([+-])(\d{1,2})(?::?(\d{2}))?", tz_clean, re.I)
+    if m:
+        sign = 1 if m.group(1) == "+" else -1
+        hours = int(m.group(2))
+        mins = int(m.group(3) or "0")
+        total_min = hours * 60 + mins
+        if mins < 60 and total_min < 24 * 60:
+            return timezone(timedelta(minutes=sign * total_min))
+        return None
+    return None
+# <<< SHARED: resolve_tz <<<
+
+# >>> SHARED: file_lock_atomic >>>
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(0x1000, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return code.value == 259
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _read_lock_pid(lock_path: Path) -> int | None:
+    try:
+        raw = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict) and isinstance(obj.get("pid"), int) and not isinstance(obj.get("pid"), bool):
+            return obj["pid"]
+    except (ValueError, json.JSONDecodeError):
+        pass
+    first = raw.splitlines()[0].strip()
+    if first.isdigit():
+        return int(first)
+    return None
+
+
+def _try_reclaim_stale_lock(lock_path: Path, stale_seconds: float) -> bool:
+    pid = _read_lock_pid(lock_path)
+    if pid is not None and pid != os.getpid() and not _pid_is_alive(pid):
+        try:
+            lock_path.unlink(missing_ok=True)
+            return True
+        except OSError:
+            return False
+    if pid is None:
+        try:
+            age = time.time() - lock_path.stat().st_mtime
+        except OSError:
+            return True
+        if age >= stale_seconds:
+            try:
+                lock_path.unlink(missing_ok=True)
+                return True
+            except OSError:
+                return False
+    return False
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path, *, timeout: float = 5.0, stale_seconds: float = 120.0):
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout
+    fd: int | None = None
+    while True:
+        try:
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            break
+        except (FileExistsError, PermissionError):
+            if _try_reclaim_stale_lock(lock_path, stale_seconds):
+                continue
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"无法获取写锁：{lock_path}（请确认无其他进程正在写入）")
+            time.sleep(0.05)
+    try:
+        payload = json.dumps({"pid": os.getpid(), "created": round(time.time(), 3)}) + "\n"
+        os.write(fd, payload.encode("utf-8"))
+        os.close(fd)
+        fd = None
+        yield
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+# <<< SHARED: file_lock_atomic <<<
 
 
 def run_init(script: Path, env: dict[str, str], args: list[str] | None = None) -> None:
-    merged = os.environ.copy()
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("KAOYAN_") and k != "WRITING_DATA_DIR"
+    }
     merged["PYTHONUTF8"] = "1"
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
     merged.update(env)
     cmd = [sys.executable, "-B", "-X", "utf8", str(script), *(args or ["init"])]
     proc = subprocess.run(cmd, env=merged, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -39,11 +223,21 @@ def _deep_merge_defaults(existing: dict[str, Any], defaults: dict[str, Any]) -> 
     """Preserve user-customized values while filling missing keys from defaults."""
     out = dict(existing)
     for k, v in defaults.items():
-        if k not in out:
+        if k not in out or out[k] is None:
             out[k] = v
         elif isinstance(out[k], dict) and isinstance(v, dict):
             out[k] = _deep_merge_defaults(out[k], v)
     return out
+
+
+def _ensure_dict_section(container: dict[str, Any], key: str) -> dict[str, Any]:
+    val = container.get(key)
+    if val is None:
+        val = {}
+        container[key] = val
+    if not isinstance(val, dict):
+        raise SystemExit(f"错误：已有 profile.json 中 {key} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+    return val
 
 
 def _auto_presets(math_exam: str | None, english_exam: str | None, school: str, major_name: str, ws: Path) -> dict[str, str | None]:
@@ -54,7 +248,7 @@ def _auto_presets(math_exam: str | None, english_exam: str | None, school: str, 
         try:
             return os.path.relpath(target, ws).replace("\\", "/")
         except ValueError:
-            return str(target)
+            return target.as_posix()
 
     presets: dict[str, str | None] = {
         "math_index": rel_if_exists("presets/math/math2-2009-2025/question-index-2009-2025.csv") if math_exam == "数学二" else None,
@@ -84,7 +278,7 @@ def _refresh_preset_field(
     known_auto_rels: list[str],
     reason: str,
 ) -> None:
-    presets = merged.setdefault("presets", {})
+    presets = _ensure_dict_section(merged, "presets")
     old = presets.get(key)
     if not old or any(_is_repo_auto_preset(old, ws, rel) for rel in known_auto_rels):
         presets[key] = new_val
@@ -96,8 +290,22 @@ def _write_active_pointer(profile_path: Path) -> Path:
     env_ptr = os.environ.get("KAOYAN_PROFILE_POINTER")
     ptr = Path(env_ptr).expanduser() if env_ptr else Path.home() / ".config/kaoyan-skills/active-profile.json"
     ptr.parent.mkdir(parents=True, exist_ok=True)
-    ptr.write_text(json.dumps({"profile_path": str(profile_path.resolve())}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    lock_path = ptr.with_suffix(ptr.suffix + ".lock")
+    with _file_lock(lock_path, timeout=5.0):
+        _atomic_write_text(
+            ptr,
+            json.dumps({"profile_path": str(profile_path.resolve())}, ensure_ascii=False, indent=2) + "\n",
+        )
     return ptr
+
+
+def _resolve_ws_target(ws: Path, existing_paths: dict[str, Any], key: str, default_rel: str) -> tuple[Path, str]:
+    custom = existing_paths.get(key)
+    if isinstance(custom, str) and custom.strip():
+        raw = Path(custom.strip()).expanduser()
+        target = raw.resolve() if raw.is_absolute() else (ws / raw).resolve()
+        return target, custom.strip()
+    return (ws / default_rel).resolve(), default_rel
 
 
 def main() -> int:
@@ -123,87 +331,129 @@ def main() -> int:
     args = ap.parse_args()
 
     ws = Path(args.dir).expanduser().resolve()
+    try:
+        ws.relative_to(REPO_ROOT.resolve())
+        print(f"[WARN] 目标数据目录 {ws} 位于仓库内部；建议放到仓库之外以免 git 操作误伤个人数据。")
+    except ValueError:
+        pass
     ws.mkdir(parents=True, exist_ok=True)
     cfg_path = ws / "profile.json"
+    has_existing = cfg_path.is_file()
     existing: dict[str, Any] = {}
-    if cfg_path.is_file():
-        existing = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+    if has_existing:
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"错误：已有 profile.json 无法解析：{cfg_path}（{exc}）") from exc
+        if not isinstance(loaded, dict) or not loaded:
+            raise SystemExit(f"错误：已有 profile.json 必须是非空 JSON 对象：{cfg_path}")
+        for sec in ("paths", "presets", "exam_profile", "defaults", "weekly_review", "dashboard", "integrations"):
+            val = loaded.get(sec)
+            if val is not None and not isinstance(val, dict):
+                raise SystemExit(f"错误：已有 profile.json 中 {sec} 字段必须是 JSON 对象，当前为 {type(val).__name__}")
+        if loaded.get("enabled_subjects") is not None and not isinstance(loaded.get("enabled_subjects"), list):
+            raise SystemExit(f"错误：已有 profile.json 中 enabled_subjects 字段必须是列表")
+        existing = loaded
 
     if args.subjects is None:
-        if existing:
+        if has_existing:
             prev_subjects = [s for s in (existing.get("enabled_subjects") or []) if s in ALL_SUBJECTS]
             subjects = list(prev_subjects)
         else:
             subjects = list(ALL_SUBJECTS)
     else:
         req_subjects = [s.strip() for s in args.subjects.split(",") if s.strip()]
+        if not req_subjects:
+            ap.error("--subjects 不能为空；请至少指定一个科目（math,vocab,reading,writing,politics,major）")
         unknown = [s for s in req_subjects if s not in ALL_SUBJECTS]
         if unknown:
             ap.error(f"Unknown subject(s): {', '.join(unknown)}")
-        if existing:
+        if has_existing:
             prev_subjects = [s for s in (existing.get("enabled_subjects") or []) if s in ALL_SUBJECTS]
             subjects = list(dict.fromkeys(prev_subjects + [s for s in req_subjects if s not in prev_subjects]))
         else:
-            subjects = req_subjects
+            subjects = list(dict.fromkeys(req_subjects))
 
-    math_exam = MATH_EXAM_ALIASES.get(args.math_exam.strip(), args.math_exam.strip()) if args.math_exam else None
-    english_exam = EN_EXAM_ALIASES.get(args.english_exam.strip(), args.english_exam.strip()) if args.english_exam else None
-    if english_exam and english_exam not in {"en1", "en2"}:
-        ap.error("--english-exam must be en1/en2/英语一/英语二")
+    math_exam: str | None = None
+    if args.math_exam is not None:
+        raw_math = args.math_exam.strip()
+        math_exam = MATH_EXAM_ALIASES.get(raw_math, raw_math)
+        if math_exam not in VALID_MATH_EXAMS:
+            ap.error("--math-exam 必须是 数学一 / 数学二 / 数学三（或别名 数一 / 数二 / 数三）")
+        if "math" not in subjects:
+            ap.error("--math-exam 仅在启用 math 科目时可用；如需启用请同时传入 --subjects math")
+
+    english_exam: str | None = None
+    if args.english_exam is not None:
+        raw_en = args.english_exam.strip()
+        english_exam = EN_EXAM_ALIASES.get(raw_en, raw_en)
+        if english_exam not in {"en1", "en2"}:
+            ap.error("--english-exam must be en1/en2/英语一/英语二")
+
+    exam_date_clean: str | None = None
     if args.exam_date is not None:
-        from datetime import date as _dt_date
-        try:
-            _dt_date.fromisoformat(args.exam_date.strip()[:10])
-        except ValueError:
+        raw_ed = args.exam_date.strip()
+        if not ISO_DATE_RE.fullmatch(raw_ed):
             ap.error("--exam-date must be YYYY-MM-DD")
+        try:
+            date.fromisoformat(raw_ed)
+        except ValueError:
+            ap.error("--exam-date must be a valid YYYY-MM-DD date")
+        exam_date_clean = raw_ed
 
-    data = ws / "data"
-    weekly_out = ws / "weekly-reviews"
+    if args.target_year is not None and not (2020 <= args.target_year <= 2099):
+        ap.error("--target-year must be between 2020 and 2099")
+
+    if args.timezone is not None:
+        if _resolve_tz(args.timezone) is None:
+            ap.error(f"--timezone 无法解析：{args.timezone!r}")
+
+    existing_paths = dict(existing.get("paths") or {}) if has_existing else {}
+    weekly_out, weekly_rel = _resolve_ws_target(ws, existing_paths, "weekly_output_dir", "./weekly-reviews")
     weekly_out.mkdir(parents=True, exist_ok=True)
-
-    paths: dict[str, str] = {"weekly_output_dir": "./weekly-reviews"}
+    paths: dict[str, str] = {"weekly_output_dir": weekly_rel}
 
     if "math" in subjects:
-        md = data / "math"
+        md, md_rel = _resolve_ws_target(ws, existing_paths, "math_dir", "./data/math")
         for sub in ("错题", "题干", "报告", "来源页"):
             (md / "正文" / sub).mkdir(parents=True, exist_ok=True)
         snap = md / "记录快照.json"
         if not snap.exists():
-            snap.write_text(json.dumps({"scope": "local-only", "tables": []}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        paths["math_dir"] = "./data/math"
+            _atomic_write_text(snap, json.dumps({"scope": "local-only", "tables": []}, ensure_ascii=False, indent=2) + "\n")
+        paths["math_dir"] = md_rel
 
     if "vocab" in subjects:
-        vd = data / "vocab"
+        vd, vd_rel = _resolve_ws_target(ws, existing_paths, "vocab_dir", "./data/vocab")
         vd.mkdir(parents=True, exist_ok=True)
         run_init(SKILLS_DIR / "kaoyan-vocab/scripts/review.py", {"KAOYAN_VOCAB_DATA_DIR": str(vd), "KAOYAN_PROFILE_POINTER": str(ws / ".no-ptr")})
-        paths["vocab_dir"] = "./data/vocab"
+        paths["vocab_dir"] = vd_rel
 
     if "reading" in subjects:
-        rd = data / "reading"
+        rd, rd_rel = _resolve_ws_target(ws, existing_paths, "reading_dir", "./data/reading")
         rd.mkdir(parents=True, exist_ok=True)
         run_init(SKILLS_DIR / "kaoyan-reading/scripts/stats.py", {"KAOYAN_READING_DATA_DIR": str(rd), "KAOYAN_PROFILE_POINTER": str(ws / ".no-ptr")})
-        paths["reading_dir"] = "./data/reading"
+        paths["reading_dir"] = rd_rel
 
     if "writing" in subjects:
-        wd = data / "writing"
+        wd, wd_rel = _resolve_ws_target(ws, existing_paths, "writing_dir", "./data/writing")
         wd.mkdir(parents=True, exist_ok=True)
         rec = wd / "records.csv"
         if not rec.exists():
-            rec.write_text("date,year,part,template,words,score,issues,focus,note,source\n", encoding="utf-8")
-        paths["writing_dir"] = "./data/writing"
+            _atomic_write_text(rec, "date,year,part,template,words,score,issues,focus,note,source\n")
+        paths["writing_dir"] = wd_rel
 
     if "politics" in subjects:
-        pd = data / "politics"
+        pd, pd_rel = _resolve_ws_target(ws, existing_paths, "politics_dir", "./data/politics")
         pd.mkdir(parents=True, exist_ok=True)
         run_init(SKILLS_DIR / "kaoyan-politics/scripts/politics.py", {"KAOYAN_POLITICS_DATA_DIR": str(pd), "KAOYAN_PROFILE_POINTER": str(ws / ".no-ptr")})
-        paths["politics_dir"] = "./data/politics"
+        paths["politics_dir"] = pd_rel
 
     if "major" in subjects:
-        jd = data / "major"
-        jd.mkdir(parents=True, exist_ok=True)
-        store = jd / "recite-store.json"
+        store, store_rel = _resolve_ws_target(ws, existing_paths, "major_store", "./data/major/recite-store.json")
+        store.parent.mkdir(parents=True, exist_ok=True)
         if not store.exists():
-            store.write_text(
+            _atomic_write_text(
+                store,
                 json.dumps(
                     {
                         "schema": 1,
@@ -220,16 +470,15 @@ def main() -> int:
                     indent=2,
                 )
                 + "\n",
-                encoding="utf-8",
             )
-        paths["major_store"] = "./data/major/recite-store.json"
+        paths["major_store"] = store_rel
 
     default_math_q2 = {"高等数学": 5, "线性代数": 5}
     default_math_q13 = {"高等数学": 4, "线性代数": 3, "概率论与数理统计": 3}
     default_target_year = 2027
     default_timezone = "Asia/Shanghai"
     effective_target_year = args.target_year if args.target_year is not None else default_target_year
-    effective_timezone = args.timezone if args.timezone is not None else default_timezone
+    effective_timezone = args.timezone.strip() if args.timezone is not None else default_timezone
 
     if "math" not in subjects:
         math_modules: dict[str, int] = {}
@@ -283,15 +532,13 @@ def main() -> int:
         "anki": {"enabled": False, "mode": "export", "subjects": [], "target_ref": ""},
     }
 
-    if args.exam_date is not None:
-        base_profile["exam_profile"]["exam_date"] = args.exam_date.strip()[:10]
+    if exam_date_clean is not None:
+        base_profile["exam_profile"]["exam_date"] = exam_date_clean
     if args.with_dashboard:
         base_profile["dashboard"] = dashboard_defaults
         base_profile["integrations"] = integrations_defaults
 
-    if existing:
-        # Preserve existing customized quotas, paths, defaults, presets, and exam_profile fields;
-        # sync newly added subjects into default weekly_review.enabled_modules and refresh auto-bound presets on exam switch.
+    if has_existing:
         prev_subjects = list(existing.get("enabled_subjects") or [])
         newly_added = [s for s in subjects if s not in prev_subjects]
         old_math_modules = ((existing.get("weekly_review") or {}).get("quotas") or {}).get("math_modules")
@@ -299,7 +546,7 @@ def main() -> int:
         merged = _deep_merge_defaults(existing, base_profile)
         merged["enabled_subjects"] = list(dict.fromkeys(prev_subjects + newly_added))
 
-        wr = merged.setdefault("weekly_review", {})
+        wr = _ensure_dict_section(merged, "weekly_review")
         if not isinstance(wr.get("enabled_modules"), list):
             wr["enabled_modules"] = [s for s in prev_subjects if s != "writing"]
         for s in newly_added:
@@ -309,7 +556,7 @@ def main() -> int:
         if manually_disabled:
             print(f"[NOTE] 保留 weekly_review.enabled_modules 中手动停用的科目：{','.join(manually_disabled)}")
 
-        ep = merged.setdefault("exam_profile", {})
+        ep = _ensure_dict_section(merged, "exam_profile")
         if args.math_exam is not None:
             ep["math"] = math_exam
         if args.english_exam is not None:
@@ -320,16 +567,16 @@ def main() -> int:
             ep["school"] = args.school
         if args.target_year is not None:
             ep["target_year"] = args.target_year
-        if args.exam_date is not None:
-            ep["exam_date"] = args.exam_date.strip()[:10]
+        if exam_date_clean is not None:
+            ep["exam_date"] = exam_date_clean
         if args.timezone is not None:
-            merged["timezone"] = args.timezone
+            merged["timezone"] = args.timezone.strip()
         if args.with_dashboard:
             merged["dashboard"] = _deep_merge_defaults(merged.get("dashboard") or {}, dashboard_defaults)
             merged["integrations"] = _deep_merge_defaults(merged.get("integrations") or {}, integrations_defaults)
 
         new_auto = _auto_presets(ep.get("math"), ep.get("english"), str(ep.get("school") or ""), str(ep.get("major_name") or ""), ws)
-        quotas = wr.setdefault("quotas", {})
+        quotas = _ensure_dict_section(wr, "quotas")
         if args.math_exam is not None:
             _refresh_preset_field(
                 merged, ws, "math_index", new_auto["math_index"],
@@ -367,7 +614,7 @@ def main() -> int:
     else:
         cfg = base_profile
 
-    cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(cfg_path, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
 
     ptr_msg = ""
     if args.set_default:

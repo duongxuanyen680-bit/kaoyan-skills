@@ -9,12 +9,15 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import py_compile
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,8 +28,10 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("personal macOS/Linux home path", re.compile(r"(?:/Users/|/home/)(?!<|your|example|alice|bob|user\b)[A-Za-z0-9._-]+[/\\]")),
     ("hardcoded non-system Windows drive path", re.compile(r"(?<![A-Za-z])[D-Z]:[/\\]+[^\s`'\")]+", re.I)),
     ("Notion URL or protocol", re.compile(r"(?:app\.notion\.com|www\.notion\.so|notion\.so/|collection://|notion://|notion-fetch)", re.I)),
-    ("third-party source leak", re.compile(r"考研斯基|皮皮考研")),
+    ("third-party source leak", re.compile(r"考研斯基|皮皮考研|刘琦|chinakaoyan\.com|edu\.xaiu\.edu\.cn", re.I)),
     ("personal website lock-in", re.compile(r"背诵网站|研忆")),
+    ("Notion workflow remnant", re.compile(r"\bRICH_TEXT\b|数据库题目页|原文页链接|黄色背景高亮句|三个黄色句子")),
+    ("private workspace remnant", re.compile(r"本地笔记|研究报告第六节|带手写笔迹的排版\s*PDF|2010—2019合集PDF|本地只有机构答案摘录")),
     ("client-specific path", re.compile(r"(?:\.codex[/\\]|\.gemini[/\\]|openai\.yaml|\$kaoyan-)", re.I)),
     ("hyphenated UUID", re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)),
     ("stray 32-hex ID", re.compile(r"(?<![0-9a-fA-F])[0-9a-fA-F]{32}(?![0-9a-fA-F])")),
@@ -38,9 +43,11 @@ FORBIDDEN_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 TEXT_SUFFIXES = {".md", ".py", ".json", ".csv", ".yaml", ".yml", ".txt", ".toml", ".html", ".css", ".js", ".svg", ".tsv", ".jsonl"}
 LINK_RE = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)]+)\)")
 FENCE_RE = re.compile(r"```.*?```", re.S)
+FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.S)
+SCRIPT_TAG_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
 
 
-def load_local_patterns() -> list[tuple[str, re.Pattern[str]]]:
+def load_local_patterns() -> list[tuple[str, re.Pattern[str]]] :
     extra: list[tuple[str, re.Pattern[str]]] = []
     cfg = ROOT / ".verify-local-patterns.txt"
     if not cfg.is_file():
@@ -58,12 +65,10 @@ def discover_skills() -> list[str]:
 
 
 def parse_frontmatter(text: str) -> dict[str, str] | None:
-    if not text.startswith("---"):
+    m = FRONTMATTER_RE.match(text)
+    if not m:
         return None
-    parts = text.split("---", 2)
-    if len(parts) < 3:
-        return None
-    fm_lines = parts[1].splitlines()
+    fm_lines = m.group(1).splitlines()
     data: dict[str, str] = {}
     key: str | None = None
     for line in fm_lines:
@@ -80,7 +85,7 @@ def parse_frontmatter(text: str) -> dict[str, str] | None:
 
 
 def is_text_file(p: Path) -> bool:
-    return p.suffix.lower() in TEXT_SUFFIXES or p.name in {".gitignore", "LICENSE"}
+    return p.suffix.lower() in TEXT_SUFFIXES or p.name in {".gitignore", ".gitattributes", "LICENSE"}
 
 
 def _is_readme_install_hint(rel: str, label: str, line_text: str) -> bool:
@@ -88,6 +93,69 @@ def _is_readme_install_hint(rel: str, label: str, line_text: str) -> bool:
         return False
     allowed = ("~/.codex/skills/", "~/.gemini/config/skills/", "~/.gemini/antigravity/skills/", ".codex/skills/")
     return any(tok in line_text for tok in allowed)
+
+
+def _check_dashboard_js_syntax() -> list[str]:
+    tpl = SKILLS_DIR / "kaoyan-dashboard" / "assets" / "template.html"
+    if not tpl.is_file():
+        return []
+    node_bin = shutil.which("node")
+    require_node = os.environ.get("KAOYAN_REQUIRE_NODE_CHECK") == "1"
+    if not node_bin:
+        return ["JS_CHECK: node not found on PATH while KAOYAN_REQUIRE_NODE_CHECK=1"] if require_node else []
+    html_text = tpl.read_text(encoding="utf-8")
+    scripts = SCRIPT_TAG_RE.findall(html_text)
+    if not scripts:
+        return ["JS_CHECK: no <script> blocks found in skills/kaoyan-dashboard/assets/template.html"]
+    errors: list[str] = []
+    with tempfile.TemporaryDirectory() as td:
+        for idx, body in enumerate(scripts):
+            sanitized = body.replace("/*KATEX_JS*/", "").replace("<!--DATA-->", "{}")
+            if not sanitized.strip():
+                continue
+            js_file = Path(td) / f"block_{idx}.js"
+            js_file.write_text(sanitized, encoding="utf-8")
+            proc = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout).strip().splitlines()[:3]
+                errors.append(f"JS_SYNTAX: template.html script[{idx}]: {' | '.join(err)}")
+    return errors
+
+
+def _check_structured_files() -> list[str]:
+    errors: list[str] = []
+    profiles_dir = ROOT / "profiles"
+    if profiles_dir.is_dir():
+        for p in sorted(profiles_dir.glob("*.json")):
+            rel = p.relative_to(ROOT).as_posix()
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+            except json.JSONDecodeError as exc:
+                errors.append(f"JSON: invalid JSON in {rel}: {exc}")
+                continue
+            if not isinstance(obj, dict) or not str(obj.get("schema", "")).startswith("kaoyan-skills-profile"):
+                errors.append(f"JSON: {rel} missing valid kaoyan-skills-profile schema")
+    svg = ROOT / "assets" / "architecture.svg"
+    if svg.is_file():
+        try:
+            ET.fromstring(svg.read_text(encoding="utf-8"))
+        except ET.ParseError as exc:
+            errors.append(f"SVG: invalid XML in assets/architecture.svg: {exc}")
+    wf_dir = ROOT / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.glob("*.yml")):
+            rel = wf.relative_to(ROOT).as_posix()
+            text = wf.read_text(encoding="utf-8")
+            if not re.search(r"^name:\s+\S", text, re.M) or not re.search(r"^jobs:\s*$", text, re.M):
+                errors.append(f"WORKFLOW: {rel} missing top-level name: or jobs:")
+    sync_script = ROOT / "scripts" / "sync_shared.py"
+    if sync_script.is_file():
+        proc = subprocess.run([sys.executable, "-B", str(sync_script), "--check"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30)
+        if proc.returncode != 0:
+            for line in ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines():
+                if line.strip():
+                    errors.append(line.strip())
+    return errors
 
 
 def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str]:
@@ -148,14 +216,13 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
                     md_files_to_check.append(p)
 
     # Include presets/, profiles/, scripts/, .github/, root docs when running full repo check
+    self_resolved = Path(__file__).resolve()
     if full_repo:
         for p in sorted(ROOT.rglob("*")):
             if not p.is_file():
                 continue
             parts = p.relative_to(ROOT).parts
             if ".git" in parts or parts[0] == "skills":
-                continue
-            if p.resolve() == Path(__file__).resolve():
                 continue
             if p.name == ".verify-local-patterns.txt":
                 continue
@@ -179,6 +246,8 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             continue
         if p.suffix.lower() == ".py":
             py_files.append(p)
+        if p.resolve() == self_resolved:
+            continue
         for label, rx in patterns:
             for m in rx.finditer(text):
                 line_no = text.count("\n", 0, m.start()) + 1
@@ -214,14 +283,30 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             except py_compile.PyCompileError as exc:
                 errors.append(f"SYNTAX: {pf.relative_to(ROOT).as_posix()}: {exc}")
 
+    if full_repo:
+        errors.extend(_check_structured_files())
+        errors.extend(_check_dashboard_js_syntax())
+    elif selected_skills and "kaoyan-dashboard" in selected_skills:
+        errors.extend(_check_dashboard_js_syntax())
+
     return errors
 
 
-def run_cmd(label: str, cmd: list[str], env: dict[str, str] | None = None, stdin_text: str | None = None) -> tuple[bool, str]:
-    merged_env = os.environ.copy()
-    merged_env["PYTHONUTF8"] = "1"
+def _clean_kaoyan_env(env: dict[str, str] | None = None) -> dict[str, str]:
+    merged = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("KAOYAN_") and k != "WRITING_DATA_DIR"
+    }
+    merged["PYTHONUTF8"] = "1"
+    merged["PYTHONDONTWRITEBYTECODE"] = "1"
     if env:
-        merged_env.update(env)
+        merged.update(env)
+    return merged
+
+
+def run_cmd(label: str, cmd: list[str], env: dict[str, str] | None = None, stdin_text: str | None = None) -> tuple[bool, str]:
+    merged_env = _clean_kaoyan_env(env)
     proc = subprocess.run(
         cmd,
         env=merged_env,
@@ -242,19 +327,20 @@ def run_tests() -> list[str]:
     failures: list[str] = []
     py = sys.executable
 
-    unit_tests: list[tuple[str, list[str], dict[str, str] | None, str | None]] = [
-        ("kaoyan-math-review", [py, "-B", str(SKILLS_DIR / "kaoyan-math-review/scripts/test_review_bundle.py")], None, None),
-        ("kaoyan-vocab", [py, "-B", str(SKILLS_DIR / "kaoyan-vocab/scripts/test_review.py")], None, None),
-        ("kaoyan-reading", [py, "-B", str(SKILLS_DIR / "kaoyan-reading/scripts/test_stats.py")], None, None),
-        ("kaoyan-writing", [py, "-B", str(SKILLS_DIR / "kaoyan-writing/scripts/test_writing.py")], None, None),
-        ("kaoyan-politics", [py, "-B", str(SKILLS_DIR / "kaoyan-politics/scripts/test_politics.py")], None, None),
-        ("kaoyan-major-recite", [py, "-B", str(SKILLS_DIR / "kaoyan-major-recite/scripts/test_review.py")], None, None),
-    ]
-
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         iso_pointer = tmp / "active-profile.json"
         base_env = {"KAOYAN_PROFILE_POINTER": str(iso_pointer)}
+
+        unit_tests: list[tuple[str, list[str], dict[str, str] | None, str | None]] = []
+
+        for sname in discover_skills():
+            scripts_dir = SKILLS_DIR / sname / "scripts"
+            if not scripts_dir.is_dir():
+                continue
+            for tf in sorted(scripts_dir.glob("test_*.py")):
+                label = sname if tf.name == f"test_{sname}.py" else f"{sname}/{tf.stem}"
+                unit_tests.append((label, [py, "-B", str(tf)], base_env, None))
 
         unit_tests.append((
             "kaoyan-politics-essay lookup",
@@ -297,20 +383,9 @@ def run_tests() -> list[str]:
             {**base_env, "KAOYAN_WEEKLY_REVIEW_TEST_ROOT": str(weekly_tmp)},
             None,
         ))
-        unit_tests.append((
-            "kaoyan-dashboard",
-            [py, "-B", str(SKILLS_DIR / "kaoyan-dashboard/scripts/test_dashboard.py")],
-            base_env,
-            None,
-        ))
-        e2e_script = ROOT / "scripts/test_e2e_scenarios.py"
-        if e2e_script.is_file():
-            unit_tests.append((
-                "e2e scenarios (6 combos)",
-                [py, "-B", str(e2e_script)],
-                base_env,
-                None,
-            ))
+
+        for root_test in sorted((ROOT / "scripts").glob("test_*.py")):
+            unit_tests.append((root_test.stem, [py, "-B", str(root_test)], base_env, None))
 
         ws_dir = tmp / "fresh-workspace"
         init_script = ROOT / "scripts/init_workspace.py"
@@ -341,7 +416,6 @@ def run_tests() -> list[str]:
             if not ok:
                 failures.append(msg)
 
-        # Verify --offline HTML contains zero CDN references
         offline_html = tmp / "sample-offline.html"
         if offline_html.is_file():
             text = offline_html.read_text(encoding="utf-8")
