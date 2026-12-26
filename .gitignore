@@ -23,3 +23,6 @@ skills/*/data/*.jsonl
 .verify-local-patterns.txt
 .env
 .env.*
+
+# Local parallel agent audit scratch files
+.audit/*.local.tsv

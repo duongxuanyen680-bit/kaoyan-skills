@@ -24,3 +24,10 @@ python -B scripts/verify_repo.py --scope all
 ```
 
 如需在本地追加个人隐私正则检查（不提交到仓库），可在仓库根目录创建被 `.gitignore` 忽略的 `.verify-local-patterns.txt`，每行一个正则。
+
+## 多 Agent 并行协同规范
+
+- 每个并行 Agent 或独立任务使用独立 `git worktree` 与专属分支，禁止共享同一工作目录或并发改动同一个 `skills/<name>/` 目录。
+- 并行任务将决策记录写入 `.audit/<task-slug>.tsv`（固定 6 列 `ts\tphase\tdecision\twhy\tevidence\tresult`，禁止 `=`/`+`/`-`/`@` 开头），不要并发写入根目录 `decisions.tsv`、`PROGRESS.md` 或 `TASK_POOL.md`；仅在汇总合并前运行 `python -B scripts/merge_audit.py --merge` 并更新总表。
+- 修改共享块时只改唯一权威源 `scripts/shared_plumbing.py`，再执行 `python -B scripts/sync_shared.py --write` 同步至技能脚本。
+- 提交 PR 前确认 `python -B scripts/merge_audit.py --check`、`python -B scripts/sync_shared.py --check` 与 `KAOYAN_REQUIRE_NODE_CHECK=1 python -B scripts/verify_repo.py --scope all` 全部通过。
