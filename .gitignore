@@ -24,5 +24,13 @@ skills/*/data/*.jsonl
 .env
 .env.*
 
-# Local parallel agent audit scratch files
-.audit/*.local.tsv
+# Internal work files (kept locally outside GitHub)
+.audit/
+GOAL.md
+PROGRESS.md
+TASK_POOL.md
+ARCHITECTURE_DECISIONS.md
+decisions.tsv
+AGENTS.md
+HANDOFF.md
+REGRESSIONS.md

@@ -53,6 +53,20 @@ ALLOWED_EXTERNAL_IMPORTS: dict[str, set[str]] = {
 }
 VALID_SUBJECTS = {"math", "vocab", "reading", "writing", "politics", "major"}
 VALID_WEEKLY_MODULES = {"math", "vocab", "reading", "politics", "major"}
+INTERNAL_WORK_FILES = {
+    "GOAL.md",
+    "PROGRESS.md",
+    "TASK_POOL.md",
+    "ARCHITECTURE_DECISIONS.md",
+    "decisions.tsv",
+    "AGENTS.md",
+    "HANDOFF.md",
+    "REGRESSIONS.md",
+    "fix-workerd-hang-wip.diff",
+    "scripts/merge_audit.py",
+    "scripts/audit-trail.mjs",
+}
+INTERNAL_WORK_PREFIXES = (".audit/", "plan/", "handoff/", "wip-scripts/")
 
 
 def load_local_patterns() -> list[tuple[str, re.Pattern[str]]] :
@@ -261,10 +275,37 @@ def _check_structured_files() -> list[str]:
             for line in ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines():
                 if line.strip():
                     errors.append(line.strip())
-    audit_script = ROOT / "scripts" / "merge_audit.py"
-    if audit_script.is_file():
-        import merge_audit
-        errors.extend(merge_audit.check_audit_trail(ROOT))
+    return errors
+
+
+def check_internal_work_files(root: Path) -> list[str]:
+    if (root / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z"],
+                capture_output=True, timeout=30,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return [f"INTERNAL_WORK_FILE: git ls-files failed: {exc}"]
+        if proc.returncode:
+            detail = proc.stderr.decode("utf-8", errors="replace").strip()
+            return [f"INTERNAL_WORK_FILE: git ls-files failed (exit {proc.returncode}): {detail}"]
+        paths = proc.stdout.decode("utf-8", errors="surrogateescape").split("\0")
+    else:
+        paths = []
+        for directory, dirs, files in os.walk(root):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            base = Path(directory).relative_to(root)
+            paths.extend((base / name).as_posix() for name in files)
+
+    errors: list[str] = []
+    for rel in sorted(set(paths)):
+        if rel in INTERNAL_WORK_FILES or rel.startswith(INTERNAL_WORK_PREFIXES):
+            # The index still lists unstaged deletions. Keep dangling symlinks in scope.
+            path = root / rel
+            if path.exists() or path.is_symlink():
+                errors.append(f"INTERNAL_WORK_FILE: {rel}")
     return errors
 
 
@@ -273,6 +314,7 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
     patterns = FORBIDDEN_PATTERNS + load_local_patterns()
 
     # 1. Cleanliness
+    errors.extend(check_internal_work_files(ROOT))
     for p in ROOT.rglob("__pycache__"):
         errors.append(f"CLEANLINESS: __pycache__ found: {p.relative_to(ROOT)}")
     for p in ROOT.rglob("*"):
