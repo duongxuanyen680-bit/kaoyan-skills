@@ -1,0 +1,22 @@
+# ARCHITECTURE_DECISIONS · kaoyan-skills
+
+## ADR-001：通过 `scripts/shared_plumbing.py` + `scripts/sync_shared.py` 维持单技能零导入独立性
+
+- **状态**：已采纳
+- **背景**：仓库包含 15 个技能目录，用户可任意复制单个 `skills/<name>/` 到仓库外独立使用，且脚本承诺零第三方依赖（仅 Python 3.10+ 标准库）。如果抽取公共运行时包，会导致单技能拷贝失效。
+- **决策**：继续以 `scripts/shared_plumbing.py` 作为跨技能基础设施的唯一权威源码，通过 `scripts/sync_shared.py --write` 同步到带 `# >>> SHARED: <name> >>>` 标记的目标区域，并用 `--check` 和未标记重复函数守卫防止漂移。
+- **后果**：单技能目录保持 100% 独立可运行；代偿成本是受控的同步代码段，由自动化工具和 AST 隔离门禁保障一致性。
+
+## ADR-002：保持 `kaoyan-dashboard/assets/template.html` 单文件离线架构
+
+- **状态**：已采纳
+- **背景**：`kaoyan-dashboard` 的核心卖点是零 CDN、零 Node 构建依赖、双击即开的单文件 HTML（内联 KaTeX 0.19.0）。
+- **决策**：不将 `template.html` 拆分为多文件外部 JS/CSS 构建流水线，仅在文件内部清理重复常量、硬编码映射与冗余 DOM 操作，并补充静态占位符与 `VIEWS` 契约校验。
+- **后果**：构建器保持简单直接，单文件离线分发契约不受破坏。
+
+## ADR-003：分离周练冷却计数资格与看板防剧透练习预览，但共享同一套校验实现
+
+- **状态**：已采纳
+- **背景**：审计发现 `skills/kaoyan-weekly-review/scripts/weekly_review.py` 与 `skills/kaoyan-dashboard/scripts/dashboard_core/adapters.py` 各自维护了一套反剧透正则、清单校验和冷却逻辑，且已经出现四类实质性漂移：正则数量不一致（9 vs 4）、看板未对 `正文/题干/*.md` 做反剧透检查、看板在题干含 `### 1.` 子标题时会误判、双方对孤儿清单与学生批注后 `.md` 的冷却口径相反。
+- **决策**：统一反剧透正则、正文归一化、锚点有界提取、UID 归一化与清单/卷页校验为单一共享实现。冷却计数对齐 `weekly_review.py`（排除孤儿清单；结构合法且配对 `.md` 含答案分隔符的非计划卷即使被学生批注也计入冷却与活跃度）；同时看板的 `practice_items` 练习预览仍严格要求整卷通过无剧透校验，绝不把剧透内容放进练习视图。
+- **后果**：两端对同一份周练目录给出一致的冷却与活跃度结论，同时保持防剧透底线。

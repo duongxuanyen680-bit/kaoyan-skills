@@ -1,0 +1,2 @@
+ts	phase	decision	why	evidence	result
+2026-12-26T01:28:00Z	frame	initialized governance files and confirmed baseline on 7acc854	need persistent goal, ADR, task pool, and audit trail before multi-wave refactoring	commit 7acc854, scripts/verify_repo.py	baseline green (15 skills static + all unit + 6 E2E scenarios)
