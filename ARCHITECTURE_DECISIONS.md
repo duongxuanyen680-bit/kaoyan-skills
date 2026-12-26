@@ -20,3 +20,11 @@
 - **背景**：审计发现 `skills/kaoyan-weekly-review/scripts/weekly_review.py` 与 `skills/kaoyan-dashboard/scripts/dashboard_core/adapters.py` 各自维护了一套反剧透正则、清单校验和冷却逻辑，且已经出现四类实质性漂移：正则数量不一致（9 vs 4）、看板未对 `正文/题干/*.md` 做反剧透检查、看板在题干含 `### 1.` 子标题时会误判、双方对孤儿清单与学生批注后 `.md` 的冷却口径相反。
 - **决策**：统一反剧透正则、正文归一化、锚点有界提取、UID 归一化与清单/卷页校验为单一共享实现。冷却计数对齐 `weekly_review.py`（排除孤儿清单；结构合法且配对 `.md` 含答案分隔符的非计划卷即使被学生批注也计入冷却与活跃度）；同时看板的 `practice_items` 练习预览仍严格要求整卷通过无剧透校验，绝不把剧透内容放进练习视图。
 - **后果**：两端对同一份周练目录给出一致的冷却与活跃度结论，同时保持防剧透底线。
+
+## ADR-004：保留 `kaoyan-dashboard` 写作估分 `<= 30` 宽容边界
+
+- **状态**：已采纳
+- **背景**：`skills/kaoyan-writing/scripts/records.py:_max_score_for(part, exam)` 写入时按卷种/大小作文强校验 10/15/20 分上限；而 `skills/kaoyan-dashboard/scripts/dashboard_core/adapters.py:_parse_score_safe` 以 `<= 30` 读取历史 CSV，`test_dashboard.py` 明确包含无 `exam` 列的 `12/15` 和 `en2` Part A 的 `10/15` 夹具，且正文文案标注“不自动推断卷别与满分”。
+- **决策**：保持 `adapters.py:_parse_score_safe` 的 `<= 30` 历史容错口径，避免破坏已有看板契约与历史夹具。
+- **后果**：写入门禁保持严格，只读看板保持历史兼容。
+

@@ -149,66 +149,97 @@ def _resolve_tz(tz_name: str):
 # <<< SHARED: resolve_tz <<<
 
 
-def _parse_json_object(p: Path, *, strict_label: str) -> dict[str, Any]:
-    try:
-        data = json.loads(p.read_text(encoding="utf-8-sig"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"错误：{strict_label}无法解析：{p}（{exc}）") from exc
-    valid = _validate_profile_obj(data, p, explicit=True, error_cls=ConfigError)
-    assert valid is not None
-    return valid
-
-
-def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
-    """Resolve active profile.json following kaoyan-skills strict precedence."""
-    cli_raw = (explicit or "").strip() if explicit is not None else ""
-    env_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
-    target_raw = cli_raw or env_raw
-    if target_raw:
-        p = Path(target_raw).expanduser()
-        if not p.is_file():
-            raise ConfigError(f"错误：显式指定的配置文件不存在：{p}")
-        label = "命令行 --config" if cli_raw else "环境变量 KAOYAN_PROFILE"
-        return _parse_json_object(p, strict_label=label), p.resolve(), ("cli" if cli_raw else "env")
-
-    candidates: list[tuple[Path, str]] = [(Path.cwd() / "profile.json", "cwd")]
+# >>> SHARED: profile_discovery >>>
+def _default_pointer_path() -> Path:
     pointer_env = (os.environ.get("KAOYAN_PROFILE_POINTER") or "").strip()
-    pointer = (
+    return (
         Path(pointer_env).expanduser()
         if pointer_env
         else Path.home() / ".config/kaoyan-skills/active-profile.json"
     )
+
+
+def _load_profile_with_origin(
+    explicit_path: str | None = None,
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict | None, Path | None, str]:
+    cli_raw = (explicit_path or "").strip() if explicit_path is not None else ""
+    env_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    target_raw = cli_raw or env_raw
+    if target_raw:
+        origin = "cli" if cli_raw else "env"
+        label = "命令行 --config" if cli_raw else "环境变量 KAOYAN_PROFILE"
+        p = Path(target_raw).expanduser()
+        if not p.is_file():
+            if strict_explicit:
+                raise error_cls(f"错误：显式指定的配置文件不存在：{p}")
+            return None, None, "none"
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if strict_explicit:
+                raise error_cls(f"错误：{label}无法解析：{p}（{exc}）") from exc
+            return None, None, "none"
+        valid = _validate_profile_obj(cfg, p, explicit=strict_explicit, error_cls=error_cls)
+        if valid is None:
+            return None, None, "none"
+        return valid, p.resolve(), origin
+
+    candidates: list[tuple[Path, str]] = [(Path.cwd() / "profile.json", "cwd")]
+    pointer = _default_pointer_path()
     if pointer.is_file():
         try:
-            pdata = json.loads(pointer.read_text(encoding="utf-8-sig"))
-            if isinstance(pdata, dict) and pdata.get("profile_path"):
-                candidates.append((Path(str(pdata["profile_path"])).expanduser(), "pointer"))
+            data = json.loads(pointer.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append((Path(str(data["profile_path"])).expanduser(), "pointer"))
         except (OSError, json.JSONDecodeError):
             pass
 
-    found: list[tuple[dict[str, Any], Path, str]] = []
-    seen_paths: set[Path] = set()
+    seen: set[Path] = set()
     for p, origin in candidates:
         if not p.is_file():
             continue
         rp = p.resolve()
-        if rp in seen_paths:
+        if rp in seen:
             continue
-        seen_paths.add(rp)
+        seen.add(rp)
         try:
-            raw_cfg = json.loads(rp.read_text(encoding="utf-8-sig"))
+            raw = json.loads(rp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        valid_cfg = _validate_profile_obj(raw_cfg, rp, explicit=False, error_cls=ConfigError)
-        if valid_cfg is not None:
-            found.append((valid_cfg, rp, origin))
+        valid = _validate_profile_obj(raw, rp, explicit=False, error_cls=error_cls)
+        if valid is not None:
+            return valid, rp, origin
+    return None, None, "none"
 
-    if not found:
+
+def _load_active_profile(
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict, Path] | None:
+    cfg, path, _ = _load_profile_with_origin(
+        None,
+        strict_explicit=strict_explicit,
+        error_cls=error_cls,
+    )
+    if cfg is None or path is None:
+        return None
+    return cfg, path
+# <<< SHARED: profile_discovery <<<
+
+
+def load_profile(explicit: str | None) -> tuple[dict[str, Any], Path, str]:
+    """Resolve active profile.json following kaoyan-skills strict precedence."""
+    cfg, path, origin = _load_profile_with_origin(explicit, error_cls=ConfigError)
+    if cfg is None or path is None:
         raise ConfigError(
             "未找到可用的 profile.json。请传入 --config <路径>、设置 KAOYAN_PROFILE，"
             "或先运行 python -B scripts/init_workspace.py --dir <工作区> --with-dashboard --set-default。"
         )
-    return found[0]
+    return cfg, path, origin
 
 
 def resolve_as_of(now_arg: str | None, tz_name: str) -> tuple[date, str]:

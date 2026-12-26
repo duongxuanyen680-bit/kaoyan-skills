@@ -4,15 +4,15 @@
 
 - **分支**：`architecture_entropy_reduction`
 - **基线提交**：`7acc854`
-- **当前阶段**：Wave A2（统一 active profile 发现与 BOM 安全指针读取）
+- **当前阶段**：Wave A3（统一考种别名、数学正文命名、反剧透与周练校验契约）
 - **基线验证**：`python -B scripts/verify_repo.py --scope all` 已通过（15 个技能静态门禁、全部单测与 6 场景端到端测试均绿，Node 环境可用）。
 
 ## 波次总览
 
 - [x] 基线盘点与只读架构审计（识别共享 plumbing 漂移、周练与看板校验偏差、`records.csv` 表头漂移、死代码、门禁缺口）
 - [x] Wave A0：初始化 `GOAL.md`、`PROGRESS.md`、`ARCHITECTURE_DECISIONS.md`、`TASK_POOL.md`、`decisions.tsv`（`7663345`）
-- [x] Wave A1：修复 `init_workspace.py` `records.csv` 11 列表头漂移、`md_to_pdf.py` `reconfigure` 守卫、删除死代码 `_extract_anchor_bodies` 与未使用 `stdin_text`
-- [ ] Wave A2：将 active profile 发现与 BOM 安全指针读取统一收口至 `scripts/shared_plumbing.py`
+- [x] Wave A1：修复 `init_workspace.py` `records.csv` 11 列表头漂移、`md_to_pdf.py` `reconfigure` 守卫、删除死代码 `_extract_anchor_bodies` 与未使用 `stdin_text`（`17dfdba`）
+- [x] Wave A2：将 active profile 发现与 BOM 安全指针读取统一收口至 `scripts/shared_plumbing.py`
 - [ ] Wave A3：统一反剧透、数学正文命名、考种/模块别名与周练校验逻辑，修复 `adapters.py` 一致性缺陷
 - [ ] Wave A4：拆分 `weekly_review.py` 的 `run_self_test()` 到 `test_weekly_review.py` 并加固周练加载器
 - [ ] Wave A5：清理 `kaoyan-dashboard/assets/template.html` 重复常量与冗余 DOM append

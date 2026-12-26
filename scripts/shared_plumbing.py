@@ -75,6 +75,88 @@ def _validate_profile_obj(
 # === END_SHARED_BLOCK: profile_validation ===
 
 
+# === SHARED_BLOCK: profile_discovery ===
+def _default_pointer_path() -> Path:
+    pointer_env = (os.environ.get("KAOYAN_PROFILE_POINTER") or "").strip()
+    return (
+        Path(pointer_env).expanduser()
+        if pointer_env
+        else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    )
+
+
+def _load_profile_with_origin(
+    explicit_path: str | None = None,
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict | None, Path | None, str]:
+    cli_raw = (explicit_path or "").strip() if explicit_path is not None else ""
+    env_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    target_raw = cli_raw or env_raw
+    if target_raw:
+        origin = "cli" if cli_raw else "env"
+        label = "命令行 --config" if cli_raw else "环境变量 KAOYAN_PROFILE"
+        p = Path(target_raw).expanduser()
+        if not p.is_file():
+            if strict_explicit:
+                raise error_cls(f"错误：显式指定的配置文件不存在：{p}")
+            return None, None, "none"
+        try:
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError) as exc:
+            if strict_explicit:
+                raise error_cls(f"错误：{label}无法解析：{p}（{exc}）") from exc
+            return None, None, "none"
+        valid = _validate_profile_obj(cfg, p, explicit=strict_explicit, error_cls=error_cls)
+        if valid is None:
+            return None, None, "none"
+        return valid, p.resolve(), origin
+
+    candidates: list[tuple[Path, str]] = [(Path.cwd() / "profile.json", "cwd")]
+    pointer = _default_pointer_path()
+    if pointer.is_file():
+        try:
+            data = json.loads(pointer.read_text(encoding="utf-8-sig"))
+            if isinstance(data, dict) and data.get("profile_path"):
+                candidates.append((Path(str(data["profile_path"])).expanduser(), "pointer"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    seen: set[Path] = set()
+    for p, origin in candidates:
+        if not p.is_file():
+            continue
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
+        try:
+            raw = json.loads(rp.read_text(encoding="utf-8-sig"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        valid = _validate_profile_obj(raw, rp, explicit=False, error_cls=error_cls)
+        if valid is not None:
+            return valid, rp, origin
+    return None, None, "none"
+
+
+def _load_active_profile(
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict, Path] | None:
+    cfg, path, _ = _load_profile_with_origin(
+        None,
+        strict_explicit=strict_explicit,
+        error_cls=error_cls,
+    )
+    if cfg is None or path is None:
+        return None
+    return cfg, path
+# === END_SHARED_BLOCK: profile_discovery ===
+
+
 # === SHARED_BLOCK: resolve_tz ===
 _FIXED_TZ_OFFSETS: dict[str, int] = {
     "UTC": 0,
