@@ -12,8 +12,15 @@ AUDIT_HEADER = "ts\tphase\tdecision\twhy\tevidence\tresult"
 FORMULA_PREFIXES = ("=", "+", "-", "@")
 
 
+def _read_raw_text(path: Path) -> str:
+    return path.read_bytes().decode("utf-8")
+
+
 def validate_audit_text(text: str, rel: str) -> list[str]:
     errors: list[str] = []
+    if text.startswith("\ufeff"):
+        errors.append(f"AUDIT: {rel}: contains UTF-8 BOM (use BOM-free UTF-8)")
+        text = text[1:]
     if "\r" in text:
         errors.append(f"AUDIT: {rel}: contains CR (use LF line endings)")
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
@@ -49,10 +56,10 @@ def check_audit_trail(root: Path) -> list[str]:
     errors: list[str] = []
     main_file = root / "decisions.tsv"
     if main_file.is_file():
-        errors.extend(validate_audit_text(main_file.read_text(encoding="utf-8"), "decisions.tsv"))
+        errors.extend(validate_audit_text(_read_raw_text(main_file), "decisions.tsv"))
     for shard in list_audit_shards(root):
         rel = shard.relative_to(root).as_posix()
-        errors.extend(validate_audit_text(shard.read_text(encoding="utf-8"), rel))
+        errors.extend(validate_audit_text(_read_raw_text(shard), rel))
     return errors
 
 
@@ -65,7 +72,7 @@ def merge_audit_shards(root: Path) -> tuple[int, int]:
     rows: list[tuple[str, int, str]] = []
 
     def absorb(path: Path) -> None:
-        lines = path.read_text(encoding="utf-8").split("\n")
+        lines = _read_raw_text(path).split("\n")
         for line in lines[1:]:
             if not line or line in seen:
                 continue

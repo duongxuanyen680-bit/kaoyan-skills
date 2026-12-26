@@ -330,6 +330,27 @@ def test_audit_trail_validation() -> None:
         lines = (tmp / "decisions.tsv").read_text(encoding="utf-8").splitlines()
         assert len(lines) == 3 and lines[1].startswith("2026-12-26T01:") and lines[2].startswith("2026-12-26T02:")
 
+    with tempfile.TemporaryDirectory() as td:
+        crlf_tmp = Path(td)
+        (crlf_tmp / ".audit").mkdir()
+        (crlf_tmp / "decisions.tsv").write_bytes(
+            f"{merge_audit.AUDIT_HEADER}\r\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\r\n".encode("utf-8")
+        )
+        (crlf_tmp / ".audit" / "crlf.tsv").write_bytes(
+            f"{merge_audit.AUDIT_HEADER}\r\n2026-12-26T02:00:00Z\tb\ttwo\tw\te\tr\r\n".encode("utf-8")
+        )
+        crlf_errs = merge_audit.check_audit_trail(crlf_tmp)
+        assert any("decisions.tsv" in e and "CR" in e for e in crlf_errs), crlf_errs
+        assert any(".audit/crlf.tsv" in e and "CR" in e for e in crlf_errs), crlf_errs
+
+    with tempfile.TemporaryDirectory() as td:
+        bom_tmp = Path(td)
+        (bom_tmp / "decisions.tsv").write_bytes(
+            f"\ufeff{merge_audit.AUDIT_HEADER}\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\n".encode("utf-8")
+        )
+        bom_errs = merge_audit.check_audit_trail(bom_tmp)
+        assert any("decisions.tsv" in e and "UTF-8 BOM" in e for e in bom_errs), bom_errs
+
 
 def main() -> int:
     test_workspace_header_parity()
