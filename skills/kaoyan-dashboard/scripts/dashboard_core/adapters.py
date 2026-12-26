@@ -679,7 +679,7 @@ def load_math(store_dir: Path | None, tracker: SourceTracker, as_of: date) -> di
                 "needs_review": needs_review,
                 "stem_md": stem_md,
                 "body_md": body_md,
-                "source_label": f"{tname} / {bpath.name if bpath else _hashed_body_name(ident)}",
+                "source_label": f"{tname} / {bpath.name if bpath else body_name(ident)}",
                 "flags": flags,
                 "handoff": handoff,
             }

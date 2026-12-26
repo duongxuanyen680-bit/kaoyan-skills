@@ -9,6 +9,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import py_compile
@@ -45,6 +46,13 @@ LINK_RE = re.compile(r"(?<!\!)\[[^\]]*\]\(([^)]+)\)")
 FENCE_RE = re.compile(r"```.*?```", re.S)
 FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---(?:\r?\n|$)", re.S)
 SCRIPT_TAG_RE = re.compile(r"<script(?:\s[^>]*)?>(.*?)</script>", re.S | re.I)
+TEMPLATE_MARKERS = ("<!--META-->", "/*KATEX_CSS*/", "/*KATEX_JS*/", "<!--DATA-->")
+VIEWS_CONST_RE = re.compile(r"\bconst\s+VIEWS\s*=\s*\[([^\]]+)\]")
+ALLOWED_EXTERNAL_IMPORTS: dict[str, set[str]] = {
+    "skills/kaoyan-hv-analysis/scripts/md_to_pdf.py": {"fitz"},
+}
+VALID_SUBJECTS = {"math", "vocab", "reading", "writing", "politics", "major"}
+VALID_WEEKLY_MODULES = {"math", "vocab", "reading", "politics", "major"}
 
 
 def load_local_patterns() -> list[tuple[str, re.Pattern[str]]] :
@@ -122,8 +130,86 @@ def _check_dashboard_js_syntax() -> list[str]:
     return errors
 
 
+def check_standalone_imports_source(
+    source: str,
+    rel: str,
+    local_modules: set[str],
+    extra_allowed: set[str] | None = None,
+) -> list[str]:
+    """Verify a skill script only imports stdlib, intra-skill modules, or allowlisted optionals."""
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=rel)
+    except SyntaxError as exc:
+        return [f"AST_SYNTAX: {rel}: {exc}"]
+    allowed = set(sys.stdlib_module_names) | set(local_modules) | set(extra_allowed or ())
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0]
+                if top not in allowed:
+                    errors.append(f"ISOLATION: {rel}:L{node.lineno} imports non-standalone module {alias.name!r}")
+        elif isinstance(node, ast.ImportFrom):
+            if node.level > 0 or not node.module:
+                continue
+            top = node.module.split(".", 1)[0]
+            if top not in allowed:
+                errors.append(f"ISOLATION: {rel}:L{node.lineno} imports from non-standalone module {node.module!r}")
+    return errors
+
+
+def _check_standalone_imports(target_skills: list[str]) -> list[str]:
+    errors: list[str] = []
+    for sname in target_skills:
+        scripts_dir = SKILLS_DIR / sname / "scripts"
+        if not scripts_dir.is_dir():
+            continue
+        local_modules: set[str] = set()
+        for child in scripts_dir.iterdir():
+            if child.suffix == ".py":
+                local_modules.add(child.stem)
+            elif child.is_dir() and (child / "__init__.py").is_file():
+                local_modules.add(child.name)
+        for pf in sorted(scripts_dir.rglob("*.py")):
+            rel = pf.relative_to(ROOT).as_posix()
+            extra = ALLOWED_EXTERNAL_IMPORTS.get(rel, set())
+            source = pf.read_text(encoding="utf-8")
+            errors.extend(check_standalone_imports_source(source, rel, local_modules, extra))
+    return errors
+
+
+def _check_dashboard_template_contract() -> list[str]:
+    tpl = SKILLS_DIR / "kaoyan-dashboard" / "assets" / "template.html"
+    if not tpl.is_file():
+        return []
+    text = tpl.read_text(encoding="utf-8")
+    errors: list[str] = []
+    for marker in TEMPLATE_MARKERS:
+        cnt = text.count(marker)
+        if cnt != 1:
+            errors.append(f"TEMPLATE: expected exactly 1 {marker!r} in template.html, found {cnt}")
+    m = VIEWS_CONST_RE.search(text)
+    if not m:
+        errors.append("TEMPLATE: missing canonical `const VIEWS = [...]` in template.html")
+        return errors
+    views = re.findall(r"""["']([a-z0-9_-]+)["']""", m.group(1))
+    if not views:
+        errors.append("TEMPLATE: empty VIEWS constant in template.html")
+    for vid in views:
+        if f'id="v-{vid}"' not in text:
+            errors.append(f"TEMPLATE: missing panel id=\"v-{vid}\" for VIEWS entry {vid!r}")
+        if f'data-view="{vid}"' not in text:
+            errors.append(f"TEMPLATE: missing tab data-view=\"{vid}\" for VIEWS entry {vid!r}")
+    return errors
+
+
 def _check_structured_files() -> list[str]:
     errors: list[str] = []
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import shared_plumbing as sp
+
     profiles_dir = ROOT / "profiles"
     if profiles_dir.is_dir():
         for p in sorted(profiles_dir.glob("*.json")):
@@ -133,8 +219,28 @@ def _check_structured_files() -> list[str]:
             except json.JSONDecodeError as exc:
                 errors.append(f"JSON: invalid JSON in {rel}: {exc}")
                 continue
-            if not isinstance(obj, dict) or not str(obj.get("schema", "")).startswith("kaoyan-skills-profile"):
+            try:
+                sp._validate_profile_obj(obj, p, explicit=True, error_cls=ValueError)
+            except ValueError as exc:
+                errors.append(f"PROFILE: {rel}: {exc}")
+                continue
+            if not str(obj.get("schema", "")).startswith("kaoyan-skills-profile"):
                 errors.append(f"JSON: {rel} missing valid kaoyan-skills-profile schema")
+            es = obj.get("enabled_subjects")
+            if isinstance(es, list):
+                bad = [s for s in es if s not in VALID_SUBJECTS]
+                if bad:
+                    errors.append(f"PROFILE: {rel} invalid enabled_subjects: {bad}")
+            wr = obj.get("weekly_review")
+            if isinstance(wr, dict):
+                mods = wr.get("enabled_modules")
+                if isinstance(mods, list):
+                    bad_m = [m for m in mods if m not in VALID_WEEKLY_MODULES]
+                    if bad_m:
+                        errors.append(f"PROFILE: {rel} invalid weekly_review.enabled_modules: {bad_m}")
+            tz_val = obj.get("timezone")
+            if tz_val is not None and sp._resolve_tz(str(tz_val)) is None:
+                errors.append(f"PROFILE: {rel} unresolvable timezone: {tz_val!r}")
     svg = ROOT / "assets" / "architecture.svg"
     if svg.is_file():
         try:
@@ -283,11 +389,14 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
             except py_compile.PyCompileError as exc:
                 errors.append(f"SYNTAX: {pf.relative_to(ROOT).as_posix()}: {exc}")
 
+    errors.extend(_check_standalone_imports(target_skills))
     if full_repo:
         errors.extend(_check_structured_files())
         errors.extend(_check_dashboard_js_syntax())
+        errors.extend(_check_dashboard_template_contract())
     elif selected_skills and "kaoyan-dashboard" in selected_skills:
         errors.extend(_check_dashboard_js_syntax())
+        errors.extend(_check_dashboard_template_contract())
 
     return errors
 

@@ -28,3 +28,11 @@
 - **决策**：保持 `adapters.py:_parse_score_safe` 的 `<= 30` 历史容错口径，避免破坏已有看板契约与历史夹具。
 - **后果**：写入门禁保持严格，只读看板保持历史兼容。
 
+## ADR-005：将共享边界、单技能隔离与跨技能契约固化为自动门禁
+
+- **状态**：已采纳
+- **背景**：纯文字规范无法阻止后续 Agent 或人工修改重新引入未标记的重复实现、跨技能/根脚本导入、坏掉的模板占位或表头/冷却逻辑漂移。
+- **决策**：在 `scripts/sync_shared.py` 中新增未标记受保护函数重复守卫；在 `scripts/verify_repo.py` 中新增 `profiles/*.json` 全量结构/时区校验、基于 AST 的单技能导入隔离检查（仅允许标准库、技能内模块与显式白名单 `fitz`）及 `template.html` 占位符/`VIEWS` 对应关系校验；新增 `scripts/test_contracts.py` 验证工作区 CSV 表头一致性、周练与看板反剧透/子标题/冷却/UID 归一化一致性，并对新门禁自身补充反向失败证明。
+- **后果**：`python -B scripts/verify_repo.py --scope all` 即可机器强制拦截架构回退；本次新增的 `test_contracts.py` 已实际捕获并推动修复了 Wave A3 遗漏的 `adapters.py:682` `_hashed_body_name` 潜在 `NameError`。
+
+
