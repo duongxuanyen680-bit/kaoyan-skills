@@ -2,9 +2,9 @@
 
 | ID | 优先级 | 波次 | 任务 | 依赖 | 状态 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
-| A0 | P0 | A0 | 初始化 `GOAL.md`、`PROGRESS.md`、`ARCHITECTURE_DECISIONS.md`、`TASK_POOL.md`、`decisions.tsv` | - | in_progress | 当前波次 |
-| A1 | P0 | A1 | 修复 `init_workspace.py` 写作 `records.csv` 11 列表头漂移；`md_to_pdf.py` 加 `reconfigure` 守卫；删除死代码 `_extract_anchor_bodies` 与未使用 `stdin_text` | A0 | pending | 最小外科修复 |
-| A2 | P0 | A2 | 在 `scripts/shared_plumbing.py` 统一 `profile_discovery`（含 `utf-8-sig` 指针读取）并迁移 10 处调用方 | A1 | pending | 删除 9 处旧实现副本 |
+| A0 | P0 | A0 | 初始化 `GOAL.md`、`PROGRESS.md`、`ARCHITECTURE_DECISIONS.md`、`TASK_POOL.md`、`decisions.tsv` | - | done | `7663345` |
+| A1 | P0 | A1 | 修复 `init_workspace.py` 写作 `records.csv` 11 列表头漂移；`md_to_pdf.py` 加 `reconfigure` 守卫；删除死代码 `_extract_anchor_bodies` 与未使用 `stdin_text` | A0 | done | `verify_repo --scope all` PASS |
+| A2 | P0 | A2 | 在 `scripts/shared_plumbing.py` 统一 `profile_discovery`（含 `utf-8-sig` 指针读取）并迁移 10 处调用方 | A1 | in_progress | 删除 9 处旧实现副本 |
 | A3 | P0 | A3 | 统一 `exam_aliases`、`math_body_naming`、`weekly_spoiler_validation`，修复 `adapters.py` 与 `weekly_review.py` 漂移缺陷 | A2 | pending | 需先核对 `test_dashboard.py` 夹具口径 |
 | A4 | P1 | A4 | 拆分 `weekly_review.py` 的 `run_self_test()` 到 `test_weekly_review.py` 并加固周练加载器 | A3 | pending | 保留 `weekly_review.py self-test` CLI |
 | A5 | P1 | A5 | 清理 `kaoyan-dashboard/assets/template.html` 重复常量、硬编码 `COLOR_MAP`、冗余 `appendChild` | A3 | pending | 保持单文件离线架构 |

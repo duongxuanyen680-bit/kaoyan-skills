@@ -1,2 +1,3 @@
 ts	phase	decision	why	evidence	result
 2026-12-26T01:28:00Z	frame	initialized governance files and confirmed baseline on 7acc854	need persistent goal, ADR, task pool, and audit trail before multi-wave refactoring	commit 7acc854, scripts/verify_repo.py	baseline green (15 skills static + all unit + 6 E2E scenarios)
+2026-12-26T01:32:10Z	wave-a1	aligned init_workspace records.csv header to 11 cols, guarded md_to_pdf reconfigure, deleted dead _extract_anchor_bodies and unused stdin_text	remove live schema drift and dead code before unifying shared blocks	scripts/init_workspace.py:442, skills/kaoyan-hv-analysis/scripts/md_to_pdf.py:486, skills/kaoyan-weekly-review/scripts/weekly_review.py, scripts/test_repo_tools.py:137	verify_repo --scope all PASS

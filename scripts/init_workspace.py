@@ -439,7 +439,7 @@ def main() -> int:
         wd.mkdir(parents=True, exist_ok=True)
         rec = wd / "records.csv"
         if not rec.exists():
-            _atomic_write_text(rec, "date,year,part,template,words,score,issues,focus,note,source\n")
+            _atomic_write_text(rec, "date,year,part,template,words,score,issues,focus,note,source,exam\n")
         paths["writing_dir"] = wd_rel
 
     if "politics" in subjects:

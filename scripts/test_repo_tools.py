@@ -134,21 +134,21 @@ def test_standalone_skill_isolation() -> None:
         ptr = tmp / "no-ptr.json"
         env = {"KAOYAN_PROFILE_POINTER": str(ptr)}
 
-        checks: list[tuple[str, list[str], int, str | None]] = [
-            ("kaoyan-math-review", ["scripts/local_store.py", "--help"], 0, None),
-            ("kaoyan-vocab", ["scripts/review.py", "--help"], 0, None),
-            ("kaoyan-reading", ["scripts/stats.py", "--help"], 0, None),
-            ("kaoyan-writing", ["scripts/records.py", "--help"], 0, None),
-            ("kaoyan-politics", ["scripts/politics.py", "--help"], 0, None),
-            ("kaoyan-major-recite", ["scripts/review.py", "--help"], 0, None),
-            ("kaoyan-weekly-review", ["scripts/weekly_review.py", "--help"], 0, None),
-            ("kaoyan-dashboard", ["scripts/dashboard.py", "--help"], 0, None),
-            ("kaoyan-hv-analysis", ["scripts/md_to_pdf.py", "--help"], 0, None),
-            ("politics-examiner", ["scripts/summarize_questions.py", "--help"], 0, None),
-            ("math-examiner", ["scripts/summarize_csv.py"], 2, None),
-            ("kaoyan-politics-essay", ["scripts/lookup_template.py", "--list"], 2, None),
+        checks: list[tuple[str, list[str], int]] = [
+            ("kaoyan-math-review", ["scripts/local_store.py", "--help"], 0),
+            ("kaoyan-vocab", ["scripts/review.py", "--help"], 0),
+            ("kaoyan-reading", ["scripts/stats.py", "--help"], 0),
+            ("kaoyan-writing", ["scripts/records.py", "--help"], 0),
+            ("kaoyan-politics", ["scripts/politics.py", "--help"], 0),
+            ("kaoyan-major-recite", ["scripts/review.py", "--help"], 0),
+            ("kaoyan-weekly-review", ["scripts/weekly_review.py", "--help"], 0),
+            ("kaoyan-dashboard", ["scripts/dashboard.py", "--help"], 0),
+            ("kaoyan-hv-analysis", ["scripts/md_to_pdf.py", "--help"], 0),
+            ("politics-examiner", ["scripts/summarize_questions.py", "--help"], 0),
+            ("math-examiner", ["scripts/summarize_csv.py"], 2),
+            ("kaoyan-politics-essay", ["scripts/lookup_template.py", "--list"], 2),
         ]
-        for sname, rel_args, expected_rc, stdin_text in checks:
+        for sname, rel_args, expected_rc in checks:
             isolated = tmp / f"iso-{sname}"
             shutil.copytree(skills_dir / sname, isolated)
             cmd = [PY, "-B", str(isolated / rel_args[0]), *rel_args[1:]]

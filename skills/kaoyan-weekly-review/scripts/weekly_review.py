@@ -1026,10 +1026,6 @@ def _extract_anchor_items(question_part: str) -> list[tuple[str, tuple[str, str]
     return result
 
 
-def _extract_anchor_bodies(question_part: str) -> list[tuple[str, str]]:
-    return [(uid, body) for uid, _, body in _extract_anchor_items(question_part)]
-
-
 def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
     errs: list[str] = []
     norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")

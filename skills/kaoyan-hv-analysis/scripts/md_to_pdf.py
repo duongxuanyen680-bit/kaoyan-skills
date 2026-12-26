@@ -483,7 +483,8 @@ def check_status(pdf, cover_pt=None):
 
 def main():
     for stream in (sys.stdout, sys.stderr):  # Windows 管道默认 GBK，Agent 按 UTF-8 读会乱码
-        stream.reconfigure(encoding="utf-8")
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="真题横纵分析报告 Markdown → PDF，并逐页自检")
     ap.add_argument("input", help="Markdown 文件；配合 --check 时为 PDF 文件")
     ap.add_argument("-o", "--output", help="输出 PDF，默认与输入同名")
