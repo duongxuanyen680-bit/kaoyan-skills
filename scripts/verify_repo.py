@@ -261,6 +261,10 @@ def _check_structured_files() -> list[str]:
             for line in ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines():
                 if line.strip():
                     errors.append(line.strip())
+    audit_script = ROOT / "scripts" / "merge_audit.py"
+    if audit_script.is_file():
+        import merge_audit
+        errors.extend(merge_audit.check_audit_trail(ROOT))
     return errors
 
 

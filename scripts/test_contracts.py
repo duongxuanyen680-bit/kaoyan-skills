@@ -18,6 +18,7 @@ SCRIPTS = ROOT / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
+import merge_audit  # noqa: E402
 import sync_shared  # noqa: E402
 import verify_repo  # noqa: E402
 
@@ -303,11 +304,60 @@ def test_negative_gate_proofs() -> None:
     assert iso_ok == [], iso_ok
 
 
+def test_audit_trail_validation() -> None:
+    assert merge_audit.check_audit_trail(ROOT) == []
+    assert merge_audit.validate_audit_text("bad\theader\n", "bad.tsv")
+    assert merge_audit.validate_audit_text(f"{merge_audit.AUDIT_HEADER}\n2026-12-26T00:00:00Z\tp\td\tw\te\n", "short.tsv")
+    assert merge_audit.validate_audit_text(
+        f'{merge_audit.AUDIT_HEADER}\n2026-12-26T00:00:00Z\tp\t=CMD("x")\tw\te\tr\n',
+        "inj.tsv",
+    )
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        (tmp / ".audit").mkdir()
+        (tmp / "decisions.tsv").write_text(
+            f"{merge_audit.AUDIT_HEADER}\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        (tmp / ".audit" / "w1.tsv").write_text(
+            f"{merge_audit.AUDIT_HEADER}\n2026-12-26T02:00:00Z\tb\ttwo\tw\te\tr\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        rows, shards = merge_audit.merge_audit_shards(tmp)
+        assert (rows, shards) == (2, 1), (rows, shards)
+        lines = (tmp / "decisions.tsv").read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 3 and lines[1].startswith("2026-12-26T01:") and lines[2].startswith("2026-12-26T02:")
+
+    with tempfile.TemporaryDirectory() as td:
+        crlf_tmp = Path(td)
+        (crlf_tmp / ".audit").mkdir()
+        (crlf_tmp / "decisions.tsv").write_bytes(
+            f"{merge_audit.AUDIT_HEADER}\r\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\r\n".encode("utf-8")
+        )
+        (crlf_tmp / ".audit" / "crlf.tsv").write_bytes(
+            f"{merge_audit.AUDIT_HEADER}\r\n2026-12-26T02:00:00Z\tb\ttwo\tw\te\tr\r\n".encode("utf-8")
+        )
+        crlf_errs = merge_audit.check_audit_trail(crlf_tmp)
+        assert any("decisions.tsv" in e and "CR" in e for e in crlf_errs), crlf_errs
+        assert any(".audit/crlf.tsv" in e and "CR" in e for e in crlf_errs), crlf_errs
+
+    with tempfile.TemporaryDirectory() as td:
+        bom_tmp = Path(td)
+        (bom_tmp / "decisions.tsv").write_bytes(
+            f"\ufeff{merge_audit.AUDIT_HEADER}\n2026-12-26T01:00:00Z\ta\tone\tw\te\tr\n".encode("utf-8")
+        )
+        bom_errs = merge_audit.check_audit_trail(bom_tmp)
+        assert any("decisions.tsv" in e and "UTF-8 BOM" in e for e in bom_errs), bom_errs
+
+
 def main() -> int:
     test_workspace_header_parity()
     test_weekly_dashboard_parity()
     test_negative_gate_proofs()
-    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, uid-norm, gate-negatives)")
+    test_audit_trail_validation()
+    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, uid-norm, gate-negatives, audit-trail)")
     return 0
 
 
