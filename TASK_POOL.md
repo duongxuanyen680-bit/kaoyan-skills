@@ -5,9 +5,9 @@
 | A0 | P0 | A0 | 初始化 `GOAL.md`、`PROGRESS.md`、`ARCHITECTURE_DECISIONS.md`、`TASK_POOL.md`、`decisions.tsv` | - | done | `7663345` |
 | A1 | P0 | A1 | 修复 `init_workspace.py` 写作 `records.csv` 11 列表头漂移；`md_to_pdf.py` 加 `reconfigure` 守卫；删除死代码 `_extract_anchor_bodies` 与未使用 `stdin_text` | A0 | done | `17dfdba` |
 | A2 | P0 | A2 | 在 `scripts/shared_plumbing.py` 统一 `profile_discovery`（含 `utf-8-sig` 指针读取）并迁移 10 处调用方 | A1 | done | `bd86300` |
-| A3 | P0 | A3 | 统一 `exam_aliases`、`math_body_naming`、`weekly_spoiler_validation`，修复 `adapters.py` 与 `weekly_review.py` 漂移缺陷 | A2 | done | `SHARED_SYNC_OK` + `verify_repo --scope all` PASS；保留 ADR-004 |
-| A4 | P1 | A4 | 拆分 `weekly_review.py` 的 `run_self_test()` 到 `test_weekly_review.py` 并加固周练加载器 | A3 | in_progress | 保留 `weekly_review.py self-test` CLI |
-| A5 | P1 | A5 | 清理 `kaoyan-dashboard/assets/template.html` 重复常量、硬编码 `COLOR_MAP`、冗余 `appendChild` | A3 | pending | 保持单文件离线架构 |
+| A3 | P0 | A3 | 统一 `exam_aliases`、`math_body_naming`、`weekly_spoiler_validation`，修复 `adapters.py` 与 `weekly_review.py` 漂移缺陷 | A2 | done | `3fd1466`；保留 ADR-004 |
+| A4 | P1 | A4 | 拆分 `weekly_review.py` 的 `run_self_test()` 到 `test_weekly_review.py` 并加固周练加载器 | A3 | done | 保留 CLI 委派；`verify_repo --scope all` PASS |
+| A5 | P1 | A5 | 清理 `kaoyan-dashboard/assets/template.html` 重复常量、硬编码 `COLOR_MAP`、冗余 `appendChild` | A3 | in_progress | 保持单文件离线架构 |
 | A6 | P0 | A6 | 强化 `sync_shared.py` 未标记重复守卫、`verify_repo.py` 结构校验与 AST 独立性门禁、新增 `scripts/test_contracts.py` | A4, A5 | pending | 机器可执行防回归约束 |
 
 ## 待确认 / 暂缓事项
