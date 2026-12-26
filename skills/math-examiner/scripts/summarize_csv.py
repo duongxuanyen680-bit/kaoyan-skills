@@ -26,7 +26,49 @@ SKILL_ROOT = Path(__file__).resolve().parents[1]
 REPO_ROOT = SKILL_ROOT.parents[1] if len(SKILL_ROOT.parents) >= 2 else SKILL_ROOT
 REPO_PRESET_CSV = REPO_ROOT / "presets/math/math2-2009-2025/question-index-2009-2025.csv"
 LEGACY_LOCAL_CSV = SKILL_ROOT / "references/presets/math2/question-index-2009-2025.csv"
+# >>> SHARED: exam_aliases >>>
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+EN_EXAM_ALIASES = {
+    "en1": "en1", "英语一": "en1", "英一": "en1", "201": "en1",
+    "en2": "en2", "英语二": "en2", "英二": "en2", "204": "en2",
+}
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+
+
+def _canon_math_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return MATH_EXAM_ALIASES.get(val, val)
+
+
+def _canon_en_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return EN_EXAM_ALIASES.get(val) or EN_EXAM_ALIASES.get(val.lower()) or val
+
+
+def _canon_math_module(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+# <<< SHARED: exam_aliases <<<
 
 
 # >>> SHARED: profile_validation >>>
@@ -85,38 +127,86 @@ def _validate_profile_obj(
 # <<< SHARED: profile_validation <<<
 
 
-def _load_active_profile() -> tuple[dict, Path] | None:
-    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
-    if explicit:
-        p = Path(explicit).expanduser()
+# >>> SHARED: profile_discovery >>>
+def _default_pointer_path() -> Path:
+    pointer_env = (os.environ.get("KAOYAN_PROFILE_POINTER") or "").strip()
+    return (
+        Path(pointer_env).expanduser()
+        if pointer_env
+        else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    )
+
+
+def _load_profile_with_origin(
+    explicit_path: str | None = None,
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict | None, Path | None, str]:
+    cli_raw = (explicit_path or "").strip() if explicit_path is not None else ""
+    env_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    target_raw = cli_raw or env_raw
+    if target_raw:
+        origin = "cli" if cli_raw else "env"
+        label = "命令行 --config" if cli_raw else "环境变量 KAOYAN_PROFILE"
+        p = Path(target_raw).expanduser()
         if not p.is_file():
-            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+            if strict_explicit:
+                raise error_cls(f"错误：显式指定的配置文件不存在：{p}")
+            return None, None, "none"
         try:
             cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        return _validate_profile_obj(cfg, p, explicit=True), p.resolve()
-    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
-    candidates: list[Path] = [Path.cwd() / "profile.json"]
-    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+            if strict_explicit:
+                raise error_cls(f"错误：{label}无法解析：{p}（{exc}）") from exc
+            return None, None, "none"
+        valid = _validate_profile_obj(cfg, p, explicit=strict_explicit, error_cls=error_cls)
+        if valid is None:
+            return None, None, "none"
+        return valid, p.resolve(), origin
+
+    candidates: list[tuple[Path, str]] = [(Path.cwd() / "profile.json", "cwd")]
+    pointer = _default_pointer_path()
     if pointer.is_file():
         try:
-            data = json.loads(pointer.read_text(encoding="utf-8"))
+            data = json.loads(pointer.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and data.get("profile_path"):
-                candidates.append(Path(data["profile_path"]).expanduser())
+                candidates.append((Path(str(data["profile_path"])).expanduser(), "pointer"))
         except (OSError, json.JSONDecodeError):
             pass
-    for p in candidates:
+
+    seen: set[Path] = set()
+    for p, origin in candidates:
         if not p.is_file():
             continue
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
         try:
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+            raw = json.loads(rp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        valid = _validate_profile_obj(raw, p, explicit=False)
+        valid = _validate_profile_obj(raw, rp, explicit=False, error_cls=error_cls)
         if valid is not None:
-            return valid, p.resolve()
-    return None
+            return valid, rp, origin
+    return None, None, "none"
+
+
+def _load_active_profile(
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict, Path] | None:
+    cfg, path, _ = _load_profile_with_origin(
+        None,
+        strict_explicit=strict_explicit,
+        error_cls=error_cls,
+    )
+    if cfg is None or path is None:
+        return None
+    return cfg, path
+# <<< SHARED: profile_discovery <<<
 
 
 def resolve_default_csv() -> tuple[Path | None, str, str | None]:

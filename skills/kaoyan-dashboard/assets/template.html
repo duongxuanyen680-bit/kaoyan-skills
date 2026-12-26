@@ -430,10 +430,13 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     palItems: [],
   };
 
-  const COLOR_MAP = {
-    math: "var(--math)", vocab: "var(--vocab)", reading: "var(--eng)",
-    writing: "var(--writing)", politics: "var(--pol)", major: "var(--major)", weekly: "var(--weekly)",
-  };
+  const VIEWS = ["today", "lib", "trend", "weak", "res"];
+
+  function subjectColor(s) {
+    const cv = (META[s] || {}).color_var;
+    if (cv) return `var(${cv})`;
+    return s === "weekly" ? "var(--weekly)" : "var(--accent)";
+  }
 
   function h(tag, attrs, ...children) {
     const el = document.createElement(tag);
@@ -764,10 +767,9 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
   }
 
   function setView(v, opts) {
-    const views = ["today", "lib", "trend", "weak", "res"];
-    if (!views.includes(v)) v = "today";
+    if (!VIEWS.includes(v)) v = "today";
     state.view = v;
-    for (const id of views) {
+    for (const id of VIEWS) {
       document.getElementById("v-" + id).hidden = id !== v;
       const b = document.querySelector(`#nav button[data-view="${id}"]`);
       if (b) b.setAttribute("aria-selected", id === v ? "true" : "false");
@@ -882,7 +884,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       for (const t of rows) {
         const ledgerDone = Boolean(t.done);
         const isDone = ledgerDone || Boolean(ticks[t.id]);
-        const li = h("li", { class: "task-row" + (isDone ? " done" : ""), style: `--sc:${COLOR_MAP[t.subject] || "var(--accent)"}` },
+        const li = h("li", { class: "task-row" + (isDone ? " done" : ""), style: `--sc:${subjectColor(t.subject)}` },
           h("button", {
             class: "task-chk", type: "button",
             "data-task-chk": t.id,
@@ -927,7 +929,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       rList.appendChild(h("li", {},
         h("button", { class: "radar-row", type: "button", onclick: () => openLibrarySubset(r.subject, r.members, r.label) },
           h("span", { style: "display:flex;align-items:center;gap:8px" },
-            h("span", { class: "badge", style: `--sc:${COLOR_MAP[r.subject] || "var(--accent)"}` }, (META[r.subject] || {}).short || "·"),
+            h("span", { class: "badge", style: `--sc:${subjectColor(r.subject)}` }, (META[r.subject] || {}).short || "·"),
             r.label
           ),
           h("span", { class: "cnt" }, String(r.count), h("small", {}, r.unit))
@@ -953,7 +955,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     const sGrid = h("div", { class: "subj-grid" });
     const statusMap = { ok: "正常", empty: "空表", unavailable: "缺少数据" };
     for (const c of (D.cards || [])) {
-      const card = h("div", { class: "card subj-card", style: `--sc:${COLOR_MAP[c.subject] || "var(--accent)"}` },
+      const card = h("div", { class: "card subj-card", style: `--sc:${subjectColor(c.subject)}` },
         h("div", { class: "subj-head" },
           h("span", { class: "badge" }, c.short),
           h("span", {}, c.label),
@@ -1254,7 +1256,6 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     if (!sheets.length) {
       box.appendChild(h("div", { class: "empty" }, "暂未检测到周复盘卷。运行 python -B skills/kaoyan-weekly-review/scripts/weekly_review.py build 生成。"));
     } else {
-      const sel = state.weeklyPracticeId ? sheets.find((s) => s.id === state.weeklyPracticeId) : null;
       const tb = h("table", { class: "db static" },
         h("thead", {}, h("tr", {}, h("th", {}, "出卷后缀"), h("th", {}, "日期"), h("th", {}, "题数"), h("th", {}, "校验状态"), h("th", {}, "操作"))),
         h("tbody", {}, ...sheets.map((s) => h("tr", {},
@@ -1268,7 +1269,10 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
         )))
       );
       box.appendChild(h("div", { class: "table-wrap" }, tb));
-
+    }
+    sec.appendChild(box);
+    if (sheets.length) {
+      const sel = state.weeklyPracticeId ? sheets.find((s) => s.id === state.weeklyPracticeId) : null;
       if (sel && sel.status === "valid") {
         const pCard = h("div", { class: "card", style: "margin-top:14px" },
           h("h2", {}, `练习视图 · ${sel.date} (${sel.suffix})`,
@@ -1289,14 +1293,9 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
           );
           pCard.appendChild(blk);
         });
-        sec.appendChild(box);
         sec.appendChild(pCard);
-        // Append cooldown below.
-      } else {
-        sec.appendChild(box);
       }
     }
-    if (!sheets.length) sec.appendChild(box);
 
     const cdCard = h("div", { class: "card" }, h("h2", {}, "冷却中条目 ", h("small", {}, `共 ${cooldown.length} 个唯一 UID`)));
     if (!cooldown.length) {
@@ -1341,7 +1340,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
     const tGrid = h("div", { class: "trend-grid" });
     for (const s of (D.trends.subjects || [])) {
       const maxV = Math.max(1, ...(s.series || []).map((p) => p.count));
-      const bars = h("div", { class: "spark-bars", style: `--sc:${COLOR_MAP[s.subject] || "var(--accent)"}` },
+      const bars = h("div", { class: "spark-bars", style: `--sc:${subjectColor(s.subject)}` },
         ...(s.series || []).map((p) => h("div", {
           class: "spark-bar" + (p.count === 0 ? " zero" : ""),
           style: `height:${Math.round((p.count / maxV) * 60)}px`,
@@ -1382,7 +1381,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
       return;
     }
     for (const [subj, w] of entries) {
-      const card = h("div", { class: "card", style: `--sc:${COLOR_MAP[subj] || "var(--accent)"}` }, h("h2", {}, w.label));
+      const card = h("div", { class: "card", style: `--sc:${subjectColor(subj)}` }, h("h2", {}, w.label));
       for (const g of (w.groups || [])) {
         card.appendChild(h("div", { class: "task-grp" }, g.title, h("span", { class: "muted", style: "font-weight:400" }, g.note)));
         if (!g.bars || !g.bars.length) {
@@ -1739,7 +1738,7 @@ table.db td.title-cell { font-weight: 600; max-width: 300px; }
 
   renderHeaderAndBanner();
   const initialHash = (location.hash || "").replace(/^#/, "");
-  setView(["today", "lib", "trend", "weak", "res"].includes(initialHash) ? initialHash : "today", { noHash: true });
+  setView(VIEWS.includes(initialHash) ? initialHash : "today", { noHash: true });
 })();
 </script>
 </body>

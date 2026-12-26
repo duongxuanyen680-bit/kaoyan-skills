@@ -64,6 +64,56 @@ def test_shared_plumbing() -> None:
         sp._atomic_write_text(target, "hello\n")
         assert target.read_text(encoding="utf-8") == "hello\n"
 
+        # profile_discovery: precedence (cli > env > cwd > pointer), BOM pointer, strict_explicit, custom error_cls
+        class _CustomErr(RuntimeError):
+            pass
+
+        old_env = {k: os.environ.get(k) for k in ("KAOYAN_PROFILE", "KAOYAN_PROFILE_POINTER")}
+        old_cwd = Path.cwd()
+        try:
+            p_cli = tmp / "cli.json"
+            p_env = tmp / "env.json"
+            p_cwd_dir = tmp / "cwd_ws"
+            p_cwd_dir.mkdir()
+            p_cwd = p_cwd_dir / "profile.json"
+            p_ptr_target = tmp / "ptr_target.json"
+            p_ptr = tmp / "active-profile.json"
+            for f, tag in ((p_cli, "cli"), (p_env, "env"), (p_cwd, "cwd"), (p_ptr_target, "pointer")):
+                f.write_text(json.dumps({"schema": "kaoyan-skills-profile-v1", "paths": {}, "defaults": {"tag": tag}}), encoding="utf-8")
+            p_ptr.write_bytes(b"\xef\xbb\xbf" + json.dumps({"profile_path": str(p_ptr_target)}).encode("utf-8"))
+
+            os.environ["KAOYAN_PROFILE_POINTER"] = str(p_ptr)
+            os.environ.pop("KAOYAN_PROFILE", None)
+            os.chdir(tmp)
+            cfg, path, origin = sp._load_profile_with_origin()
+            assert origin == "pointer" and path == p_ptr_target.resolve() and cfg["defaults"]["tag"] == "pointer"
+
+            os.chdir(p_cwd_dir)
+            cfg, path, origin = sp._load_profile_with_origin()
+            assert origin == "cwd" and path == p_cwd.resolve() and cfg["defaults"]["tag"] == "cwd"
+
+            os.environ["KAOYAN_PROFILE"] = str(p_env)
+            cfg, path, origin = sp._load_profile_with_origin()
+            assert origin == "env" and path == p_env.resolve() and cfg["defaults"]["tag"] == "env"
+
+            cfg, path, origin = sp._load_profile_with_origin(str(p_cli))
+            assert origin == "cli" and path == p_cli.resolve() and cfg["defaults"]["tag"] == "cli"
+
+            missing = tmp / "does-not-exist.json"
+            assert sp._load_profile_with_origin(str(missing), strict_explicit=False) == (None, None, "none")
+            try:
+                sp._load_profile_with_origin(str(missing), error_cls=_CustomErr)
+                raise AssertionError("Expected _CustomErr for missing explicit profile")
+            except _CustomErr:
+                pass
+        finally:
+            os.chdir(old_cwd)
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
 
 def test_frontmatter_parser() -> None:
     assert vr.parse_frontmatter("---\nname: demo\ndescription: a --- b\n---\nbody\n") == {
@@ -134,21 +184,21 @@ def test_standalone_skill_isolation() -> None:
         ptr = tmp / "no-ptr.json"
         env = {"KAOYAN_PROFILE_POINTER": str(ptr)}
 
-        checks: list[tuple[str, list[str], int, str | None]] = [
-            ("kaoyan-math-review", ["scripts/local_store.py", "--help"], 0, None),
-            ("kaoyan-vocab", ["scripts/review.py", "--help"], 0, None),
-            ("kaoyan-reading", ["scripts/stats.py", "--help"], 0, None),
-            ("kaoyan-writing", ["scripts/records.py", "--help"], 0, None),
-            ("kaoyan-politics", ["scripts/politics.py", "--help"], 0, None),
-            ("kaoyan-major-recite", ["scripts/review.py", "--help"], 0, None),
-            ("kaoyan-weekly-review", ["scripts/weekly_review.py", "--help"], 0, None),
-            ("kaoyan-dashboard", ["scripts/dashboard.py", "--help"], 0, None),
-            ("kaoyan-hv-analysis", ["scripts/md_to_pdf.py", "--help"], 0, None),
-            ("politics-examiner", ["scripts/summarize_questions.py", "--help"], 0, None),
-            ("math-examiner", ["scripts/summarize_csv.py"], 2, None),
-            ("kaoyan-politics-essay", ["scripts/lookup_template.py", "--list"], 2, None),
+        checks: list[tuple[str, list[str], int]] = [
+            ("kaoyan-math-review", ["scripts/local_store.py", "--help"], 0),
+            ("kaoyan-vocab", ["scripts/review.py", "--help"], 0),
+            ("kaoyan-reading", ["scripts/stats.py", "--help"], 0),
+            ("kaoyan-writing", ["scripts/records.py", "--help"], 0),
+            ("kaoyan-politics", ["scripts/politics.py", "--help"], 0),
+            ("kaoyan-major-recite", ["scripts/review.py", "--help"], 0),
+            ("kaoyan-weekly-review", ["scripts/weekly_review.py", "--help"], 0),
+            ("kaoyan-dashboard", ["scripts/dashboard.py", "--help"], 0),
+            ("kaoyan-hv-analysis", ["scripts/md_to_pdf.py", "--help"], 0),
+            ("politics-examiner", ["scripts/summarize_questions.py", "--help"], 0),
+            ("math-examiner", ["scripts/summarize_csv.py"], 2),
+            ("kaoyan-politics-essay", ["scripts/lookup_template.py", "--list"], 2),
         ]
-        for sname, rel_args, expected_rc, stdin_text in checks:
+        for sname, rel_args, expected_rc in checks:
             isolated = tmp / f"iso-{sname}"
             shutil.copytree(skills_dir / sname, isolated)
             cmd = [PY, "-B", str(isolated / rel_args[0]), *rel_args[1:]]

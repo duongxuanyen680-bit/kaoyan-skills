@@ -28,9 +28,50 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SKILLS_DIR = REPO_ROOT / "skills"
 ALL_SUBJECTS = ["math", "vocab", "reading", "writing", "politics", "major"]
 
+# >>> SHARED: exam_aliases >>>
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+EN_EXAM_ALIASES = {
+    "en1": "en1", "英语一": "en1", "英一": "en1", "201": "en1",
+    "en2": "en2", "英语二": "en2", "英二": "en2", "204": "en2",
+}
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+
+
+def _canon_math_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return MATH_EXAM_ALIASES.get(val, val)
+
+
+def _canon_en_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return EN_EXAM_ALIASES.get(val) or EN_EXAM_ALIASES.get(val.lower()) or val
+
+
+def _canon_math_module(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+# <<< SHARED: exam_aliases <<<
 VALID_MATH_EXAMS = {"数学一", "数学二", "数学三"}
-EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
 ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # >>> SHARED: resolve_tz >>>
@@ -439,7 +480,7 @@ def main() -> int:
         wd.mkdir(parents=True, exist_ok=True)
         rec = wd / "records.csv"
         if not rec.exists():
-            _atomic_write_text(rec, "date,year,part,template,words,score,issues,focus,note,source\n")
+            _atomic_write_text(rec, "date,year,part,template,words,score,issues,focus,note,source,exam\n")
         paths["writing_dir"] = wd_rel
 
     if "politics" in subjects:

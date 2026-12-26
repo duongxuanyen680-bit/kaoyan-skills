@@ -26,6 +26,30 @@ TARGET_RE = re.compile(
     r"^(?P=indent)# <<< SHARED: (?P=name) <<<",
     re.M | re.S,
 )
+PROTECTED_SHARED_DEFS = (
+    "_validate_profile_obj",
+    "_resolve_tz",
+    "_file_lock",
+    "_atomic_write_text",
+    "_load_active_profile",
+    "_load_profile_with_origin",
+    "resolve_existing_body_path",
+    "find_spoilers",
+    "has_spoiler",
+    "_validate_manifest_structure",
+    "_extract_heading_items",
+    "_validate_weekly_page_core",
+)
+
+
+def find_unmarked_duplicates(text: str, rel: str) -> list[str]:
+    """Fail if a script defines a protected shared helper outside SHARED markers."""
+    stripped = TARGET_RE.sub("", text.replace("\r\n", "\n"))
+    hits: list[str] = []
+    for name in PROTECTED_SHARED_DEFS:
+        if re.search(rf"^[ \t]*def\s+{re.escape(name)}\s*\(", stripped, re.M):
+            hits.append(f"UNMARKED_SHARED_DUP: {rel} defines {name}() outside # >>> SHARED: markers")
+    return hits
 
 
 def load_blocks() -> dict[str, str]:
@@ -63,6 +87,9 @@ def process(write: bool) -> list[str]:
     for p in iter_target_files():
         raw = p.read_text(encoding="utf-8")
         text = raw.replace("\r\n", "\n")
+        rel = p.relative_to(ROOT).as_posix()
+        if not p.name.startswith("test_"):
+            drifts.extend(find_unmarked_duplicates(text, rel))
         if "# >>> SHARED:" not in text:
             continue
         unknown: list[str] = []
@@ -77,7 +104,6 @@ def process(write: bool) -> list[str]:
             return f"{indent}# >>> SHARED: {name} >>>\n{expected_body}{indent}# <<< SHARED: {name} <<<"
 
         updated = TARGET_RE.sub(repl, text)
-        rel = p.relative_to(ROOT).as_posix()
         for name in unknown:
             drifts.append(f"UNKNOWN_SHARED_BLOCK: {rel} references unknown block {name!r}")
         if updated != text:

@@ -72,45 +72,98 @@ def _validate_profile_obj(
 # <<< SHARED: profile_validation <<<
 
 
-def _load_profile_handbook() -> Path | None:
-    explicit = (os.environ.get("KAOYAN_PROFILE") or "").strip()
-    if explicit:
-        p = Path(explicit).expanduser()
+# >>> SHARED: profile_discovery >>>
+def _default_pointer_path() -> Path:
+    pointer_env = (os.environ.get("KAOYAN_PROFILE_POINTER") or "").strip()
+    return (
+        Path(pointer_env).expanduser()
+        if pointer_env
+        else Path.home() / ".config/kaoyan-skills/active-profile.json"
+    )
+
+
+def _load_profile_with_origin(
+    explicit_path: str | None = None,
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict | None, Path | None, str]:
+    cli_raw = (explicit_path or "").strip() if explicit_path is not None else ""
+    env_raw = (os.environ.get("KAOYAN_PROFILE") or "").strip()
+    target_raw = cli_raw or env_raw
+    if target_raw:
+        origin = "cli" if cli_raw else "env"
+        label = "命令行 --config" if cli_raw else "环境变量 KAOYAN_PROFILE"
+        p = Path(target_raw).expanduser()
         if not p.is_file():
-            raise SystemExit(f"错误：显式指定的配置文件不存在：{p}")
+            if strict_explicit:
+                raise error_cls(f"错误：显式指定的配置文件不存在：{p}")
+            return None, None, "none"
         try:
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+            cfg = json.loads(p.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError) as exc:
-            raise SystemExit(f"错误：显式指定的配置文件无法解析：{p}（{exc}）") from exc
-        cfg = _validate_profile_obj(raw, p, explicit=True)
-        val = (cfg.get("presets") or {}).get("politics_essay")
-        if val:
-            target = Path(str(val)).expanduser()
-            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
-        return None
-    candidates = [Path.cwd() / "profile.json"]
-    pointer_env = os.environ.get("KAOYAN_PROFILE_POINTER")
-    pointer = Path(pointer_env).expanduser() if pointer_env else Path.home() / ".config/kaoyan-skills/active-profile.json"
+            if strict_explicit:
+                raise error_cls(f"错误：{label}无法解析：{p}（{exc}）") from exc
+            return None, None, "none"
+        valid = _validate_profile_obj(cfg, p, explicit=strict_explicit, error_cls=error_cls)
+        if valid is None:
+            return None, None, "none"
+        return valid, p.resolve(), origin
+
+    candidates: list[tuple[Path, str]] = [(Path.cwd() / "profile.json", "cwd")]
+    pointer = _default_pointer_path()
     if pointer.is_file():
         try:
-            data = json.loads(pointer.read_text(encoding="utf-8"))
+            data = json.loads(pointer.read_text(encoding="utf-8-sig"))
             if isinstance(data, dict) and data.get("profile_path"):
-                candidates.append(Path(data["profile_path"]).expanduser())
+                candidates.append((Path(str(data["profile_path"])).expanduser(), "pointer"))
         except (OSError, json.JSONDecodeError):
             pass
-    for p in candidates:
+
+    seen: set[Path] = set()
+    for p, origin in candidates:
         if not p.is_file():
             continue
+        rp = p.resolve()
+        if rp in seen:
+            continue
+        seen.add(rp)
         try:
-            raw = json.loads(p.read_text(encoding="utf-8-sig"))
+            raw = json.loads(rp.read_text(encoding="utf-8-sig"))
         except (OSError, json.JSONDecodeError):
             continue
-        cfg = _validate_profile_obj(raw, p, explicit=False)
-        val = (cfg.get("presets") or {}).get("politics_essay") if cfg is not None else None
-        if val:
-            target = Path(str(val)).expanduser()
-            return target if target.is_absolute() else (p.resolve().parent / target).resolve()
-    return None
+        valid = _validate_profile_obj(raw, rp, explicit=False, error_cls=error_cls)
+        if valid is not None:
+            return valid, rp, origin
+    return None, None, "none"
+
+
+def _load_active_profile(
+    *,
+    strict_explicit: bool = True,
+    error_cls: type[BaseException] = SystemExit,
+) -> tuple[dict, Path] | None:
+    cfg, path, _ = _load_profile_with_origin(
+        None,
+        strict_explicit=strict_explicit,
+        error_cls=error_cls,
+    )
+    if cfg is None or path is None:
+        return None
+    return cfg, path
+# <<< SHARED: profile_discovery <<<
+
+
+def _load_profile_handbook() -> Path | None:
+    loaded = _load_active_profile()
+    if not loaded:
+        return None
+    cfg, prof_path = loaded
+    val = (cfg.get("presets") or {}).get("politics_essay")
+    if not val:
+        return None
+    target = Path(str(val)).expanduser()
+    return target if target.is_absolute() else (prof_path.parent / target).resolve()
 
 
 def resolve_default_handbook() -> Path | None:
