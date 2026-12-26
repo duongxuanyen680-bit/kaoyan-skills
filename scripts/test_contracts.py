@@ -177,6 +177,104 @@ def test_weekly_dashboard_parity() -> None:
         ann_sheet = next(s for s in d_wk["sheets"] if s["suffix"] == "2026-10-01-100000")
         assert ann_sheet["status"] == "warning" and ann_sheet["practice_items"] == []
 
+        # 5. Anchorless v2 / schema-less sheets: manifest prompt spoilers and body mismatches must be rejected
+        v2_dir = root / "weekly-v2"
+        v2_dir.mkdir()
+        # (a) Sanitized .md + spoiler inside manifest prompt (Codex PR #15 P2 regression)
+        v2_spoiler_m = {
+            "schema": "kaoyan-weekly-review-v2",
+            "artifact_kind": "build",
+            "generated_date": "2026-10-03",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"math:高等数学": "高等数学"},
+            "sections": {
+                "math:高等数学": [
+                    {"uid": "math:数学二|b|10", "title": "极限题", "prompt": "求极限。\n\n参考答案：1", "answer_note": "1"}
+                ]
+            },
+            "selected_ids": ["math:数学二|b|10"],
+            "total_selected": 1,
+        }
+        v2_clean_md = (
+            "# 考研周复盘练习（2026-10-03）\n\n"
+            "## 1. 高等数学（1 项）\n\n"
+            "### 1. 极限题\n\n"
+            "求极限。\n\n"
+            "---\n\n"
+            "## 参考答案与历史诊断（作答后再核对）\n\n"
+        )
+        w_v2_sp_errs = weekly_mod.validate_pair(v2_spoiler_m, v2_clean_md)
+        assert any("泄露答案/诊断字段" in e for e in w_v2_sp_errs), w_v2_sp_errs
+        assert any("正文与 manifest 题干不一致" in e for e in w_v2_sp_errs), w_v2_sp_errs
+        d_v2_sp_errs = dash_adapters._validate_weekly_page(v2_spoiler_m, v2_clean_md)
+        assert d_v2_sp_errs == w_v2_sp_errs, (d_v2_sp_errs, w_v2_sp_errs)
+        (v2_dir / "manifest-2026-10-03-100000.json").write_text(json.dumps(v2_spoiler_m, ensure_ascii=False), encoding="utf-8")
+        (v2_dir / "weekly-review-2026-10-03-100000.md").write_text(v2_clean_md, encoding="utf-8")
+
+        # (b) Anchorless v2 body mismatch without spoiler
+        v2_mismatch_m = {
+            "schema": "kaoyan-weekly-review-v2",
+            "artifact_kind": "build",
+            "generated_date": "2026-10-04",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"major": "专业课"},
+            "sections": {"major": [{"uid": "major:Q2", "title": "原理题", "prompt": "题干B", "answer_note": "答"}]},
+            "selected_ids": ["major:Q2"],
+            "total_selected": 1,
+        }
+        v2_mismatch_md = (
+            "# 考研周复盘练习（2026-10-04）\n\n"
+            "## 1. 专业课（1 项）\n\n"
+            "### 1. 原理题\n\n"
+            "题干A\n\n"
+            "---\n\n"
+            "## 参考答案与历史诊断（作答后再核对）\n\n"
+        )
+        assert weekly_mod.validate_pair(v2_mismatch_m, v2_mismatch_md)
+        assert dash_adapters._validate_weekly_page(v2_mismatch_m, v2_mismatch_md)
+        (v2_dir / "manifest-2026-10-04-100000.json").write_text(json.dumps(v2_mismatch_m, ensure_ascii=False), encoding="utf-8")
+        (v2_dir / "weekly-review-2026-10-04-100000.md").write_text(v2_mismatch_md, encoding="utf-8")
+
+        # (c) Clean matching multi-section anchorless v2 pair (with --- inside prompt)
+        v2_ok_m = {
+            "schema": "kaoyan-weekly-review-v2",
+            "artifact_kind": "build",
+            "generated_date": "2026-10-05",
+            "cooldown_days": 14,
+            "skipped_in_cooldown": 0,
+            "section_labels": {"vocab": "英语难词", "major": "专业课"},
+            "sections": {
+                "vocab": [{"uid": "vocab:lucid", "title": "lucid", "prompt": "`lucid`", "answer_note": "清晰的"}],
+                "major": [{"uid": "major:Q3", "title": "复合题", "prompt": "第一问\n\n---\n\n第二问", "answer_note": "答"}],
+            },
+            "selected_ids": ["vocab:lucid", "major:Q3"],
+            "total_selected": 2,
+        }
+        v2_ok_md = (
+            "# 考研周复盘练习（2026-10-05）\n\n"
+            "## 1. 英语难词（1 项）\n\n"
+            "### 1. lucid\n\n"
+            "`lucid`\n\n"
+            "## 2. 专业课（1 项）\n\n"
+            "### 1. 复合题\n\n"
+            "第一问\n\n---\n\n第二问\n\n"
+            "---\n\n"
+            "## 参考答案与历史诊断（作答后再核对）\n\n"
+        )
+        assert weekly_mod.validate_pair(v2_ok_m, v2_ok_md) == []
+        assert dash_adapters._validate_weekly_page(v2_ok_m, v2_ok_md) == []
+        (v2_dir / "manifest-2026-10-05-100000.json").write_text(json.dumps(v2_ok_m, ensure_ascii=False), encoding="utf-8")
+        (v2_dir / "weekly-review-2026-10-05-100000.md").write_text(v2_ok_md, encoding="utf-8")
+
+        d_v2 = dash_adapters.load_weekly(v2_dir, dash_adapters.SourceTracker(), date(2026, 10, 6), 14)
+        by_suf = {s["suffix"]: s for s in d_v2["sheets"]}
+        assert by_suf["2026-10-03-100000"]["status"] == "warning" and by_suf["2026-10-03-100000"]["practice_items"] == []
+        assert by_suf["2026-10-04-100000"]["status"] == "warning" and by_suf["2026-10-04-100000"]["practice_items"] == []
+        assert by_suf["2026-10-05-100000"]["status"] == "valid"
+        assert [it["uid"] for it in by_suf["2026-10-05-100000"]["practice_items"]] == ["vocab:lucid", "major:Q3"]
+
 
 def test_negative_gate_proofs() -> None:
     # Unmarked duplicate shared helper must be caught

@@ -266,6 +266,34 @@ def _extract_anchor_items(question_part: str) -> list[tuple[str, tuple[str, str]
     return result
 
 
+def _extract_heading_items(question_part: str) -> list[tuple[tuple[str, str], str]]:
+    lines = question_part.split("\n")
+    heading_lines: list[tuple[int, tuple[str, str]]] = []
+    for line_idx, ln in enumerate(lines):
+        hm = ITEM_HEADING_RE.fullmatch(ln)
+        if hm:
+            heading_lines.append((line_idx, (hm.group(1), hm.group(2).strip())))
+
+    block_starts: list[int] = []
+    for line_idx, head_tuple in heading_lines:
+        b_start = line_idx
+        if head_tuple[0] == "1":
+            probe = b_start - 1
+            while probe >= 0 and not lines[probe].strip():
+                probe -= 1
+            if probe >= 0 and SECTION_HEADING_RE.fullmatch(lines[probe].strip()):
+                b_start = probe
+        block_starts.append(b_start)
+
+    result: list[tuple[tuple[str, str], str]] = []
+    for idx, (line_idx, head_tuple) in enumerate(heading_lines):
+        body_start = line_idx + 1
+        body_end = block_starts[idx + 1] if idx + 1 < len(heading_lines) else len(lines)
+        body = _norm_block("\n".join(lines[body_start:body_end]))
+        result.append((head_tuple, body))
+    return result
+
+
 def _validate_weekly_page_core(manifest: dict, page_text: str, *, include_structure: bool = True) -> list[str]:
     errs = _validate_manifest_structure(manifest) if include_structure else []
     norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
@@ -293,6 +321,10 @@ def _validate_weekly_page_core(manifest: dict, page_text: str, *, include_struct
                 section_uids.append(uid)
             expected_headings.append((str(idx), title))
             expected_items.append((str(idx), uid, _norm_block(str(item.get("prompt") or ""))))
+
+    for idx_s, uid, exp_prompt in expected_items:
+        for hit in find_spoilers(exp_prompt):
+            errs.append(f"manifest 第 {idx_s} 题（{uid}）题干泄露答案/诊断字段：{hit}")
 
     anchor_items = _extract_anchor_items(question_part)
     found_uids = [uid for uid, _, _ in anchor_items]
@@ -322,9 +354,18 @@ def _validate_weekly_page_core(manifest: dict, page_text: str, *, include_struct
         if len(found_headings) != len(anchor_items) or found_headings != expected_headings:
             errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
     else:
-        found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
+        heading_items = _extract_heading_items(question_part)
+        found_headings = [h for h, _ in heading_items]
         if found_headings != expected_headings:
             errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+        else:
+            for (idx_s, uid, exp_prompt), (_, actual_body) in zip(expected_items, heading_items):
+                if not exp_prompt:
+                    errs.append(f"manifest 第 {idx_s} 题（{uid}）题干为空")
+                elif not actual_body:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文为空")
+                elif actual_body != exp_prompt:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
     return errs
 # <<< SHARED: weekly_spoiler_validation <<<
 

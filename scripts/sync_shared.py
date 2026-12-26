@@ -37,6 +37,7 @@ PROTECTED_SHARED_DEFS = (
     "find_spoilers",
     "has_spoiler",
     "_validate_manifest_structure",
+    "_extract_heading_items",
     "_validate_weekly_page_core",
 )
 
