@@ -474,10 +474,53 @@ def _clean(raw: dict[str, object], fields: list[str]) -> dict[str, str]:
     return {name: "" if raw.get(name) is None else str(raw.get(name)).strip() for name in fields}
 
 
+# >>> SHARED: exam_aliases >>>
+MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+EN_EXAM_ALIASES = {
+    "en1": "en1", "英语一": "en1", "英一": "en1", "201": "en1",
+    "en2": "en2", "英语二": "en2", "英二": "en2", "204": "en2",
+}
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+
+
+def _canon_math_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return MATH_EXAM_ALIASES.get(val, val)
+
+
+def _canon_en_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return EN_EXAM_ALIASES.get(val) or EN_EXAM_ALIASES.get(val.lower()) or val
+
+
+def _canon_math_module(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+# <<< SHARED: exam_aliases <<<
+
+
 def _normalize_exam(value: str, *, context: str) -> str:
-    raw = value.strip() or "待确认"
-    aliases = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
-    raw = aliases.get(raw, raw)
+    raw = _canon_en_exam(value.strip() or "待确认")
     if raw not in EXAMS:
         raise DataError(f"{context}: exam 必须是 {EXAMS}，收到 {raw!r}")
     return raw

@@ -393,19 +393,59 @@ COLS = [
 TABLES = ["数学错题复盘记录", "数学真题错题复盘记录", "数学模拟卷错题复盘记录"]
 SCORE_FILE = "真题估分.csv"
 SCORE_COLS = ["年份", "卷种", "估分下限", "估分上限", "口径", "批改日期", "依据"]
-EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+# >>> SHARED: exam_aliases >>>
+MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
+EN_EXAM_ALIASES = {
+    "en1": "en1", "英语一": "en1", "英一": "en1", "201": "en1",
+    "en2": "en2", "英语二": "en2", "英二": "en2", "204": "en2",
+}
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+
+
+def _canon_math_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return MATH_EXAM_ALIASES.get(val, val)
+
+
+def _canon_en_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return EN_EXAM_ALIASES.get(val) or EN_EXAM_ALIASES.get(val.lower()) or val
+
+
+def _canon_math_module(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+# <<< SHARED: exam_aliases <<<
+EXAM_ALIASES = MATH_EXAM_ALIASES
 HEAD = """# 数学错题库（纯本地）
 
 本目录是数学错题的本地权威库：三张 CSV（普通、真题、模拟卷）保存题号、卷种、错因、诊断、掌握状态、复盘次数与日期；`正文/` 保存每道错题的复盘历史与深讲（`错题/`）、独立纯题干（`题干/`）与复盘报告（`报告/`）。
 """
 
 
+# >>> SHARED: math_body_naming >>>
 def canon_ident(ident: str) -> str:
     return (ident or "").replace("\\|", "|").strip()
-
-
-def key(r):
-    return canon_ident(r.get("题目标识") or "") or (r.get("url") or "")
 
 
 def legacy_body_name(ident: str) -> str:
@@ -413,14 +453,17 @@ def legacy_body_name(ident: str) -> str:
 
 
 def body_name(ident: str) -> str:
-    """Collision-free deterministic Markdown filename derived from canonical question identity."""
     c = canon_ident(ident)
     stem = re.sub(r'[\\/:*?"<>|]', "_", c.replace("|", "~")).strip()
     h = hashlib.sha256(c.encode("utf-8")).hexdigest()[:8]
     return f"{stem}__{h}.md"
 
 
-def resolve_existing_body_path(folder: Path, ident: str, all_idents: list[str] | set[str] | None = None) -> Path | None:
+def resolve_existing_body_path(
+    folder: Path,
+    ident: str,
+    all_idents: set[str] | list[str] | None = None,
+) -> Path | None:
     hashed = folder / body_name(ident)
     if hashed.is_file():
         return hashed
@@ -433,6 +476,11 @@ def resolve_existing_body_path(folder: Path, ident: str, all_idents: list[str] |
                 return None
         return old
     return None
+# <<< SHARED: math_body_naming <<<
+
+
+def key(r):
+    return canon_ident(r.get("题目标识") or "") or (r.get("url") or "")
 
 
 def legacy_report_name(page_id: str) -> str:

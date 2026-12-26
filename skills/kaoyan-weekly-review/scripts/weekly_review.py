@@ -34,8 +34,49 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+# >>> SHARED: exam_aliases >>>
 MATH_EXAM_ALIASES = {"数一": "数学一", "数二": "数学二", "数三": "数学三"}
-EN_EXAM_ALIASES = {"英语一": "en1", "英一": "en1", "201": "en1", "英语二": "en2", "英二": "en2", "204": "en2"}
+EN_EXAM_ALIASES = {
+    "en1": "en1", "英语一": "en1", "英一": "en1", "201": "en1",
+    "en2": "en2", "英语二": "en2", "英二": "en2", "204": "en2",
+}
+MATH_MODULE_ALIASES = {
+    "高数": "高等数学",
+    "微积分": "高等数学",
+    "高等数学": "高等数学",
+    "线代": "线性代数",
+    "线性代数": "线性代数",
+    "概率": "概率论与数理统计",
+    "概率论": "概率论与数理统计",
+    "概率统计": "概率论与数理统计",
+    "概率论与数理统计": "概率论与数理统计",
+}
+
+
+def _canon_math_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return MATH_EXAM_ALIASES.get(val, val)
+
+
+def _canon_en_exam(raw: str) -> str:
+    val = (raw or "").strip()
+    return EN_EXAM_ALIASES.get(val) or EN_EXAM_ALIASES.get(val.lower()) or val
+
+
+def _canon_math_module(raw: str) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "其他数学"
+    if val in MATH_MODULE_ALIASES:
+        return MATH_MODULE_ALIASES[val]
+    if "概率" in val or "统计" in val:
+        return "概率论与数理统计"
+    if "线" in val:
+        return "线性代数"
+    if "高" in val or "微积分" in val:
+        return "高等数学"
+    return val
+# <<< SHARED: exam_aliases <<<
 
 DEFAULT_MATH_MODULE_QUOTAS = {
     "高等数学": 5,
@@ -50,23 +91,13 @@ DEFAULT_QUOTAS = {
 }
 DEFAULT_ENABLED = ["math", "vocab", "reading", "politics", "major"]
 
-MATH_MODULE_ALIASES = {
-    "高数": "高等数学",
-    "微积分": "高等数学",
-    "高等数学": "高等数学",
-    "线代": "线性代数",
-    "线性代数": "线性代数",
-    "概率": "概率论与数理统计",
-    "概率论": "概率论与数理统计",
-    "概率统计": "概率论与数理统计",
-    "概率论与数理统计": "概率论与数理统计",
-}
 LEGACY_MATH_QUOTA_KEYS = {
     "math_calculus": "高等数学",
     "math_linear_algebra": "线性代数",
     "math_probability": "概率论与数理统计",
 }
 
+# >>> SHARED: weekly_spoiler_validation >>>
 ANSWER_DIVIDER = "## 参考答案与历史诊断（作答后再核对）"
 SPOILER_NAMED_FIELD_RE = re.compile(
     r"(?:参考答案|标准答案|正确答案|核心诊断|一句话教训|错因机制指纹|我的答案|错误类型|深层错因|参考解析|标准解析)\s*[：:]"
@@ -117,7 +148,7 @@ ITEM_ANCHOR_RE = re.compile(r"^<!-- kaoyan-item: (.+?) -->$", re.M)
 ITEM_HEADING_RE = re.compile(r"^### (\d+)\. (.+)$", re.M)
 SECTION_HEADING_RE = re.compile(r"^## \d+\. .+（\d+ 项）$")
 FORMAL_MANIFEST_RE = re.compile(r"^manifest-\d{4}-\d{2}-\d{2}(?:-[\w-]+)?\.json$")
-ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_WEEKLY_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 
 def find_spoilers(text: str) -> list[str]:
@@ -132,6 +163,166 @@ def find_spoilers(text: str) -> list[str]:
 
 def has_spoiler(text: str) -> bool:
     return any(rx.search(text) for rx in SPOILER_REGEXES)
+
+
+def _norm_block(text: str) -> str:
+    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines)
+
+
+def _normalize_uid(uid: str) -> str:
+    if uid.startswith("math:"):
+        rest = uid[len("math:"):]
+        ex, sep, ident = rest.partition("|")
+        if sep and ex in MATH_EXAM_ALIASES:
+            return f"math:{MATH_EXAM_ALIASES[ex]}|{ident}"
+    return uid
+
+
+def _validate_manifest_structure(manifest: dict) -> list[str]:
+    errs: list[str] = []
+    sections = manifest.get("sections")
+    if not isinstance(sections, dict):
+        return ["manifest sections 必须是对象"]
+    section_uids: list[str] = []
+    for bkey, arr in sections.items():
+        if not isinstance(arr, list):
+            errs.append(f"清单分节 {bkey} 必须是列表")
+            continue
+        for idx, it in enumerate(arr, 1):
+            if not isinstance(it, dict):
+                errs.append(f"清单条目无效：{bkey} #{idx}")
+                continue
+            uid = "" if it.get("uid") is None else str(it.get("uid")).strip()
+            if not uid:
+                errs.append(f"清单条目缺少 uid：{bkey} #{idx}")
+            else:
+                section_uids.append(uid)
+            if not _norm_block(str(it.get("prompt") or "")):
+                errs.append(f"manifest {bkey} #{idx}（{uid or '?'}）题干为空")
+    if len(section_uids) != len(set(section_uids)):
+        errs.append("manifest sections 中存在重复 uid")
+    if len(section_uids) != manifest.get("total_selected"):
+        errs.append("manifest selected 总数与各模块之和不一致")
+    raw_selected = manifest.get("selected_ids")
+    if not isinstance(raw_selected, list):
+        errs.append("manifest selected_ids 必须是列表")
+    else:
+        selected_ids = [str(x) for x in raw_selected]
+        if len(selected_ids) != len(set(selected_ids)):
+            errs.append("manifest selected_ids 存在重复")
+        missing = sorted(set(section_uids) - set(selected_ids))
+        extra = sorted(set(selected_ids) - set(section_uids))
+        if missing:
+            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing)}")
+        if extra:
+            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra)}")
+    return errs
+
+
+def _extract_anchor_items(question_part: str) -> list[tuple[str, tuple[str, str] | None, str]]:
+    lines = question_part.split("\n")
+    anchor_lines: list[tuple[int, str]] = []
+    for line_idx, ln in enumerate(lines):
+        m = ITEM_ANCHOR_RE.fullmatch(ln)
+        if m:
+            uid = m.group(1).replace("--&gt;", "-->")
+            anchor_lines.append((line_idx, uid))
+
+    headers: list[tuple[str, str] | None] = []
+    block_starts: list[int] = []
+    for line_idx, _ in anchor_lines:
+        head_tuple: tuple[str, str] | None = None
+        b_start = line_idx
+        if line_idx > 0:
+            hm = ITEM_HEADING_RE.fullmatch(lines[line_idx - 1])
+            if hm:
+                head_tuple = (hm.group(1), hm.group(2).strip())
+                b_start = line_idx - 1
+                if head_tuple[0] == "1":
+                    probe = b_start - 1
+                    while probe >= 0 and not lines[probe].strip():
+                        probe -= 1
+                    if probe >= 0 and SECTION_HEADING_RE.fullmatch(lines[probe].strip()):
+                        b_start = probe
+        headers.append(head_tuple)
+        block_starts.append(b_start)
+
+    result: list[tuple[str, tuple[str, str] | None, str]] = []
+    for idx, (line_idx, uid) in enumerate(anchor_lines):
+        body_start = line_idx + 1
+        body_end = block_starts[idx + 1] if idx + 1 < len(anchor_lines) else len(lines)
+        body = _norm_block("\n".join(lines[body_start:body_end]))
+        result.append((uid, headers[idx], body))
+    return result
+
+
+def _validate_weekly_page_core(manifest: dict, page_text: str, *, include_structure: bool = True) -> list[str]:
+    errs = _validate_manifest_structure(manifest) if include_structure else []
+    norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
+    if ANSWER_DIVIDER not in norm_page:
+        return errs + [f"缺少答案分隔标题：{ANSWER_DIVIDER}"]
+    question_part_raw, _, _ = norm_page.partition(ANSWER_DIVIDER)
+    question_part = re.sub(r"\n---\s*\Z", "", question_part_raw.rstrip())
+    for hit in find_spoilers(question_part):
+        errs.append(f"题面区泄露答案/诊断字段：{hit}")
+
+    raw_sections = manifest.get("sections")
+    sections = raw_sections if isinstance(raw_sections, dict) else {}
+    section_uids: list[str] = []
+    expected_items: list[tuple[str, str, str]] = []
+    expected_headings: list[tuple[str, str]] = []
+    for arr in sections.values():
+        if not isinstance(arr, list):
+            continue
+        for idx, item in enumerate(arr, 1):
+            if not isinstance(item, dict):
+                continue
+            uid = "" if item.get("uid") is None else str(item.get("uid")).strip()
+            title = "" if item.get("title") is None else str(item.get("title")).strip()
+            if uid:
+                section_uids.append(uid)
+            expected_headings.append((str(idx), title))
+            expected_items.append((str(idx), uid, _norm_block(str(item.get("prompt") or ""))))
+
+    anchor_items = _extract_anchor_items(question_part)
+    found_uids = [uid for uid, _, _ in anchor_items]
+    use_anchors = bool(anchor_items) or manifest.get("schema") == "kaoyan-weekly-review-v3"
+    if use_anchors:
+        if found_uids != section_uids:
+            missing_on_page = sorted(set(section_uids) - set(found_uids))
+            extra_on_page = sorted(set(found_uids) - set(section_uids))
+            if missing_on_page:
+                errs.append(f"题面区缺失锚点条目：{', '.join(missing_on_page)}")
+            if extra_on_page:
+                errs.append(f"题面区存在多余锚点条目：{', '.join(extra_on_page)}")
+            if len(found_uids) != len(set(found_uids)):
+                errs.append("题面区存在重复锚点条目")
+            if not missing_on_page and not extra_on_page and len(found_uids) == len(set(found_uids)):
+                errs.append("题面区锚点顺序与 manifest 不一致")
+        else:
+            for (idx_s, uid, exp_prompt), (_, _, actual_body) in zip(expected_items, anchor_items):
+                if not exp_prompt:
+                    errs.append(f"manifest 第 {idx_s} 题（{uid}）题干为空")
+                elif not actual_body:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文为空")
+                elif actual_body != exp_prompt:
+                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
+
+        found_headings = [h for _, h, _ in anchor_items if h is not None]
+        if len(found_headings) != len(anchor_items) or found_headings != expected_headings:
+            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+    else:
+        found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
+        if found_headings != expected_headings:
+            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
+    return errs
+# <<< SHARED: weekly_spoiler_validation <<<
+ISO_DATE_RE = _WEEKLY_ISO_DATE_RE
 
 MASTERY_RANK = {
     "D｜结构缺失": 0,
@@ -148,18 +339,7 @@ def clean(val: Any) -> str:
 
 
 def normalize_math_module(raw: str) -> str:
-    val = clean(raw)
-    if not val:
-        return "其他数学"
-    if val in MATH_MODULE_ALIASES:
-        return MATH_MODULE_ALIASES[val]
-    if "概率" in val or "统计" in val:
-        return "概率论与数理统计"
-    if "线" in val:
-        return "线性代数"
-    if "高" in val or "微积分" in val:
-        return "高等数学"
-    return val
+    return _canon_math_module(clean(raw))
 
 
 # >>> SHARED: profile_validation >>>
@@ -379,8 +559,9 @@ def read_csv_rows(path: Path) -> list[dict[str, str]]:
         return [dict(r) for r in csv.DictReader(fh)]
 
 
+# >>> SHARED: math_body_naming >>>
 def canon_ident(ident: str) -> str:
-    return ident.replace("\\|", "|").strip()
+    return (ident or "").replace("\\|", "|").strip()
 
 
 def legacy_body_name(ident: str) -> str:
@@ -394,7 +575,11 @@ def body_name(ident: str) -> str:
     return f"{stem}__{h}.md"
 
 
-def resolve_existing_body_path(folder: Path, ident: str, all_idents: set[str] | list[str] | None = None) -> Path | None:
+def resolve_existing_body_path(
+    folder: Path,
+    ident: str,
+    all_idents: set[str] | list[str] | None = None,
+) -> Path | None:
     hashed = folder / body_name(ident)
     if hashed.is_file():
         return hashed
@@ -407,6 +592,7 @@ def resolve_existing_body_path(folder: Path, ident: str, all_idents: set[str] | 
                 return None
         return old
     return None
+# <<< SHARED: math_body_naming <<<
 
 
 def extract_strict_stem_block(md_text: str) -> str:
@@ -574,47 +760,6 @@ def _bucket_to_module(bucket_key: str) -> str:
     return bucket_key
 
 
-def _validate_manifest_structure(manifest: dict[str, Any]) -> list[str]:
-    errs: list[str] = []
-    sections = manifest.get("sections")
-    if not isinstance(sections, dict):
-        return ["manifest sections 必须是对象"]
-    section_uids: list[str] = []
-    for bkey, arr in sections.items():
-        if not isinstance(arr, list):
-            errs.append(f"清单分节 {bkey} 必须是列表")
-            continue
-        for idx, it in enumerate(arr, 1):
-            if not isinstance(it, dict):
-                errs.append(f"清单条目无效：{bkey} #{idx}")
-                continue
-            uid = clean(it.get("uid"))
-            if not uid:
-                errs.append(f"清单条目缺少 uid：{bkey} #{idx}")
-            else:
-                section_uids.append(uid)
-            if not _norm_block(str(it.get("prompt") or "")):
-                errs.append(f"manifest {bkey} #{idx}（{uid or '?'}）题干为空")
-    if len(section_uids) != len(set(section_uids)):
-        errs.append("manifest sections 中存在重复 uid")
-    if len(section_uids) != manifest.get("total_selected"):
-        errs.append("manifest selected 总数与各模块之和不一致")
-    raw_selected = manifest.get("selected_ids")
-    if not isinstance(raw_selected, list):
-        errs.append("manifest selected_ids 必须是列表")
-    else:
-        selected_ids = [str(x) for x in raw_selected]
-        if len(selected_ids) != len(set(selected_ids)):
-            errs.append("manifest selected_ids 存在重复")
-        missing = sorted(set(section_uids) - set(selected_ids))
-        extra = sorted(set(selected_ids) - set(section_uids))
-        if missing:
-            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing)}")
-        if extra:
-            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra)}")
-    return errs
-
-
 def _validate_generated_date(raw: Any) -> str:
     if not isinstance(raw, str) or not ISO_DATE_RE.fullmatch(raw):
         raise ValueError(f"generated_date 格式无效：{raw!r}（需为严格 YYYY-MM-DD）")
@@ -623,15 +768,6 @@ def _validate_generated_date(raw: Any) -> str:
     except ValueError as exc:
         raise ValueError(f"generated_date 不是有效日历日期：{raw!r}") from exc
     return raw
-
-
-def _normalize_uid(uid: str) -> str:
-    if uid.startswith("math:"):
-        rest = uid[len("math:"):]
-        ex, sep, ident = rest.partition("|")
-        if sep and ex in MATH_EXAM_ALIASES:
-            return f"math:{MATH_EXAM_ALIASES[ex]}|{ident}"
-    return uid
 
 
 def load_cooldown_ids(output_dir: Path, ref_date: date, cooldown_days: int) -> set[str]:
@@ -1033,131 +1169,8 @@ def render_page(plan: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _norm_block(text: str) -> str:
-    lines = [ln.rstrip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").splitlines()]
-    while lines and not lines[0].strip():
-        lines.pop(0)
-    while lines and not lines[-1].strip():
-        lines.pop()
-    return "\n".join(lines)
-
-
-def _extract_anchor_items(question_part: str) -> list[tuple[str, tuple[str, str] | None, str]]:
-    lines = question_part.split("\n")
-    anchor_lines: list[tuple[int, str]] = []
-    for line_idx, ln in enumerate(lines):
-        m = ITEM_ANCHOR_RE.fullmatch(ln)
-        if m:
-            uid = m.group(1).replace("--&gt;", "-->")
-            anchor_lines.append((line_idx, uid))
-
-    headers: list[tuple[str, str] | None] = []
-    block_starts: list[int] = []
-    for line_idx, _ in anchor_lines:
-        head_tuple: tuple[str, str] | None = None
-        b_start = line_idx
-        if line_idx > 0:
-            hm = ITEM_HEADING_RE.fullmatch(lines[line_idx - 1])
-            if hm:
-                head_tuple = (hm.group(1), hm.group(2).strip())
-                b_start = line_idx - 1
-                if head_tuple[0] == "1":
-                    probe = b_start - 1
-                    while probe >= 0 and not lines[probe].strip():
-                        probe -= 1
-                    if probe >= 0 and SECTION_HEADING_RE.fullmatch(lines[probe].strip()):
-                        b_start = probe
-        headers.append(head_tuple)
-        block_starts.append(b_start)
-
-    result: list[tuple[str, tuple[str, str] | None, str]] = []
-    for idx, (line_idx, uid) in enumerate(anchor_lines):
-        body_start = line_idx + 1
-        body_end = block_starts[idx + 1] if idx + 1 < len(anchor_lines) else len(lines)
-        body = _norm_block("\n".join(lines[body_start:body_end]))
-        result.append((uid, headers[idx], body))
-    return result
-
-
 def validate_pair(manifest: dict[str, Any], page_text: str) -> list[str]:
-    errs: list[str] = []
-    norm_page = page_text.replace("\r\n", "\n").replace("\r", "\n")
-    if ANSWER_DIVIDER not in norm_page:
-        errs.append(f"缺少答案分隔标题：{ANSWER_DIVIDER}")
-        return errs
-    question_part_raw, _, _ = norm_page.partition(ANSWER_DIVIDER)
-    question_part = re.sub(r"\n---\s*\Z", "", question_part_raw.rstrip())
-    for hit in find_spoilers(question_part):
-        errs.append(f"题面区泄露答案/诊断字段：{hit}")
-
-    section_uids: list[str] = []
-    expected_items: list[tuple[str, str, str]] = []
-    expected_headings: list[tuple[str, str]] = []
-    for bucket, _ in _ordered_buckets(manifest):
-        items = manifest.get("sections", {}).get(bucket, [])
-        for idx, item in enumerate(items, 1):
-            uid = clean(item.get("uid"))
-            if not uid:
-                errs.append(f"清单条目缺少 uid：{bucket} #{idx} {item.get('title', '')}")
-            else:
-                section_uids.append(uid)
-            expected_headings.append((str(idx), clean(item.get("title"))))
-            expected_items.append((str(idx), uid, _norm_block(str(item.get("prompt") or ""))))
-
-    if len(section_uids) != len(set(section_uids)):
-        errs.append("manifest sections 中存在重复 uid")
-
-    total_items = sum(len(manifest.get("sections", {}).get(b, [])) for b, _ in _ordered_buckets(manifest))
-    if total_items != manifest.get("total_selected"):
-        errs.append("manifest selected 总数与各模块之和不一致")
-
-    raw_selected = manifest.get("selected_ids")
-    if not isinstance(raw_selected, list):
-        errs.append("manifest selected_ids 必须是列表")
-    else:
-        selected_ids = [str(x) for x in raw_selected]
-        if len(selected_ids) != len(set(selected_ids)):
-            errs.append("manifest selected_ids 存在重复")
-        missing_in_selected = sorted(set(section_uids) - set(selected_ids))
-        extra_in_selected = sorted(set(selected_ids) - set(section_uids))
-        if missing_in_selected:
-            errs.append(f"manifest selected_ids 缺失条目：{', '.join(missing_in_selected)}")
-        if extra_in_selected:
-            errs.append(f"manifest selected_ids 存在多余/错配条目：{', '.join(extra_in_selected)}")
-
-    anchor_items = _extract_anchor_items(question_part)
-    found_uids = [uid for uid, _, _ in anchor_items]
-    use_anchors = bool(anchor_items) or manifest.get("schema") == "kaoyan-weekly-review-v3"
-    if use_anchors:
-        if found_uids != section_uids:
-            missing_on_page = sorted(set(section_uids) - set(found_uids))
-            extra_on_page = sorted(set(found_uids) - set(section_uids))
-            if missing_on_page:
-                errs.append(f"题面区缺失锚点条目：{', '.join(missing_on_page)}")
-            if extra_on_page:
-                errs.append(f"题面区存在多余锚点条目：{', '.join(extra_on_page)}")
-            if len(found_uids) != len(set(found_uids)):
-                errs.append("题面区存在重复锚点条目")
-            if not missing_on_page and not extra_on_page and len(found_uids) == len(set(found_uids)):
-                errs.append("题面区锚点顺序与 manifest 不一致")
-        else:
-            for (idx_s, uid, exp_prompt), (_, _, actual_body) in zip(expected_items, anchor_items):
-                if not exp_prompt:
-                    errs.append(f"manifest 第 {idx_s} 题（{uid}）题干为空")
-                elif not actual_body:
-                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文为空")
-                elif actual_body != exp_prompt:
-                    errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
-
-        found_headings = [h for _, h, _ in anchor_items if h is not None]
-        if len(found_headings) != len(anchor_items) or found_headings != expected_headings:
-            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
-    else:
-        found_headings = [(m.group(1), m.group(2).strip()) for m in ITEM_HEADING_RE.finditer(question_part)]
-        if found_headings != expected_headings:
-            errs.append(f"题面区条目标题数量或顺序与 manifest 不一致（期望 {len(expected_headings)} 条，实际 {len(found_headings)} 条）")
-
-    return errs
+    return _validate_weekly_page_core(manifest, page_text, include_structure=True)
 
 
 def write_build_pair(
