@@ -28,6 +28,13 @@ description: 核对考研数学（数学一 / 数学二 / 数学三）已提交�
 - 保存前按 [批次合约](references/bundle-contract.md) 用 `scripts/review_bundle.py` 依次运行 `gate`、`manifest`、`preview`，经用户确认后直接运行 `scripts/local_store.py --manifest <manifest.json> [--target-table <表名>]` 完成行数据、`正文/错题/`、独立纯题干 `正文/题干/`、`正文/报告/`、`记录快照.json` 与 `索引.md` 的原子幂等落盘与读回校验；完整真题估分用 `--score <年份> <下限> <上限> <日期> --exam <卷种>` 写入 `真题估分.csv`（按 `(年份, 卷种)` 唯一键共存），最后可随时运行 `--check` 校验完整性。
 - 用户可自行提供任意历年真题 PDF、Markdown 或公式手册放到本地目录作为解题依据，无需预先绑定固定路径。测试请使用隔离临时目录，勿写入真实记录。
 
+## 与其他技能交接
+
+- **接收 `study-image-capture`**：随题带来卷别、页码、题号和原始手写图路径。判断作答只看原始手写图，转写稿只当题面用。
+- **接收 `kaoyan-weekly-review` 的写回**：带写回输入文件（v3 `batch.json`）、版本基线（`--export-live` 导出的 `live.json`）和每条是否到期。仍走上面的 `gate`、`manifest`、`preview` 与用户确认。
+- **接收 `kaoyan-dashboard`**：带交接指令和题目键（卷种 + 题目标题）。先在台账查出唯一的 `题目标识`，查到多条就请用户选。
+- **交给 `math-examiner`**：同一错因出现两次以上时，把这些题的题目标识交过去，查它们共同的条件结构。错因仍由本技能和用户确认。
+
 ## 无终端纯对话模式
 
 - 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/review_bundle.py` 与 `scripts/local_store.py`，正常完成独立验算、偏差定位、错因讨论与深讲。

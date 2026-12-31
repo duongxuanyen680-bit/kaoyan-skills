@@ -12,4 +12,10 @@
 | 政治选择题 | `kaoyan-politics/scripts/politics.py` | 模拟卷及需要入总结的习题集重做走完整 `upsert`（`attempt_type=redo`，含本次作答证据与教训），之后运行 `export-summary`；仅用 `update-redo` 改习题集状态不会进入 `summary.md` |
 | 专业课背诵 | `kaoyan-major-recite/scripts/review.py` | 使用 `op: "feedback"` 提交自评与问题卡点，每条携带 `manifest` 中的 `answer_version` 作为 `expected_version` 与 `source: "weekly_review"`；若版本已变则先展示差异并保留新版进度 |
 
+每次交接都带三样，缺一样就先补齐再请用户确认：
+
+- **写回输入文件**：上表脚本要读的文件。`update-redo` 不读文件，改为列出完整命令参数。
+- **版本基线**：出卷后该条在台账里的当前状态。数学用导出的 `live.json`，难词用掌握度和下次复习日期，阅读和政治用当前重做状态，专业课用 `answer_version`。写入前再读一次台账，与基线不一致的条目先给用户看差异。
+- **是否到期**：逐条写明到期、未到期，或“无到期日”（该科台账没有到期日字段）。
+
 未提交、只要求“只看/别存”或证据不足的条目保持原状，不替用户补填状态。

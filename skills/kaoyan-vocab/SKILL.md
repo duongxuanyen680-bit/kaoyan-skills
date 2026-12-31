@@ -21,6 +21,13 @@ description: 处理用户圈出的考研英语难词、截图和真题语境，�
 - 每批按题号对应实际作答，用 `grade-batch --input <file>` 入账并核实。区分明确答不上与尚未提交。掌握项简列题号，问题词给具体纠正，回炉换语境。只有首轮改变掌握度、计次和排程。结束核对目标行、会话日志和剩余项，未完成不宣称完成。
 - 诊断读 [诊断指南](references/diagnosis-guide.md)，运行 `stats --recent N --format json`（默认最近 50 次首轮），分清词库标签与真实作答。按证据给最突出的 1–2 个问题和针对性训练，按用户指定范围可做更细对照。考前速记用 `cram --level 新词,模糊 --format markdown`，突出核心义和一条记忆线索。
 
+## 与其他技能交接
+
+- **接收 `kaoyan-reading`、`kaoyan-writing`、`english-examiner` 的难词**：只收用户明确标出的词，每个词带难词和原句。缺原句时先问，不自己造句顶替。
+- **接收 `study-image-capture`**：随题带来卷别、页码、题号和原始手写图路径。判断作答只看原始手写图，转写稿只当题面用。
+- **接收 `kaoyan-weekly-review` 的写回**：带写回输入文件（`grade-batch` 的 JSONL）、版本基线（该词当前掌握度和下次复习日期）和每条是否到期。
+- **接收 `kaoyan-dashboard`**：带交接指令和题目键（词头）。
+
 ## 本地数据与参考扩展
 
 - 在本技能目录下运行 `python -B scripts/review.py`。存储目录发现顺序：`KAOYAN_VOCAB_DATA_DIR` → 活动 `profile.json` 的 `paths.vocab_dir` → 本技能下的 `data/`。默认每批词数可由 `profile.json` 的 `defaults.vocab_batch_size` 配置（单技能独立安装时可直接传 `--count`）。

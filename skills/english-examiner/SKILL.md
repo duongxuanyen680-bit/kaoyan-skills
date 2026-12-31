@@ -48,7 +48,7 @@ description: 分析考研英语（英语一 201 / 英语二 204）真题的命�
 
 ## 协作边界
 
-- 与 `kaoyan-reading` 互补：个人作答复盘、错因确认、重做统计交 `kaoyan-reading`；本技能筛题时仅只读读取用户指定的已确认记录。
-- 与 `kaoyan-writing` 互补：按模板批改习作、估分和记录交 `kaoyan-writing`。
-- 与 `kaoyan-vocab` 互补：仅建议用户把真正卡住的难词交给 `kaoyan-vocab`，不代改词库。
+- 与 `kaoyan-reading` 互补：个人作答复盘、错因确认、重做统计交 `kaoyan-reading`；本技能筛题时仅只读读取用户指定的已确认记录。它在同一错因出现两次以上时交来这些题的题目标识，本技能查共同的设问或干扰机制，不改错因。
+- 与 `kaoyan-writing` 互补：按模板批改习作、估分和记录交 `kaoyan-writing`。它会交来反复出现同类问题的习作的题目标识，本技能查审题上的共同点。
+- 与 `kaoyan-vocab` 互补：用户明确标出真正卡住的难词后，连同原句交给 `kaoyan-vocab`，不代改词库。
 - 与 `kaoyan-hv-analysis` 互补：多年全卷双轴研究与预测交 `kaoyan-hv-analysis`。

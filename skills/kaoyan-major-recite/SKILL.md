@@ -37,6 +37,13 @@ python -B -X utf8 scripts/review.py [--store <台账路径>] --input <请求JSON
 
 台账路径发现顺序（与 [data-contract.md](references/data-contract.md) 一致）：`--store <路径>` → `<KAOYAN_MAJOR_DATA_DIR>/recite-store.json` → 活动 `profile.json` 的 `paths.major_store` → 本技能下 `data/recite-store.json`（显式指定 `KAOYAN_PROFILE` 无效或缺少 `paths.major_store` 时直接报错停止，绝不回退默认库）。`inspect`、`diff` 和 `export-md` 为只读操作；正式录入与测试请用各自独立目录，测试勿触碰真实记录。
 
+## 与其他技能交接
+
+- **接收 `study-image-capture`**：随题带来卷别、页码、题号和原始手写图路径。判断作答只看原始手写图，转写稿只当题面用。
+- **接收 `kaoyan-weekly-review` 的写回**：带写回输入文件（`op: "feedback"` 的请求 JSON）、版本基线（`expected_version`）和每条是否到期。
+- **接收 `kaoyan-dashboard`**：带交接指令、题目键（`question_id`）和答案版本。答案版本与台账不同时先展示差异。
+- **交给 `major-examiner`**：同一错因出现两次以上时，把这些题的题目标识（`question_id`）连同题干交过去，查共同的条件和机制。
+
 ## 无终端纯对话模式
 
 - 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/review.py`，直接依据用户提供的原题、参考答案与历史记录完成记忆拆解、无剧透背诵提问与自评整理。

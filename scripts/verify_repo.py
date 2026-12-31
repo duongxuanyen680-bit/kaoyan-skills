@@ -309,6 +309,67 @@ def check_internal_work_files(root: Path) -> list[str]:
     return errors
 
 
+def _skill_docs(skill_dir: Path) -> str:
+    paths = [skill_dir / "SKILL.md", *sorted((skill_dir / "references").rglob("*.md"))]
+    return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in paths if p.is_file())
+
+
+def _names_skill(text: str, name: str) -> bool:
+    # ASCII-only boundaries: Chinese text may touch the name, and kaoyan-politics must not match kaoyan-politics-essay.
+    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(name)}(?![A-Za-z0-9_-])", text) is not None
+
+
+def _is_text_list(value: object) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(v, str) and v.strip() for v in value)
+
+
+def check_skill_edges(skills_dir: Path) -> list[str]:
+    """Verify skills/edges.json against what each skill's SKILL.md and references/ actually say."""
+    names = sorted(d.name for d in skills_dir.iterdir() if d.is_dir() and not d.name.startswith("."))
+    docs = {name: _skill_docs(skills_dir / name) for name in names}
+    try:
+        table = json.loads((skills_dir / "edges.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"EDGE_TABLE: cannot read skills/edges.json: {exc}"]
+    if not isinstance(table, dict) or table.get("schema") != "kaoyan-skills-edges-v1" or not isinstance(table.get("edges"), list):
+        return ["EDGE_TABLE: skills/edges.json needs schema 'kaoyan-skills-edges-v1' and an edges list"]
+
+    errors: list[str] = []
+    linked: set[frozenset[str]] = set()
+    for idx, edge in enumerate(table["edges"]):
+        src, dst, kind = (edge.get(k) for k in ("from", "to", "kind")) if isinstance(edge, dict) else (None, None, None)
+        if src not in names or dst not in names or src == dst or kind not in ("handoff", "reads"):
+            errors.append(f"EDGE_TABLE: edges[{idx}] needs two different existing skills and kind handoff|reads: {edge!r}")
+            continue
+        linked.add(frozenset((src, dst)))
+        label = f"{src} -> {dst}"
+        if kind == "reads":
+            if not _is_text_list(edge.get("files")):
+                errors.append(f"EDGE_TABLE: {label} reads edge must list files")
+            continue
+        for here, other in ((src, dst), (dst, src)):
+            if not _names_skill(docs[here], other):
+                errors.append(f"EDGE_ONE_WAY: {label}: docs of {here} never name {other}")
+        if not str(edge.get("when") or "").strip():
+            errors.append(f"EDGE_TABLE: {label} handoff must say when it happens")
+        if not _is_text_list(edge.get("carries")):
+            errors.append(f"EDGE_FIELDS: {label} handoff must list the fields it carries")
+            continue
+        for field in edge["carries"]:
+            for here in (src, dst):
+                if field not in docs[here]:
+                    errors.append(f"EDGE_FIELDS: {label}: docs of {here} never mention carried field {field!r}")
+
+    for src in names:
+        for dst in names:
+            if src != dst and frozenset((src, dst)) not in linked and _names_skill(docs[src], dst):
+                errors.append(f"EDGE_MISSING: docs of {src} name {dst}; add an edge between them to skills/edges.json")
+    for name in names:
+        if not any(name in pair for pair in linked):
+            errors.append(f"EDGE_ISOLATED: {name} has no edge in skills/edges.json")
+    return errors
+
+
 def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str]:
     errors: list[str] = []
     patterns = FORBIDDEN_PATTERNS + load_local_patterns()
@@ -437,6 +498,7 @@ def check_static(selected_skills: list[str] | None, full_repo: bool) -> list[str
 
     errors.extend(_check_standalone_imports(target_skills))
     if full_repo:
+        errors.extend(check_skill_edges(SKILLS_DIR))
         errors.extend(_check_structured_files())
         errors.extend(_check_dashboard_js_syntax())
         errors.extend(_check_dashboard_template_contract())

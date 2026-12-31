@@ -14,6 +14,7 @@
 - 所有脚本仅使用 Python 标准库（可选外部渲染/检查工具必须明确降级路径）。
 - 运行 Python 请带 `-B`，不要提交 `__pycache__/`、`*.pyc`、`*.bak` 或任何个人学习数据。
 - 新增技能时，`skills/<name>/SKILL.md` 必须包含合法 YAML frontmatter（`name` 与目录名一致，`description` 非空且清楚说明触发条件与与相近技能的分工）。
+- 在 `SKILL.md` 或 `references/` 里点名另一个技能时，要在 [skills/edges.json](skills/edges.json) 登记这两个技能之间的边。`handoff` 是交接，写明触发条件 `when` 和要带的字段 `carries`，两端文档都要点名对方并写出每个字段。`reads` 是只读对方的数据，在 `files` 里列出文件。每个技能至少有一条边，`verify_repo.py --scope static` 会逐条核对。
 
 ## 本地校验
 
