@@ -39,6 +39,6 @@ description: 通用的考研自命题专业课命题机制分析技能（适用�
 
 ## 协作边界
 
-- 与 `kaoyan-major-recite` 互补：背诵排程、自评登记与薄弱点追踪交给 `kaoyan-major-recite`；本技能专注客观命题机制与解题深度分析。
+- 与 `kaoyan-major-recite` 互补：背诵排程、自评登记与薄弱点追踪交给 `kaoyan-major-recite`；本技能专注客观命题机制与解题深度分析。它在同一错因出现两次以上时交来这些题的题目标识和题干，本技能查共同的条件和机制。
 - 与 `kaoyan-hv-analysis` 互补：多年全卷横纵研究与预测方向排序交给 `kaoyan-hv-analysis`。
 - 普通讲解留在对话中；仅在用户明确要求保存时才写入本地文件。

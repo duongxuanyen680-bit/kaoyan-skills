@@ -31,6 +31,13 @@ description: 考研英语（英语一 / 英语二）阅读、完形（完型）�
 - 首次设置时运行 `init`；从旧表升级运行 `migrate`（自动备份并补齐 `exam=待确认`）。测试请将 `KAOYAN_READING_DATA_DIR` 指向隔离临时目录。
 - 用户可自带任意真题文本或翻译讲义目录供复盘参考，无需依赖任何固定讲义文件。
 
+## 与其他技能交接
+
+- **接收 `study-image-capture`**：随题带来卷别、页码、题号和原始手写图路径。判断作答只看原始手写图，转写稿只当题面用。
+- **接收 `kaoyan-weekly-review` 的写回**：带写回输入文件（新错题的 `upsert` 输入，或 `update-redo` 的完整参数）、版本基线（当前 `redo_status`）和每条是否到期。
+- **接收 `kaoyan-dashboard`**：带交接指令和题目键（卷别、年份、模块、单元、题号）。新题型先从台账补上 `variant`。
+- **交给 `english-examiner`**：同一错因出现两次以上时，把这些题的题目标识（`exam/year/module/unit/variant/item`）交过去，查共同的设问或干扰机制。错因仍由本技能和用户确认。
+
 ## 无终端纯对话模式
 
 - 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/stats.py`，直接依据用户提供的原文、题干与作答完成错因复盘与长难句精译。

@@ -42,6 +42,22 @@ python -B scripts/init_workspace.py --dir <工作区> --with-dashboard --set-def
 - **薄弱点（`W`）**：按科目与分母口径展示构成条形图，点击任意条目直达学习库对应的精确明细集合。
 - **资料（`Z`）**：已登记相对资料、本地报告预览、常用技能指令、数据健康提醒，以及可选外部接入（Notion / Obsidian / Anki，默认全关）状态。
 
+## 交给其他技能
+
+看板不写台账。用户点「复制指令」后，交接内容是交接指令和台账自己的题目键：
+
+| 接手技能 | 题目键 |
+| --- | --- |
+| `kaoyan-math-review` | 卷种 + 题目标题。指令里没有唯一标识，接手方先到台账查出唯一的 `题目标识` |
+| `kaoyan-reading` | 卷别 + 年份 + 模块 + 单元 + 题号。新题型的指令里没有 `variant`，接手方从台账补上 |
+| `kaoyan-vocab` | 词头 |
+| `kaoyan-writing` | 作文记录的标题，对应 `records.csv` 的年份与 Part |
+| `kaoyan-politics` | `question_id` |
+| `kaoyan-major-recite` | `question_id`，另带答案版本 |
+| `kaoyan-weekly-review` | 周练文件后缀 + 题目锚点，专业课题另带答案版本 |
+
+不要交出看板内部的成员编号（如 `major-0`）。它只是本次构建的序号，台账新增题目后就会指向别的题。
+
 ## 数据安全与边界
 
 - **严格只读**：绝不创建空 CSV、新计划、锁文件或冷却记录；未出现在 `enabled_subjects` 中的科目目录不会被扫描。

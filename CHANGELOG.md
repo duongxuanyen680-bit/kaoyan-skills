@@ -7,6 +7,7 @@
 - 新增独立离线学习库技能 [kaoyan-dashboard](skills/kaoyan-dashboard/SKILL.md)（「考研工作台 · 学习库」）及根目录转发入口 `scripts/dashboard.py`：零 CDN 单文件 HTML 输出，内置离线 **KaTeX 0.19.0**（20 个 WOFF2 字体 base64 内联），提供今日/学习库/趋势/薄弱点/资料五视图、多条件筛选抽屉、深浅色切换与 64 种科目启用子集只读安全护栏；`init_workspace.py` 新增 `--with-dashboard`、`--exam-date`、`--timezone` 与 `--target-year` 选项。
 - 统一 `profile.json` 与活动配置指针机制（`KAOYAN_PROFILE` -> `./profile.json` -> `KAOYAN_PROFILE_POINTER` / `~/.config/kaoyan-skills/active-profile.json`），支持 `init_workspace.py --set-default` 及重跑保留自定义配额与路径。
 - 新增跨技能共享源码 `scripts/shared_plumbing.py`、同步防漂移工具 `scripts/sync_shared.py`（接入 `verify_repo.py --scope static`）及仓库工具单元测试 `scripts/test_repo_tools.py`，保持各技能独立拷贝零外部导入的同时消除代码漂移。
+- 新增技能交接边表 `skills/edges.json`：登记每条交接的触发条件与要带的字段，以及每条只读关系读哪些文件，并由 `verify_repo.py --scope static` 与各技能文档核对。补齐拍照转写、周练写回、看板、各科复盘与命题技能之间缺失的交接说明。
 - `kaoyan-hv-analysis/scripts/md_to_pdf.py` 新增 `--offline` 零 CDN 纯离线 HTML 导出模式，并支持 `BROWSER_PATH` 与 `CHROME_PATH` 环境变量。
 - 为全部有状态技能补齐「无终端纯对话模式」降级规范，明确跳过脚本执行、禁止宣称已写入本地文件并在回复末尾输出可复制待导入记录。
 - 新增六场景端到端回归测试 `scripts/test_e2e_scenarios.py`、跨平台 CI 矩阵（Ubuntu + Windows Python 3.10/3.11/3.13 + macOS Python 3.11 + Node.js 模板 JS 语法门禁）、`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`.gitattributes` 与 Issue/PR 模板。

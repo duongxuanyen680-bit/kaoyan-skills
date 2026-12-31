@@ -46,6 +46,13 @@ description: 复盘考研政治选择题（单选、多选），支持任意习�
 - 首次使用运行 `init`；从旧表升级模拟卷字段运行 `migrate-mock`（自动备份并兼容扩展旧表头）；日常检查用 `validate --scope data`。
 - 测试请把 `KAOYAN_POLITICS_DATA_DIR` 指向隔离临时目录。
 
+## 与其他技能交接
+
+- **接收 `study-image-capture`**：随题带来卷别、页码、题号和原始手写图路径。判断作答只看原始手写图，转写稿只当题面用。
+- **接收 `kaoyan-weekly-review` 的写回**：带写回输入文件（`upsert` 的 JSONL）、版本基线（当前 `redo_status`）和每条是否到期。
+- **接收 `kaoyan-dashboard`**：带交接指令和题目键（`question_id`）。
+- **交给 `politics-examiner`**：同一错因出现两次以上时，把这些题的题目标识（`question_id`）交过去，查共同的概念边界。错因仍由本技能和用户确认。
+
 ## 无终端纯对话模式
 
 - 当处于无本地终端或无 Python 执行环境时，跳过 `scripts/politics.py` 命令与照片归档，直接按上述流程完成选项辨析、依据定位与错因确认。

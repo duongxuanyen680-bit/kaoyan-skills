@@ -326,12 +326,66 @@ def test_internal_work_files_gate() -> None:
         assert errors == [f"INTERNAL_WORK_FILE: {rel}" for rel in sorted(blocked)], errors
 
 
+def _edge_errors(docs: dict[str, str], edges: list[dict]) -> list[str]:
+    with tempfile.TemporaryDirectory() as td:
+        skills = Path(td)
+        for rel, text in docs.items():
+            path = skills / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        (skills / "edges.json").write_text(
+            json.dumps({"schema": "kaoyan-skills-edges-v1", "edges": edges}, ensure_ascii=False), encoding="utf-8"
+        )
+        return verify_repo.check_skill_edges(skills)
+
+
+def test_skill_edges_gate() -> None:
+    docs = {
+        "demo/SKILL.md": "用户标出难词时，连同原句交给demo-vocab。",
+        "demo-vocab/SKILL.md": "难词入库。",
+        "demo-vocab/references/modules/intake.md": "接收 `demo` 的难词和原句。",
+        "demo-board/SKILL.md": "只读看板。",
+    }
+    handoff = {"from": "demo", "to": "demo-vocab", "kind": "handoff", "when": "用户标出难词", "carries": ["难词", "原句"]}
+    reads = {"from": "demo-board", "to": "demo-vocab", "kind": "reads", "files": ["vocab.csv"]}
+    assert _edge_errors(docs, [handoff, reads]) == []
+
+    # Each bad input breaks exactly one of the four checks.
+    named_without_edge = {**docs, "demo-board/SKILL.md": "写入交给 `demo`。"}
+    errors = _edge_errors(named_without_edge, [handoff, reads])
+    assert len(errors) == 1 and "EDGE_MISSING" in errors[0] and "demo-board name demo;" in errors[0], errors
+
+    # Naming demo-vocab must not count as naming demo.
+    one_way = {**docs, "demo-vocab/references/modules/intake.md": "demo-vocab 接收难词和原句。"}
+    errors = _edge_errors(one_way, [handoff, reads])
+    assert len(errors) == 1 and "EDGE_ONE_WAY" in errors[0] and "docs of demo-vocab never name demo" in errors[0], errors
+
+    # Appending the sibling's name is not enough: the receiver must also state what it receives.
+    name_only = {**docs, "demo-vocab/references/modules/intake.md": "相关技能：demo"}
+    errors = _edge_errors(name_only, [handoff, reads])
+    assert len(errors) == 1 and "EDGE_FIELDS" in errors[0] and "demo-vocab" in errors[0] and "原句" in errors[0], errors
+
+    errors = _edge_errors(docs, [handoff])
+    assert len(errors) == 1 and "EDGE_ISOLATED: demo-board" in errors[0], errors
+
+    # A table that cannot be checked must fail instead of passing silently.
+    for bad in (
+        {**handoff, "carries": []},
+        {**handoff, "when": ""},
+        {**reads, "files": []},
+        {**handoff, "to": "no-such-skill"},
+        {**handoff, "kind": "mentions"},
+    ):
+        assert _edge_errors(docs, [handoff, reads, bad]), bad
+
+
 def main() -> int:
     test_workspace_header_parity()
     test_weekly_dashboard_parity()
     test_negative_gate_proofs()
     test_internal_work_files_gate()
-    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, uid-norm, gate-negatives, internal-work-files)")
+    test_skill_edges_gate()
+    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, uid-norm, gate-negatives, internal-work-files, skill-edges)")
     return 0
 
 
