@@ -18,7 +18,7 @@ Fix the selected list and session ID. Track target count, first-pass position, t
 1. Announce the full due target, first-pass batch size 10, repair batch size 5, and the rule that every due word completes the first pass before repair begins.
 2. Ask up to 10 untouched words. Choose the shortest valid type from `quiz-formats.md` and never reveal the answer.
 3. Accept numbered answers that restart at `1` each batch. Treat a user-added `?` as evidence for `uncertain` even when the meaning is close.
-4. Validate the answered batch and record it immediately with `grade-batch`, one `first` log per answered word. Keep omitted numbers pending unless the user explicitly indicates a blank answer. A duplicate word/session/phase is an error.
+4. Validate the answered batch and record it immediately with `grade-batch`, one `first` log per answered word. Keep omitted numbers pending unless the user explicitly indicates a blank answer. A duplicate word/session/phase is an error. A `mastered` first pass raises the level and moves the due date only when the word is due and has no earlier first pass that day, in any session. Otherwise the log row and review count are still saved, while level and due date stay as they were. `uncertain` and `missed` always take effect.
 5. Report mastered item numbers only. Give one-line corrections for uncertain and missed words, then continue to the next untouched batch.
 6. After the complete first pass, report `mastered / uncertain / missed` counts.
 7. Repair only uncertain and missed words, at most 5 per batch, with one fresh context, collocation, or contrast prompt.
