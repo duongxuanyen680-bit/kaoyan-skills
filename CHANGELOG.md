@@ -12,6 +12,7 @@
 - 新增六场景端到端回归测试 `scripts/test_e2e_scenarios.py`、跨平台 CI 矩阵（Ubuntu + Windows Python 3.10/3.11/3.13 + macOS Python 3.11 + Node.js 模板 JS 语法门禁）、`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`.gitattributes` 与 Issue/PR 模板。
 
 ### Fixed
+- 修复 `kaoyan-vocab` 同一个词换会话重复升级、未到期做对也升级的问题：首轮做对只有在已到期且当天第一次记首轮时才升级并后移到期日，其余情况只记日志和次数，并在单词评分的输出里说明原因；做错或犹豫仍随时生效。`vocab.csv` 与 `review_log.csv` 表头不变。
 - 修复 Issue #3–#14 涉及的跨技能完整性、并发、重放、作用域与时区问题：
   - `kaoyan-math-review`：支持数一/数三概率统计模块、`{卷种}` 动态归纳标题、`真题估分.csv` 按 `(年份, 卷种)` 双卷共存、`--manifest` 原子幂等写入 `正文/错题/` 与独立纯题干 `正文/题干/`；新增 `.store.lock` 文件锁、哈希防撞命名、旧清单重放与手工编辑冲突拦截、`--export-live` 与 `remove_deep_dive` 修正支持。
   - `kaoyan-reading`：引入 `exam`（`en1`/`en2`/`待确认`）隔离英语一/二同题号记录，同键重放保留既有重做状态，强制五字段关联校验与旧表自动备份迁移；补全 `new-question.md` 全部 6 种新题型及英语二示例。

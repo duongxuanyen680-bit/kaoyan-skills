@@ -1,6 +1,7 @@
 """Run: python -X utf8 scripts/test_review.py. Uses synthetic temporary data only."""
 import argparse
 import contextlib
+import datetime as dt
 import io
 import json
 import tempfile
@@ -29,6 +30,80 @@ def test_directory():
         yield directory
     finally:
         shutil.rmtree(directory)
+
+
+def check_first_pass_scheduling(directory):
+    """A correct first pass moves the schedule only when the word is due and not yet graded that day."""
+    def run(name, words, steps):
+        r.DATA_DIR = directory / ('schedule-' + name)
+        r.VOCAB_PATH, r.LOG_PATH = r.DATA_DIR / 'vocab.csv', r.DATA_DIR / 'review_log.csv'
+        r.write_csv(r.VOCAB_PATH, r.VOCAB_FIELDS, [r.default_row({'meaning': '例子', **word}) for word in words])
+        r.write_csv(r.LOG_PATH, r.LOG_FIELDS, [])
+        history = []
+        for day, session, grades in steps:
+            clock = dt.datetime(2026, 1, day, 12, 0, tzinfo=dt.timezone.utc)
+            output = io.StringIO()
+            with patch.object(r, '_utc_now', return_value=clock), contextlib.redirect_stdout(output):
+                r.apply_grades([dict(word=word, result=result, session_id=session) for word, result in grades.items()])
+            rows = {row['word']: (row['level'], row['review_count'], row['next_review']) for row in r.load_vocab()}
+            history.append((rows, output.getvalue()))
+        return history
+
+    fuzzy = {'word': 'alpha', 'level': '模糊', 'next_review': '2026-01-02'}
+    fresh = {'word': 'alpha', 'level': '新词', 'next_review': '2026-01-02'}
+    good, bad = {'alpha': 'mastered'}, {'alpha': 'missed'}
+
+    # A second session on the same day is logged and counted but does not advance again.
+    history = run('same-day', [fuzzy], [(2, 'morning', good), (2, 'evening', good)])
+    assert history[0][0]['alpha'] == ('基本掌握', '1', '2026-01-06')
+    assert history[1][0]['alpha'] == ('基本掌握', '2', '2026-01-06')
+    assert len(r.load_log()) == 2
+    assert '等级和到期日不变' not in history[0][1]
+    assert '等级和到期日不变：今天已记过首轮' in history[1][1]
+
+    # A correct answer before the due date keeps level and due date.
+    history = run('early', [dict(fuzzy, next_review='2026-01-10')], [(2, 's1', good)])
+    assert history[0][0]['alpha'] == ('模糊', '1', '2026-01-10')
+    assert len(r.load_log()) == 1
+    assert '等级和到期日不变：未到期' in history[0][1]
+
+    # Three consecutive days: the second day is early, the third is due.
+    history = run('daily', [fresh], [(day, f's{day}', good) for day in (2, 3, 4)])
+    assert [rows['alpha'][0] for rows, _ in history] == ['模糊', '模糊', '基本掌握']
+
+    # A miss always takes effect, even after a correct first pass on the same day.
+    history = run('late-miss', [fuzzy], [(2, 'morning', good), (2, 'evening', bad)])
+    assert history[-1][0]['alpha'] == ('模糊', '2', '2026-01-03')
+
+    # Replaying the same session on a later day is still rejected.
+    run('replay', [fuzzy], [(2, 's1', good)])
+    before = r.VOCAB_PATH.read_bytes(), r.LOG_PATH.read_bytes()
+    with patch.object(r, '_utc_now', return_value=dt.datetime(2026, 1, 6, 12, 0, tzinfo=dt.timezone.utc)):
+        rejected(lambda: r.apply_grades([dict(word='alpha', result='mastered', session_id='s1')]))
+    assert (r.VOCAB_PATH.read_bytes(), r.LOG_PATH.read_bytes()) == before
+
+    # One word already graded today does not block the rest of an evening batch.
+    trio = [dict(fuzzy, word=word) for word in ('alpha', 'beta', 'gamma')]
+    history = run('mixed-batch', trio, [(2, 'morning', good), (2, 'evening', {'alpha': 'mastered', 'beta': 'mastered', 'gamma': 'missed'})])
+    assert history[-1][0] == {
+        'alpha': ('基本掌握', '2', '2026-01-06'),
+        'beta': ('基本掌握', '1', '2026-01-06'),
+        'gamma': ('模糊', '1', '2026-01-03'),
+    }
+
+    # Reviewing exactly on each due date advances one level per review.
+    history = run('on-due', [fresh], [(2, 's1', good), (4, 's2', good), (8, 's3', good)])
+    assert [rows['alpha'] for rows, _ in history] == [
+        ('模糊', '1', '2026-01-04'), ('基本掌握', '2', '2026-01-08'), ('已熟练', '3', '2026-01-17'),
+    ]
+
+    # Logs seeded by migrate-v2 are history, not today's first pass.
+    run('seeded', [dict(fuzzy, review_count='1')], [])
+    with patch.object(r, '_utc_now', return_value=dt.datetime(2026, 1, 2, 12, 0, tzinfo=dt.timezone.utc)):
+        r.cmd_migrate_v2(argparse.Namespace(seed_missing_logs=True))
+        r.apply_grades([dict(word='alpha', result='mastered', session_id='s1')])
+    row = r.load_vocab()[0]
+    assert (row['level'], row['review_count'], row['next_review']) == ('基本掌握', '2', '2026-01-06')
 
 
 def main():
@@ -179,7 +254,6 @@ def main():
             assert r.load_vocab()[0]['review_count'] == '2'
 
             # Issue #13: workspace timezone controls added_date, grade timestamp, default session_id, next_review, updated_date
-            import datetime as dt
             for tz_name, fixed_utc, expected_day, expected_next in (
                 ('Pacific/Kiritimati', dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc), '2026-12-23', '2026-12-25'),
                 ('Etc/GMT+12', dt.datetime(2026, 12, 23, 5, 0, tzinfo=dt.timezone.utc), '2026-12-22', '2026-12-24'),
@@ -294,9 +368,10 @@ def main():
                 assert proc.returncode == 0, out_s + err_s
             r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = cli_dir, cli_dir / 'vocab.csv', cli_dir / 'review_log.csv'
             assert len(r.load_vocab()) == 6
+            check_first_pass_scheduling(Path(directory))
         finally:
             r.DATA_DIR, r.VOCAB_PATH, r.LOG_PATH = orig_dir, orig_vp, orig_lp
-    print('PASS: batch validation, duplicate/repair rules, JSONL, rollback, committed recovery, external conflict, half-missing/header-only protection, empty error_type, timezone, corrupt-log/header/upsert/limit/profile/concurrency')
+    print('PASS: batch validation, duplicate/repair rules, due/same-day scheduling, JSONL, rollback, committed recovery, external conflict, half-missing/header-only protection, empty error_type, timezone, corrupt-log/header/upsert/limit/profile/concurrency')
 
 
 if __name__ == '__main__':

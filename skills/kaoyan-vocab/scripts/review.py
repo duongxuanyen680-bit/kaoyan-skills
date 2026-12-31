@@ -770,6 +770,15 @@ def _first_log_counts(logs: list[dict[str, str]]) -> Counter[str]:
     return counts
 
 
+def _first_graded_on(logs: list[dict[str, str]], day: date) -> set[str]:
+    """Words with a real first pass on `day`; rows seeded by migrate-v2 are history, not today's work."""
+    return {
+        normalize_word(log["word"])
+        for log in logs
+        if log["phase"] == "first" and not log["session_id"].startswith("legacy-import-") and log_date(log["timestamp"]) == day
+    }
+
+
 def cmd_validate(_: argparse.Namespace) -> int:
     try:
         _assert_store_pair_intact(allow_uninitialized=False)
@@ -1089,6 +1098,7 @@ def apply_grades(records: list[dict[str, str]]) -> int:
                 raise ValueError("词库存在空词或重复词，请先检查")
             seen = {(log["session_id"], normalize_word(log["word"]), log["phase"]): log for log in logs}
             first_counts = _first_log_counts(logs)
+            graded_today = _first_graded_on(logs, today())
             messages = []
             allowed = {"word", "result", "session_id", "phase", "quiz_type", "answer", "expected", "error_type"}
             for raw in records:
@@ -1121,13 +1131,19 @@ def apply_grades(records: list[dict[str, str]]) -> int:
                     raise ValueError(f"{key}: repair requires an uncertain/missed first-pass result")
                 row = by_word[key]
                 old_level = row.get("level") or "新词"
+                held = ""
                 if phase == "first":
-                    row["level"] = next_level(old_level, result)
+                    # A miss always takes effect; a correct answer moves the schedule once, on or after the due date.
+                    if result == "mastered":
+                        held = "今天已记过首轮" if key in graded_today else "" if due_rows([row]) else "未到期"
                     row["review_count"] = str(int(row.get("review_count") or "0") + 1)
                     first_counts[key] += 1
-                    interval = CORRECT_INTERVALS[row["level"]] if result == "mastered" else WRONG_INTERVAL_DAYS
-                    row["next_review"] = (today() + timedelta(days=interval)).isoformat()
-                    row["updated_date"] = today().isoformat()
+                    graded_today.add(key)
+                    if not held:
+                        row["level"] = next_level(old_level, result)
+                        interval = CORRECT_INTERVALS[row["level"]] if result == "mastered" else WRONG_INTERVAL_DAYS
+                        row["next_review"] = (today() + timedelta(days=interval)).isoformat()
+                        row["updated_date"] = today().isoformat()
                 log = normalize_log_row({
                     "timestamp": now_iso(), "session_id": session_id, "word": row["word"],
                     "quiz_type": quiz_type, "phase": phase, "result": result,
@@ -1136,7 +1152,7 @@ def apply_grades(records: list[dict[str, str]]) -> int:
                 })
                 logs.append(log)
                 seen[identity] = log
-                messages.append(f"{key}: {phase} {result}; {old_level} -> {row['level']}; next_review={row['next_review']}")
+                messages.append(f"{key}: {phase} {result}; {old_level} -> {row['level']}; next_review={row['next_review']}" + (f"（等级和到期日不变：{held}）" if held else ""))
             states = {}
             for path, fields, values in ((VOCAB_PATH, VOCAB_FIELDS, rows), (LOG_PATH, LOG_FIELDS, logs)):
                 shutil.copy2(path, pending / (path.name + ".old"))
