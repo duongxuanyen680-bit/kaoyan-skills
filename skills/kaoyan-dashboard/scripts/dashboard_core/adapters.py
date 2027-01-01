@@ -1330,6 +1330,13 @@ def load_politics(store_dir: Path | None, tracker: SourceTracker, as_of: date) -
     }
 
 
+# >>> SHARED: advance_rule >>>
+def _may_advance(*, correct: bool, independent: bool, first_today: bool, due: bool) -> bool:
+    """Whether an answer may move the next review further out; a miss is scheduled by the caller at once."""
+    return correct and independent and first_today and due
+# <<< SHARED: advance_rule <<<
+
+
 def _summarize_major_question(q: dict[str, Any], evs: list[dict[str, Any]], intervals: list[int]) -> dict[str, Any]:
     by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for e in evs:
@@ -1360,12 +1367,14 @@ def _summarize_major_question(q: dict[str, Any], evs: list[dict[str, Any]], inte
         if not full and rating == "熟练":
             continue
         recent = rating
-        if rating == "忘记":
+        completed += full
+        if rating == "熟练":
+            # Same rule as kaoyan-major-recite summarize(); entries are already merged per day.
+            if not _may_advance(correct=True, independent=True, first_today=True, due=when >= due):
+                continue
+            level = min(level + 1, len(intervals) - 1)
+        elif rating == "忘记":
             level = -1
-        if full:
-            completed += 1
-            if rating == "熟练":
-                level = min(level + 1, len(intervals) - 1)
         interval = intervals[max(level, 0)] if rating == "熟练" else 1
         pd = _parse_date(when)
         if pd is not None:

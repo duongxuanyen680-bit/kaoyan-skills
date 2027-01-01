@@ -39,6 +39,7 @@ PROTECTED_SHARED_DEFS = (
     "_validate_manifest_structure",
     "_extract_heading_items",
     "_validate_weekly_page_core",
+    "_may_advance",
 )
 
 

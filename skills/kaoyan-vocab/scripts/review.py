@@ -770,6 +770,13 @@ def _first_log_counts(logs: list[dict[str, str]]) -> Counter[str]:
     return counts
 
 
+# >>> SHARED: advance_rule >>>
+def _may_advance(*, correct: bool, independent: bool, first_today: bool, due: bool) -> bool:
+    """Whether an answer may move the next review further out; a miss is scheduled by the caller at once."""
+    return correct and independent and first_today and due
+# <<< SHARED: advance_rule <<<
+
+
 def _first_graded_on(logs: list[dict[str, str]], day: date) -> set[str]:
     """Words with a real first pass on `day`; rows seeded by migrate-v2 are history, not today's work."""
     return {
@@ -1133,9 +1140,11 @@ def apply_grades(records: list[dict[str, str]]) -> int:
                 old_level = row.get("level") or "新词"
                 held = ""
                 if phase == "first":
-                    # A miss always takes effect; a correct answer moves the schedule once, on or after the due date.
-                    if result == "mastered":
-                        held = "今天已记过首轮" if key in graded_today else "" if due_rows([row]) else "未到期"
+                    # A miss always takes effect; only a correct answer can be held back.
+                    if result == "mastered" and not _may_advance(
+                        correct=True, independent=True, first_today=key not in graded_today, due=bool(due_rows([row])),
+                    ):
+                        held = "今天已记过首轮" if key in graded_today else "未到期"
                     row["review_count"] = str(int(row.get("review_count") or "0") + 1)
                     first_counts[key] += 1
                     graded_today.add(key)

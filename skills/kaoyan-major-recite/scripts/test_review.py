@@ -26,8 +26,36 @@ def workspace():
         yield Path(td)
 
 
+def check_early_reviews(directory):
+    """A fluent recall before the due date counts as a review but keeps level and due date."""
+    question = {"source_page": "ch01", "source_key": "1", "title": "第1题", "chapter": "晶体缺陷",
+                "kind": "简答/论述", "question": "题干", "answer": "条件 A，原因 B。"}
+
+    def run(name, reviews):
+        path = Path(directory) / f"early-{name}.json"
+        qid = r.run(path, {"op": "upsert", "date": "2026-01-01", "questions": [question]})["changed"][0]
+        for i, (when, rating) in enumerate(reviews):
+            r.run(path, {"op": "feedback", "batch_id": f"b{i}", "date": when,
+                         "entries": [{"id": qid, "rating": rating, "complete": True}]})
+        row = r.run(path, {"op": "inspect", "ids": [qid]})[0]["summary"]
+        return row["level"], row["next_review"], row["review_count"], row["rating"]
+
+    first_two = [("2026-01-01", "熟练"), ("2026-01-02", "熟练")]
+    # Four days in a row: day 3 and day 4 come before the due date.
+    assert run("daily", first_two + [("2026-01-03", "熟练"), ("2026-01-04", "熟练")]) == (1, "2026-01-05", 4, "熟练")
+    # Waiting for each due date still climbs one level per review.
+    assert run("on-due", first_two + [("2026-01-05", "熟练"), ("2026-01-12", "熟练")]) == (3, "2026-01-26", 4, "熟练")
+    # Reviewing late counts as due.
+    assert run("late", first_two + [("2026-01-09", "熟练")]) == (2, "2026-01-16", 3, "熟练")
+    # Any reported problem takes effect at once, early or not.
+    assert run("early-forgot", first_two + [("2026-01-03", "忘记")]) == (-1, "2026-01-04", 3, "忘记")
+    assert run("early-fuzzy", first_two + [("2026-01-03", "模糊")]) == (1, "2026-01-04", 3, "模糊")
+    assert run("early-problem", first_two + [("2026-01-03", "有问题")]) == (1, "2026-01-04", 3, "有问题")
+
+
 def main():
     with workspace() as directory:
+        check_early_reviews(directory)
         path = Path(directory) / "review.json"
         def call(op, **kwargs):
             return r.run(path, {"op": op, **kwargs})
@@ -309,7 +337,7 @@ def main():
                 capture_output=True, text=True, encoding="utf-8",
             )
             assert pr.returncode != 0 and "AttributeError" not in pr.stderr, pr.stderr
-    print("PASS: cross-year/empty-dir/collision-guard, scheduling, partial/split/supersedes-inherit/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack, stale-lock/list-store/profile")
+    print("PASS: cross-year/empty-dir/collision-guard, scheduling, early reviews, partial/split/supersedes-inherit/rest/extra/expected_version/weekly feedback, correction/idempotency, source versions, atomic recovery, export-md, incremental diff/ack, stale-lock/list-store/profile")
 
 
 if __name__ == "__main__":

@@ -545,6 +545,7 @@ def main() -> int:
             "vocab_batch_size": 20,
             "major_daily_minutes": 30,
             "major_intervals": [1, 3, 7, 14, 30],
+            "review_intervals": [1, 3, 7, 14, 30],
             "explanation_depth": "standard",
         },
         "weekly_review": {

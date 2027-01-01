@@ -422,6 +422,13 @@ def grouped(store):
     return result
 
 
+# >>> SHARED: advance_rule >>>
+def _may_advance(*, correct: bool, independent: bool, first_today: bool, due: bool) -> bool:
+    """Whether an answer may move the next review further out; a miss is scheduled by the caller at once."""
+    return correct and independent and first_today and due
+# <<< SHARED: advance_rule <<<
+
+
 def summarize(store, qid, events):
     q = store["questions"][qid]
     by_day = {}
@@ -444,12 +451,14 @@ def summarize(store, qid, events):
         if not full and rating == "熟练":
             continue
         recent = rating
-        if rating == "忘记":
+        completed += full
+        if rating == "熟练":
+            # Entries are already merged per day, so each day counts once.
+            if not _may_advance(correct=True, independent=True, first_today=True, due=when >= due):
+                continue
+            level = min(level + 1, len(store["intervals"]) - 1)
+        elif rating == "忘记":
             level = -1
-        if full:
-            completed += 1
-            if rating == "熟练":
-                level = min(level + 1, len(store["intervals"]) - 1)
         interval = store["intervals"][max(level, 0)] if rating == "熟练" else 1
         due = (day(when) + timedelta(days=interval)).isoformat()
     issues = [e["issue"] for e in sorted(events, key=lambda e: e["date"])
