@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -42,6 +43,10 @@ def test_shared_plumbing() -> None:
             raise AssertionError(f"Expected SystemExit for {bad}")
         except SystemExit:
             pass
+
+    for flags in itertools.product((False, True), repeat=4):
+        rule = dict(zip(("correct", "independent", "first_today", "due"), flags))
+        assert sp._may_advance(**rule) is all(flags), rule
 
     assert sp._resolve_tz("UTC") is not None
     assert sp._resolve_tz("Asia/Shanghai") is not None
@@ -154,10 +159,13 @@ def test_init_workspace_regressions() -> None:
         prof = json.loads(prof_path.read_text(encoding="utf-8"))
         prof["paths"]["vocab_dir"] = "./my_vocab"
         prof["presets"] = None
+        # A profile created before review_intervals existed gets the key on re-run.
+        assert prof["defaults"].pop("review_intervals", None) == [1, 3, 7, 14, 30]
         prof_path.write_text(json.dumps(prof, ensure_ascii=False, indent=2), encoding="utf-8")
         r2 = run_cli([PY, "-B", str(ROOT / "scripts/init_workspace.py"), "--dir", str(ws_custom), "--with-dashboard", "--set-default"], {"KAOYAN_PROFILE_POINTER": str(ptr)})
         assert r2.returncode == 0, r2.stderr
         assert not (ws_custom / "data" / "vocab").exists(), "Spurious default vocab dir created!"
+        assert json.loads(prof_path.read_text(encoding="utf-8"))["defaults"]["review_intervals"] == [1, 3, 7, 14, 30]
         assert ptr.is_file()
 
         ws_empty = tmp / "ws_empty"
@@ -168,6 +176,13 @@ def test_init_workspace_regressions() -> None:
 
         r_nm = run_cli([PY, "-B", str(ROOT / "scripts/init_workspace.py"), "--dir", str(ws_custom), "--math-exam", "数学一"], {"KAOYAN_PROFILE_POINTER": str(ptr)})
         assert r_nm.returncode != 0
+
+
+def test_profile_templates_review_intervals() -> None:
+    templates = sorted((ROOT / "profiles").glob("*.json"))
+    assert len(templates) == 4, templates
+    for path in templates:
+        assert json.loads(path.read_text(encoding="utf-8"))["defaults"].get("review_intervals") == [1, 3, 7, 14, 30], path.name
 
 
 def test_sync_shared_check() -> None:
@@ -213,6 +228,7 @@ def main() -> int:
     test_shared_plumbing()
     test_frontmatter_parser()
     test_init_workspace_regressions()
+    test_profile_templates_review_intervals()
     test_sync_shared_check()
     test_standalone_skill_isolation()
     print("PASS: repo tools (shared_plumbing, sync_shared, frontmatter, init_workspace, standalone-12-skills)")

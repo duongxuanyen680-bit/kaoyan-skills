@@ -32,7 +32,7 @@ SKILL_ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE_PATH = SKILL_ROOT / "assets" / "template.html"
 KATEX_DIR = SKILL_ROOT / "assets" / "katex"
 
-BUILDER_VERSION = "2"
+BUILDER_VERSION = "3"
 GENERATED_MARKER = "<!-- KAOYAN-DASHBOARD-GENERATED -->"
 META_RE = re.compile(r"<!-- KAOYAN-DASHBOARD-META: (\{.*?\}) -->", re.S)
 _META_HEAD_BYTES = 16384

@@ -8,12 +8,14 @@
 - 统一 `profile.json` 与活动配置指针机制（`KAOYAN_PROFILE` -> `./profile.json` -> `KAOYAN_PROFILE_POINTER` / `~/.config/kaoyan-skills/active-profile.json`），支持 `init_workspace.py --set-default` 及重跑保留自定义配额与路径。
 - 新增跨技能共享源码 `scripts/shared_plumbing.py`、同步防漂移工具 `scripts/sync_shared.py`（接入 `verify_repo.py --scope static`）及仓库工具单元测试 `scripts/test_repo_tools.py`，保持各技能独立拷贝零外部导入的同时消除代码漂移。
 - 新增技能交接边表 `skills/edges.json`：登记每条交接的触发条件与要带的字段，以及每条只读关系读哪些文件，并由 `verify_repo.py --scope static` 与各技能文档核对。补齐拍照转写、周练写回、看板、各科复盘与命题技能之间缺失的交接说明。
+- `profile.json` 的 `defaults` 新增 `review_intervals`（默认 `[1, 3, 7, 14, 30]`），供后续阅读、写作和政治的到期日使用，目前还没有技能读取。重跑 `init_workspace.py` 会给旧配置补上，已有的自定义值不变。
 - `kaoyan-hv-analysis/scripts/md_to_pdf.py` 新增 `--offline` 零 CDN 纯离线 HTML 导出模式，并支持 `BROWSER_PATH` 与 `CHROME_PATH` 环境变量。
 - 为全部有状态技能补齐「无终端纯对话模式」降级规范，明确跳过脚本执行、禁止宣称已写入本地文件并在回复末尾输出可复制待导入记录。
 - 新增六场景端到端回归测试 `scripts/test_e2e_scenarios.py`、跨平台 CI 矩阵（Ubuntu + Windows Python 3.10/3.11/3.13 + macOS Python 3.11 + Node.js 模板 JS 语法门禁）、`CONTRIBUTING.md`、`SECURITY.md`、`CODE_OF_CONDUCT.md`、`.gitattributes` 与 Issue/PR 模板。
 
 ### Fixed
 - 修复 `kaoyan-vocab` 同一个词换会话重复升级、未到期做对也升级的问题：首轮做对只有在已到期且当天第一次记首轮时才升级并后移到期日，其余情况只记日志和次数，并在单词评分的输出里说明原因；做错或犹豫仍随时生效。`vocab.csv` 与 `review_log.csv` 表头不变。
+- 修复 `kaoyan-major-recite` 没到期就复习也升级的问题：提前自评熟练只记完成次数，级别和下次日期不变；模糊、有问题、忘记仍随时生效。`kaoyan-dashboard` 的专业课到期日同步改用这条规则。级别按事件记录重算，所以升级后，以前提前复习过的题可能降级、提前到期；历史记录不会丢。
 - 修复 Issue #3–#14 涉及的跨技能完整性、并发、重放、作用域与时区问题：
   - `kaoyan-math-review`：支持数一/数三概率统计模块、`{卷种}` 动态归纳标题、`真题估分.csv` 按 `(年份, 卷种)` 双卷共存、`--manifest` 原子幂等写入 `正文/错题/` 与独立纯题干 `正文/题干/`；新增 `.store.lock` 文件锁、哈希防撞命名、旧清单重放与手工编辑冲突拦截、`--export-live` 与 `remove_deep_dive` 修正支持。
   - `kaoyan-reading`：引入 `exam`（`en1`/`en2`/`待确认`）隔离英语一/二同题号记录，同键重放保留既有重做状态，强制五字段关联校验与旧表自动备份迁移；补全 `new-question.md` 全部 6 种新题型及英语二示例。

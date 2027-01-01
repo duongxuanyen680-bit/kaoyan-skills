@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import csv
 import importlib.util
+import itertools
 import json
 import os
 import subprocess
@@ -276,6 +277,36 @@ def test_weekly_dashboard_parity() -> None:
         assert [it["uid"] for it in by_suf["2026-10-05-100000"]["practice_items"]] == ["vocab:lucid", "major:Q3"]
 
 
+def test_major_schedule_parity() -> None:
+    """The dashboard recomputes major-recite's schedule from raw events; both must agree on every history."""
+    recite = _load_module("_contract_recite", ROOT / "skills/kaoyan-major-recite/scripts/review.py")
+    dash_scripts = str(ROOT / "skills/kaoyan-dashboard/scripts")
+    if dash_scripts not in sys.path:
+        sys.path.insert(0, dash_scripts)
+    from dashboard_core import adapters as dash_adapters
+
+    intervals = [1, 3, 7, 14, 30]
+    question = {"version": 1, "changed_on": "2026-01-01"}
+    store = {"intervals": intervals, "questions": {"Q": question}}
+    shared_fields = ("state", "rating", "next_review", "review_count", "problem_count", "version_reviews")
+
+    def both(reviews: list[tuple[int, str, bool]]) -> dict:
+        events = [
+            {"date": f"2026-01-{day:02d}", "rating": rating, "complete": complete, "issue": "", "version": 1}
+            for day, rating, complete in reviews
+        ]
+        official = recite.summarize(store, "Q", events)
+        shown = dash_adapters._summarize_major_question(question, events, intervals)
+        assert {k: official[k] for k in shared_fields} == {k: shown[k] for k in shared_fields}, reviews
+        return shown
+
+    assert both([(day, "熟练", True) for day in (1, 2, 3, 4)])["next_review"] == "2026-01-05"
+    outcomes = list(itertools.product(recite.RATINGS, (True, False)))
+    for days in ((1, 2, 3, 4), (1, 2, 5, 12), (1, 1, 2, 9)):
+        for combo in itertools.product(outcomes, repeat=len(days)):
+            both([(day, rating, complete) for day, (rating, complete) in zip(days, combo)])
+
+
 def test_negative_gate_proofs() -> None:
     # Unmarked duplicate shared helper must be caught
     dup_hits = sync_shared.find_unmarked_duplicates("def _resolve_tz(x):\n    return None\n", "skills/demo/scripts/x.py")
@@ -382,10 +413,11 @@ def test_skill_edges_gate() -> None:
 def main() -> int:
     test_workspace_header_parity()
     test_weekly_dashboard_parity()
+    test_major_schedule_parity()
     test_negative_gate_proofs()
     test_internal_work_files_gate()
     test_skill_edges_gate()
-    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, uid-norm, gate-negatives, internal-work-files, skill-edges)")
+    print("PASS: cross-skill contracts (csv-headers, spoiler-9, subheadings, cooldown-parity, major-schedule-parity, uid-norm, gate-negatives, internal-work-files, skill-edges)")
     return 0
 
 

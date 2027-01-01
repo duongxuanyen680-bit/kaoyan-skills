@@ -677,3 +677,10 @@ def _validate_weekly_page_core(manifest: dict, page_text: str, *, include_struct
                     errs.append(f"题面区第 {idx_s} 题（{uid}）正文与 manifest 题干不一致")
     return errs
 # === END_SHARED_BLOCK: weekly_spoiler_validation ===
+
+
+# === SHARED_BLOCK: advance_rule ===
+def _may_advance(*, correct: bool, independent: bool, first_today: bool, due: bool) -> bool:
+    """Whether an answer may move the next review further out; a miss is scheduled by the caller at once."""
+    return correct and independent and first_today and due
+# === END_SHARED_BLOCK: advance_rule ===

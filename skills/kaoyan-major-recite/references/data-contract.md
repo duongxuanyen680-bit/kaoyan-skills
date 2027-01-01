@@ -5,6 +5,7 @@
 - **只读命令（`inspect` / `diff` / `export-md`）**在父目录或台账文件不存在时安全返回空状态（`count: 0`），不创建目录或文件。
 - **写操作**自动创建缺失父目录并加 `.lock` 原子落盘。
 - 默认 `intervals` 和 `plan` 的 `minutes` 会优先读取活动 `profile.json` 的 `defaults.major_intervals` 与 `defaults.major_daily_minutes`。
+- 级别和下次日期不落盘，每次读取时按全部事件重算；规则见 [review-guide.md](review-guide.md)。看板用同一条规则重算，改动时两处要一起改。
 
 ## 核心操作（JSON `op` 字段）
 
